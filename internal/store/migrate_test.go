@@ -14,12 +14,18 @@ import (
 	"github.com/Chen-kaiyuan/Litmus/migrations"
 )
 
-func TestMigrationsUsePortableBooleanColumns(t *testing.T) {
+func TestMigrationsUsePortableSchema(t *testing.T) {
 	for _, tc := range []struct {
 		path, declaration string
 	}{
 		{"000017_integration_settings.up.sql", "encrypted BOOLEAN NOT NULL DEFAULT FALSE"},
 		{"000018_code_analysis.up.sql", "truncated BOOLEAN NOT NULL DEFAULT FALSE"},
+		{"000023_custom_ai_models.up.sql", "temperature REAL NOT NULL DEFAULT 0"},
+		{"000023_custom_ai_models.up.sql", "vision_enabled BOOLEAN NOT NULL DEFAULT FALSE"},
+		{"000023_custom_ai_models.up.sql", "enabled BOOLEAN NOT NULL DEFAULT TRUE"},
+		{"000023_custom_ai_models.up.sql", "is_default BOOLEAN NOT NULL DEFAULT FALSE"},
+		// 完整声明以分号结尾，确保 model_id 未附加 NOT NULL，且跨库使用 BIGINT 外键。
+		{"000023_custom_ai_models.up.sql", "ALTER TABLE ai_generation_sessions ADD COLUMN model_id BIGINT REFERENCES ai_models(id);"},
 	} {
 		sql, err := migrations.FS.ReadFile(tc.path)
 		if err != nil {
