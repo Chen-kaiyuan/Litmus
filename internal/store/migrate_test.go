@@ -14,7 +14,7 @@ import (
 	"github.com/Chen-kaiyuan/Litmus/migrations"
 )
 
-func TestMigrationsUsePortableSchema(t *testing.T) {
+func TestCustomAIModelMigrationPortableSchema(t *testing.T) {
 	for _, tc := range []struct {
 		path, declaration string
 	}{
