@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -195,6 +196,34 @@ func TestUpdateAIModelBlankKeyPreservesCiphertext(t *testing.T) {
 	}
 }
 
+func TestUpdateAIModelNewKeyRepairsCorruptCiphertext(t *testing.T) {
+	s, db := newAIModelServiceForTest(t)
+	created, err := s.CreateAIModel(adminIdentity(), validAIModelInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&store.AIModel{}).Where("id = ?", created.ID).
+		Update("api_key_ciphertext", "corrupt-ciphertext").Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpdateAIModel(adminIdentity(), created.ID, AIModelPatch{
+		DisplayName: ptr(" repaired "), APIKey: ptr("replacement-secret"),
+	}); err != nil {
+		t.Fatalf("提供新 API Key 时不应依赖损坏旧密文: %v", err)
+	}
+	var row store.AIModel
+	if err := db.First(&row, created.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	plain, err := store.Decrypt(testEncryptionKey(t), row.APIKeyCiphertext)
+	if err != nil || string(plain) != "replacement-secret" {
+		t.Fatalf("新 API Key 未正确修复密文: err=%v", err)
+	}
+	if row.DisplayName != "repaired" {
+		t.Fatalf("同事务其他字段未保存: %q", row.DisplayName)
+	}
+}
+
 func TestAIModelInputValidation(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -277,7 +306,32 @@ func TestAIModelDefaultUniqueness(t *testing.T) {
 	}
 }
 
-func TestAIModelDisabledDefaultAndSetDefaultRejection(t *testing.T) {
+func TestAIModelDisableDefaultRejected(t *testing.T) {
+	s, db := newAIModelServiceForTest(t)
+	created, err := s.CreateAIModel(adminIdentity(), validAIModelInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetDefaultAIModel(adminIdentity(), created.ID); err != nil {
+		t.Fatal(err)
+	}
+	oldRuntime := s.holders.AI.Get()
+	if _, err := s.UpdateAIModel(adminIdentity(), created.ID, AIModelPatch{Enabled: ptr(false)}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("停用默认模型 err=%v, want ErrConflict", err)
+	}
+	var row store.AIModel
+	if err := db.First(&row, created.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !row.Enabled || !row.IsDefault {
+		t.Fatal("被拒绝的默认模型停用不应写库")
+	}
+	if current := s.holders.AI.Get(); current.Provider != oldRuntime.Provider || current.DefaultModelID != created.ID {
+		t.Fatal("被拒绝的默认模型停用不应替换运行时")
+	}
+}
+
+func TestAIModelAnomalousDisabledDefaultNeverFallsBackToLegacy(t *testing.T) {
 	_, db := newSettingsDB(t)
 	cfg := config.Default()
 	cfg.AI = config.AIConfig{Type: ai.TypeMock, MockResponses: []string{"legacy"}}
@@ -292,18 +346,22 @@ func TestAIModelDisabledDefaultAndSetDefaultRejection(t *testing.T) {
 	if err := s.SetDefaultAIModel(adminIdentity(), created.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.UpdateAIModel(adminIdentity(), created.ID, AIModelPatch{Enabled: ptr(false)}); err != nil {
+	// 模拟历史或异常数据绕过 service 留下停用的默认模型。
+	if err := db.Model(&store.AIModel{}).Where("id = ?", created.ID).Update("enabled", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Rebuild(); err != nil {
 		t.Fatal(err)
 	}
 	rt := s.holders.AI.Get()
-	if rt.Provider == nil || rt.Type != ai.TypeMock {
-		t.Fatal("测试应保留可检测的 legacy mock 运行时")
+	if rt.Provider != nil || rt.Type != "" || rt.Model != "" {
+		t.Fatalf("停用默认模型不应暴露 legacy 运行时: %+v", rt)
+	}
+	if rt.DefaultModelID != created.ID {
+		t.Fatalf("默认模型 ID 丢失: %d", rt.DefaultModelID)
 	}
 	if _, err := rt.Resolve(0); !errors.Is(err, ErrInvalidArgument) {
-		t.Fatalf("停用默认模型不应回退 legacy: %v", err)
-	}
-	if _, err := rt.Resolve(created.ID); !errors.Is(err, ErrInvalidArgument) {
-		t.Fatalf("显式解析停用模型应失败: %v", err)
+		t.Fatalf("停用默认模型 Resolve(0) 应失败: %v", err)
 	}
 	if err := s.SetDefaultAIModel(adminIdentity(), created.ID); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("停用模型设默认应失败: %v", err)
@@ -350,6 +408,278 @@ func TestAIModelDeleteDefaultOrReferencedConflict(t *testing.T) {
 	var count int64
 	if err := db.Model(&store.AIModel{}).Where("id = ?", referenced.ID).Count(&count).Error; err != nil || count != 1 {
 		t.Fatalf("冲突删除不应移除模型: count=%d err=%v", count, err)
+	}
+}
+
+func TestAIModelDisjointPatchesAcrossServicesDoNotLoseFields(t *testing.T) {
+	s1, db := newAIModelServiceForTest(t)
+	created, err := s1.CreateAIModel(adminIdentity(), validAIModelInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2 := NewSettingsService(db, testSettingsKey(), config.Default(), NewIntegrationHolders())
+
+	// 让第一个实例在读取后暂停，第二个实例先完成不相交 PATCH。PostgreSQL 的行锁会
+	// 串行化此处；SQLite immediate 事务下由超时放行，两种路径最终都必须保留双方字段。
+	const callbackName = "test:pause_first_ai_model_patch"
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var paused atomic.Bool
+	if err := db.Callback().Query().After("gorm:after_query").Register(callbackName, func(tx *gorm.DB) {
+		if tx.Statement.Table != "ai_models" {
+			return
+		}
+		if _, ok := tx.Statement.Dest.(*store.AIModel); !ok {
+			return
+		}
+		if paused.CompareAndSwap(false, true) {
+			close(entered)
+			<-release
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Callback().Query().Remove(callbackName) })
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := s1.UpdateAIModel(adminIdentity(), created.ID, AIModelPatch{APIKey: ptr("new-secret")})
+		firstDone <- err
+	}()
+	<-entered
+	var secondErr error
+	secondDone := make(chan struct{})
+	go func() {
+		_, secondErr = s2.UpdateAIModel(adminIdentity(), created.ID, AIModelPatch{DisplayName: ptr("renamed-by-other")})
+		close(secondDone)
+	}()
+	select {
+	case <-secondDone:
+	case <-time.After(250 * time.Millisecond):
+	}
+	close(release)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("第一个实例更新失败: %v", err)
+	}
+	<-secondDone
+	if secondErr != nil {
+		t.Fatalf("第二个实例更新失败: %v", secondErr)
+	}
+
+	var row store.AIModel
+	if err := db.First(&row, created.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if row.DisplayName != "renamed-by-other" {
+		t.Fatalf("整行覆盖丢失了另一实例的 DisplayName: %q", row.DisplayName)
+	}
+	plain, err := store.Decrypt(testEncryptionKey(t), row.APIKeyCiphertext)
+	if err != nil || string(plain) != "new-secret" {
+		t.Fatalf("整行覆盖丢失了另一实例的 API Key: err=%v", err)
+	}
+}
+
+func TestAIModelDeleteFailsWhenDefaultChangesBeforeDelete(t *testing.T) {
+	s, db := newAIModelServiceForTest(t)
+	created, err := s.CreateAIModel(adminIdentity(), validAIModelInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// SQLite 无法复现 PostgreSQL 两事务行锁交错，用同事务真实写入模拟默认检查后的
+	// 竞争切换；DELETE 必须再次以 is_default=false 约束目标，不能删除新默认。
+	const callbackName = "test:promote_ai_model_before_delete"
+	if err := db.Callback().Delete().Before("gorm:delete").Register(callbackName, func(tx *gorm.DB) {
+		if tx.Statement.Table == "ai_models" {
+			tx.Exec("UPDATE ai_models SET is_default = true WHERE id = ?", created.ID)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Callback().Delete().Remove(callbackName) })
+	if err := s.DeleteAIModel(adminIdentity(), created.ID); !errors.Is(err, ErrConflict) {
+		t.Fatalf("默认切换后的删除 err=%v, want ErrConflict", err)
+	}
+	var count int64
+	if err := db.Model(&store.AIModel{}).Where("id = ?", created.ID).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatal("竞态删除不应移除已经设为默认的模型")
+	}
+}
+
+func TestAIModelConcurrentSetDefaultAndDeleteAcrossServices(t *testing.T) {
+	for i := 0; i < 6; i++ {
+		s1, db := newAIModelServiceForTest(t)
+		first, err := s1.CreateAIModel(adminIdentity(), validAIModelInput())
+		if err != nil {
+			t.Fatal(err)
+		}
+		secondInput := validAIModelInput()
+		secondInput.ModelID = "delete-race-target"
+		second, err := s1.CreateAIModel(adminIdentity(), secondInput)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s1.SetDefaultAIModel(adminIdentity(), first.ID); err != nil {
+			t.Fatal(err)
+		}
+		s2 := NewSettingsService(db, testSettingsKey(), config.Default(), NewIntegrationHolders())
+		start := make(chan struct{})
+		deleteDone := make(chan error, 1)
+		defaultDone := make(chan error, 1)
+		go func() {
+			<-start
+			deleteDone <- s1.DeleteAIModel(adminIdentity(), second.ID)
+		}()
+		go func() {
+			<-start
+			defaultDone <- s2.SetDefaultAIModel(adminIdentity(), second.ID)
+		}()
+		close(start)
+		deleteErr, defaultErr := <-deleteDone, <-defaultDone
+
+		var target store.AIModel
+		err = db.First(&target, second.ID).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			if deleteErr != nil || !errors.Is(defaultErr, ErrNotFound) {
+				t.Fatalf("删除先提交时 SetDefault 应失败: delete=%v default=%v", deleteErr, defaultErr)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if target.IsDefault {
+			if defaultErr != nil || !errors.Is(deleteErr, ErrConflict) {
+				t.Fatalf("默认切换先提交时 Delete 应冲突: delete=%v default=%v", deleteErr, defaultErr)
+			}
+		}
+		var defaults int64
+		if err := db.Model(&store.AIModel{}).Where("is_default = ?", true).Count(&defaults).Error; err != nil {
+			t.Fatal(err)
+		}
+		if defaults != 1 {
+			t.Fatalf("竞态后默认模型数=%d, delete=%v default=%v", defaults, deleteErr, defaultErr)
+		}
+	}
+}
+
+func TestAIModelWriteRollbackWhenCandidateRebuildFails(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		act       func(*SettingsService, *store.AIModel, *store.AIModel) error
+		assertRow func(*testing.T, *gorm.DB, *store.AIModel, *store.AIModel)
+	}{
+		{
+			name: "Create",
+			act: func(s *SettingsService, _, _ *store.AIModel) error {
+				in := validAIModelInput()
+				in.ModelID = "create-rollback"
+				_, err := s.CreateAIModel(adminIdentity(), in)
+				return err
+			},
+			assertRow: func(t *testing.T, db *gorm.DB, _, _ *store.AIModel) {
+				var count int64
+				if err := db.Model(&store.AIModel{}).Where("model_id = ?", "create-rollback").Count(&count).Error; err != nil {
+					t.Fatal(err)
+				}
+				if count != 0 {
+					t.Fatal("候选重建失败后新建模型未回滚")
+				}
+			},
+		},
+		{
+			name: "Update",
+			act: func(s *SettingsService, first, _ *store.AIModel) error {
+				_, err := s.UpdateAIModel(adminIdentity(), first.ID, AIModelPatch{DisplayName: ptr("不应提交")})
+				return err
+			},
+			assertRow: func(t *testing.T, db *gorm.DB, first, _ *store.AIModel) {
+				var row store.AIModel
+				if err := db.First(&row, first.ID).Error; err != nil {
+					t.Fatal(err)
+				}
+				if row.DisplayName != first.DisplayName {
+					t.Fatalf("候选重建失败后更新未回滚: %q", row.DisplayName)
+				}
+			},
+		},
+		{
+			name: "SetDefault",
+			act: func(s *SettingsService, _, second *store.AIModel) error {
+				return s.SetDefaultAIModel(adminIdentity(), second.ID)
+			},
+			assertRow: func(t *testing.T, db *gorm.DB, first, second *store.AIModel) {
+				var rows []store.AIModel
+				if err := db.Where("id IN ?", []int64{first.ID, second.ID}).Find(&rows).Error; err != nil {
+					t.Fatal(err)
+				}
+				for _, row := range rows {
+					wantDefault := row.ID == first.ID
+					if row.IsDefault != wantDefault {
+						t.Fatalf("候选重建失败后默认切换未回滚: %+v", rows)
+					}
+				}
+			},
+		},
+		{
+			name: "Delete",
+			act: func(s *SettingsService, _, second *store.AIModel) error {
+				return s.DeleteAIModel(adminIdentity(), second.ID)
+			},
+			assertRow: func(t *testing.T, db *gorm.DB, _, second *store.AIModel) {
+				var count int64
+				if err := db.Model(&store.AIModel{}).Where("id = ?", second.ID).Count(&count).Error; err != nil {
+					t.Fatal(err)
+				}
+				if count != 1 {
+					t.Fatal("候选重建失败后删除未回滚")
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, db := newAIModelServiceForTest(t)
+			firstView, err := s.CreateAIModel(adminIdentity(), validAIModelInput())
+			if err != nil {
+				t.Fatal(err)
+			}
+			secondInput := validAIModelInput()
+			secondInput.ModelID = "second"
+			secondInput.DisplayName = "第二模型"
+			secondView, err := s.CreateAIModel(adminIdentity(), secondInput)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.SetDefaultAIModel(adminIdentity(), firstView.ID); err != nil {
+				t.Fatal(err)
+			}
+			var first, second store.AIModel
+			if err := db.First(&first, firstView.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.First(&second, secondView.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			oldRuntime := s.holders.AI.Get()
+			if err := db.Create(&store.AIModel{
+				APIFormat: "openai-chat", ModelID: "broken", BaseURL: "https://example.com/v1",
+				APIKeyCiphertext: "not-valid-ciphertext", Enabled: true,
+			}).Error; err != nil {
+				t.Fatal(err)
+			}
+
+			if err := tc.act(s, &first, &second); err == nil {
+				t.Fatal("存在损坏密文时写操作应因候选重建失败而返回错误")
+			}
+			tc.assertRow(t, db, &first, &second)
+			currentRuntime := s.holders.AI.Get()
+			if currentRuntime.Provider != oldRuntime.Provider || currentRuntime.DefaultModelID != oldRuntime.DefaultModelID ||
+				currentRuntime.Model != oldRuntime.Model {
+				t.Fatal("候选重建失败不应替换已发布运行时")
+			}
+		})
 	}
 }
 

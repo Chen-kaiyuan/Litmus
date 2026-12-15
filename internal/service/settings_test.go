@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -381,6 +382,22 @@ func TestLegacyAIModelMigrationSeedsEncryptedDefaultOnce(t *testing.T) {
 	rt := holders.AI.Get()
 	if rt.DefaultModelID != row.ID || rt.Type != "openai-chat" || rt.Model != row.ModelID || rt.Models[row.ID].Provider == nil {
 		t.Fatalf("legacy 默认运行时异常: %+v", rt)
+	}
+}
+
+func TestLegacyAIModelMigrationRejectsBaseURLEmptyAfterNormalization(t *testing.T) {
+	_, db := newSettingsDB(t)
+	cfg := settingsCfgWithAI(" / ")
+	svc := NewSettingsService(db, testSettingsKey(), cfg, NewIntegrationHolders())
+	if err := svc.EnsureSettings(cfg); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("规范化后为空的 legacy BaseURL err=%v, want ErrInvalidArgument", err)
+	}
+	var count int64
+	if err := db.Model(&store.AIModel{}).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatal("非法 legacy 配置不应写入业务模型")
 	}
 }
 

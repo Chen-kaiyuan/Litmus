@@ -466,8 +466,12 @@ func (s *SettingsService) rebuild() error {
 	if err != nil {
 		return err
 	}
-	rt, err := s.buildAIModelRuntime(snap)
-	if err != nil {
+	var rt AIRuntime
+	if err := s.db.Transaction(func(tx *gorm.DB) error {
+		var err error
+		rt, err = s.buildAIModelRuntime(tx, snap)
+		return err
+	}); err != nil {
 		return err
 	}
 	if s.holders == nil {

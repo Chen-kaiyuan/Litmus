@@ -85,7 +85,7 @@ func (s *SettingsService) ListAIModels(actor *Identity) ([]AIModelView, error) {
 	return views, nil
 }
 
-// CreateAIModel 创建模型并立即重建运行时。
+// CreateAIModel 创建模型，候选运行时构建成功且事务提交后立即发布。
 func (s *SettingsService) CreateAIModel(actor *Identity, in AIModelInput) (*AIModelView, error) {
 	if err := RequireAdmin(actor); err != nil {
 		return nil, err
@@ -109,17 +109,19 @@ func (s *SettingsService) CreateAIModel(actor *Identity, in AIModelInput) (*AIMo
 
 	s.modelMu.Lock()
 	defer s.modelMu.Unlock()
-	if err := s.db.Create(&row).Error; err != nil {
-		return nil, fmt.Errorf("创建 AI 模型: %w", err)
-	}
-	if err := s.rebuild(); err != nil {
+	if err := s.commitAIModelChange(func(tx *gorm.DB) error {
+		if err := tx.Create(&row).Error; err != nil {
+			return fmt.Errorf("创建 AI 模型: %w", err)
+		}
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	view := newAIModelView(row, in.APIKey)
 	return &view, nil
 }
 
-// UpdateAIModel 更新模型并立即重建运行时；空 API Key 保留原密文。
+// UpdateAIModel 仅更新补丁字段；空 API Key 保留原密文，提供新 Key 时不读取旧密文。
 func (s *SettingsService) UpdateAIModel(actor *Identity, modelID int64, patch AIModelPatch) (*AIModelView, error) {
 	if err := RequireAdmin(actor); err != nil {
 		return nil, err
@@ -131,67 +133,100 @@ func (s *SettingsService) UpdateAIModel(actor *Identity, modelID int64, patch AI
 
 	s.modelMu.Lock()
 	defer s.modelMu.Unlock()
-	row, err := loadAIModel(s.db, modelID)
-	if err != nil {
-		return nil, err
-	}
-	plain, err := s.decryptAIModelKey(row)
-	if err != nil {
-		return nil, err
-	}
-	next := row
-	if patch.APIFormat != nil {
-		next.APIFormat = *patch.APIFormat
-	}
-	if patch.ModelID != nil {
-		next.ModelID = *patch.ModelID
-	}
-	if patch.DisplayName != nil {
-		next.DisplayName = strings.TrimSpace(*patch.DisplayName)
-	}
-	if patch.BaseURL != nil {
-		next.BaseURL = *patch.BaseURL
-	}
-	if patch.Temperature != nil {
-		next.Temperature = *patch.Temperature
-	}
-	if patch.VisionEnabled != nil {
-		next.VisionEnabled = *patch.VisionEnabled
-	}
-	if patch.Enabled != nil {
-		next.Enabled = *patch.Enabled
-	}
-	next.APIFormat, next.ModelID, next.BaseURL, err = validateAIModelFields(next.APIFormat, next.ModelID, next.BaseURL, next.Temperature)
-	if err != nil {
-		return nil, err
-	}
-	if patch.APIKey != nil && strings.TrimSpace(*patch.APIKey) != "" {
-		plain = *patch.APIKey
-		next.APIKeyCiphertext, err = s.encryptAIModelKey(plain)
+	var next store.AIModel
+	var plain string
+	err := s.commitAIModelChange(func(tx *gorm.DB) error {
+		row, err := loadAIModelForUpdate(tx, modelID)
 		if err != nil {
-			return nil, err
+			return err
 		}
-	}
-	next.UpdatedAt = time.Now()
-	if err := s.db.Save(&next).Error; err != nil {
-		return nil, fmt.Errorf("更新 AI 模型: %w", err)
-	}
-	if err := s.rebuild(); err != nil {
+		if row.IsDefault && patch.Enabled != nil && !*patch.Enabled {
+			return fmt.Errorf("%w: 默认 AI 模型不能停用，请先切换默认模型", ErrConflict)
+		}
+		next = row
+		updates := map[string]any{}
+		if patch.APIFormat != nil {
+			next.APIFormat = *patch.APIFormat
+		}
+		if patch.ModelID != nil {
+			next.ModelID = *patch.ModelID
+		}
+		if patch.DisplayName != nil {
+			next.DisplayName = strings.TrimSpace(*patch.DisplayName)
+		}
+		if patch.BaseURL != nil {
+			next.BaseURL = *patch.BaseURL
+		}
+		if patch.Temperature != nil {
+			next.Temperature = *patch.Temperature
+		}
+		if patch.VisionEnabled != nil {
+			next.VisionEnabled = *patch.VisionEnabled
+		}
+		if patch.Enabled != nil {
+			next.Enabled = *patch.Enabled
+		}
+		next.APIFormat, next.ModelID, next.BaseURL, err = validateAIModelFields(next.APIFormat, next.ModelID, next.BaseURL, next.Temperature)
+		if err != nil {
+			return err
+		}
+		if patch.APIFormat != nil {
+			updates["api_format"] = next.APIFormat
+		}
+		if patch.ModelID != nil {
+			updates["model_id"] = next.ModelID
+		}
+		if patch.DisplayName != nil {
+			updates["display_name"] = next.DisplayName
+		}
+		if patch.BaseURL != nil {
+			updates["base_url"] = next.BaseURL
+		}
+		if patch.Temperature != nil {
+			updates["temperature"] = next.Temperature
+		}
+		if patch.VisionEnabled != nil {
+			updates["vision_enabled"] = next.VisionEnabled
+		}
+		if patch.Enabled != nil {
+			updates["enabled"] = next.Enabled
+		}
+		if patch.APIKey != nil && strings.TrimSpace(*patch.APIKey) != "" {
+			plain = *patch.APIKey
+			next.APIKeyCiphertext, err = s.encryptAIModelKey(plain)
+			if err != nil {
+				return err
+			}
+			updates["api_key_ciphertext"] = next.APIKeyCiphertext
+		} else {
+			plain, err = s.decryptAIModelKey(row)
+			if err != nil {
+				return err
+			}
+		}
+		updates["updated_at"] = time.Now()
+		if err := tx.Model(&store.AIModel{}).Where("id = ?", modelID).Updates(updates).Error; err != nil {
+			return fmt.Errorf("更新 AI 模型: %w", err)
+		}
+		next, err = loadAIModelForUpdate(tx, modelID)
+		return err
+	})
+	if err != nil {
 		return nil, err
 	}
 	view := newAIModelView(next, plain)
 	return &view, nil
 }
 
-// SetDefaultAIModel 将一个启用模型设为全局唯一默认模型并立即重建运行时。
+// SetDefaultAIModel 将一个启用模型设为全局唯一默认模型，并在事务提交后发布运行时。
 func (s *SettingsService) SetDefaultAIModel(actor *Identity, modelID int64) error {
 	if err := RequireAdmin(actor); err != nil {
 		return err
 	}
 	s.modelMu.Lock()
 	defer s.modelMu.Unlock()
-	err := s.db.Transaction(func(tx *gorm.DB) error {
-		row, err := loadAIModel(tx, modelID)
+	return s.commitAIModelChange(func(tx *gorm.DB) error {
+		row, err := loadAIModelForUpdate(tx, modelID)
 		if err != nil {
 			return err
 		}
@@ -212,21 +247,17 @@ func (s *SettingsService) SetDefaultAIModel(actor *Identity, modelID int64) erro
 		}
 		return nil
 	})
-	if err != nil {
-		return err
-	}
-	return s.rebuild()
 }
 
-// DeleteAIModel 删除未设为默认且未被生成会话引用的模型，并立即重建运行时。
+// DeleteAIModel 删除未设为默认且未被生成会话引用的模型，并在事务提交后发布运行时。
 func (s *SettingsService) DeleteAIModel(actor *Identity, modelID int64) error {
 	if err := RequireAdmin(actor); err != nil {
 		return err
 	}
 	s.modelMu.Lock()
 	defer s.modelMu.Unlock()
-	err := s.db.Transaction(func(tx *gorm.DB) error {
-		row, err := loadAIModel(tx, modelID)
+	return s.commitAIModelChange(func(tx *gorm.DB) error {
+		row, err := loadAIModelForUpdate(tx, modelID)
 		if err != nil {
 			return err
 		}
@@ -240,19 +271,38 @@ func (s *SettingsService) DeleteAIModel(actor *Identity, modelID int64) error {
 		if refs > 0 {
 			return fmt.Errorf("%w: AI 模型仍被 %d 个生成会话引用，不能删除", ErrConflict, refs)
 		}
-		res := tx.Delete(&store.AIModel{}, modelID)
+		res := tx.Where("id = ? AND is_default = ?", modelID, false).Delete(&store.AIModel{})
 		if res.Error != nil {
 			return fmt.Errorf("删除 AI 模型: %w", res.Error)
 		}
 		if res.RowsAffected == 0 {
-			return ErrNotFound
+			return fmt.Errorf("%w: AI 模型默认状态已变化或已被删除", ErrConflict)
 		}
 		return nil
 	})
+}
+
+// commitAIModelChange 在写入事务的可见状态上构建候选 AI 运行时；任何构建错误都会
+// 回滚写入，只有事务成功提交后才发布 Holder。构造 Provider 不发起外部请求。
+func (s *SettingsService) commitAIModelChange(change func(*gorm.DB) error) error {
+	snap, err := s.Snapshot()
 	if err != nil {
 		return err
 	}
-	return s.rebuild()
+	var candidate AIRuntime
+	if err := s.db.Transaction(func(tx *gorm.DB) error {
+		if err := change(tx); err != nil {
+			return err
+		}
+		candidate, err = s.buildAIModelRuntime(tx, snap)
+		return err
+	}); err != nil {
+		return err
+	}
+	if s.holders != nil {
+		s.holders.AI.Set(candidate)
+	}
+	return nil
 }
 
 // TestAIModel 使用候选配置发送最小真实请求。savedModelID 非零时校验已保存模型已启用，
@@ -296,10 +346,10 @@ func (s *SettingsService) TestAIModel(actor *Identity, savedModelID int64, in AI
 	return nil
 }
 
-// buildAIModelRuntime 在 legacy 运行时之上装配全新模型 map；默认模型即使停用也保留
-// DefaultModelID，使 Resolve(0) 明确失败而不是静默回退 legacy。
-func (s *SettingsService) buildAIModelRuntime(snap IntegrationsSnapshot) (AIRuntime, error) {
-	if err := s.seedLegacyAIModel(snap); err != nil {
+// buildAIModelRuntime 使用调用方事务装配全新模型 map；存在默认模型时先清除 legacy
+// 对外 Provider，只有启用默认才填入具体 Provider，异常停用默认也不会静默回退。
+func (s *SettingsService) buildAIModelRuntime(tx *gorm.DB, snap IntegrationsSnapshot) (AIRuntime, error) {
+	if err := s.seedLegacyAIModel(tx, snap); err != nil {
 		return AIRuntime{}, err
 	}
 	rt, err := buildAIRuntime(s.cfg, snap)
@@ -307,7 +357,7 @@ func (s *SettingsService) buildAIModelRuntime(snap IntegrationsSnapshot) (AIRunt
 		return AIRuntime{}, err
 	}
 	var rows []store.AIModel
-	if err := s.db.Order("id").Find(&rows).Error; err != nil {
+	if err := tx.Order("id").Find(&rows).Error; err != nil {
 		return AIRuntime{}, fmt.Errorf("查询 AI 模型注册表: %w", err)
 	}
 	rt.Models = make(map[int64]AIModelRuntime, len(rows))
@@ -329,6 +379,9 @@ func (s *SettingsService) buildAIModelRuntime(snap IntegrationsSnapshot) (AIRunt
 		if row.IsDefault {
 			rt.DefaultModelID = row.ID
 			rt.DefaultVision = row.VisionEnabled
+			rt.Provider = nil
+			rt.Type = ""
+			rt.Model = ""
 			if row.Enabled {
 				rt.Provider = provider
 				rt.Type = row.APIFormat
@@ -340,10 +393,21 @@ func (s *SettingsService) buildAIModelRuntime(snap IntegrationsSnapshot) (AIRunt
 }
 
 // seedLegacyAIModel 仅在空表且旧 OpenAI 兼容配置完整时种子一条默认业务模型。
-// modelMu 串行化本进程重建，ON CONFLICT DO NOTHING 与数据库唯一索引兜底并发启动。
-func (s *SettingsService) seedLegacyAIModel(snap IntegrationsSnapshot) error {
+// 调用方提供事务；写库前使用与 CRUD 相同的规范化与字段校验。
+func (s *SettingsService) seedLegacyAIModel(tx *gorm.DB, snap IntegrationsSnapshot) error {
 	if s.cfg.AI.Type != ai.TypeOpenAICompat || !snap.AI.Enabled {
 		return nil
+	}
+	var count int64
+	if err := tx.Model(&store.AIModel{}).Count(&count).Error; err != nil {
+		return fmt.Errorf("检查 AI 模型注册表: %w", err)
+	}
+	if count != 0 {
+		return nil
+	}
+	format, modelID, baseURL, err := validateAIModelFields(aiModelFormatOpenAIChat, snap.AI.Model, snap.AI.BaseURL, s.cfg.AI.Temperature)
+	if err != nil {
+		return fmt.Errorf("legacy AI 模型配置非法: %w", err)
 	}
 	key, err := s.sec.EncryptionKeyBytes()
 	if err != nil {
@@ -353,25 +417,15 @@ func (s *SettingsService) seedLegacyAIModel(snap IntegrationsSnapshot) error {
 	if err != nil {
 		return fmt.Errorf("加密迁移的 legacy AI API Key: %w", err)
 	}
-	return s.db.Transaction(func(tx *gorm.DB) error {
-		var count int64
-		if err := tx.Model(&store.AIModel{}).Count(&count).Error; err != nil {
-			return fmt.Errorf("检查 AI 模型注册表: %w", err)
-		}
-		if count != 0 {
-			return nil
-		}
-		baseURL := strings.TrimRight(strings.TrimSpace(snap.AI.BaseURL), "/")
-		row := store.AIModel{
-			APIFormat: aiModelFormatOpenAIChat, ModelID: snap.AI.Model, DisplayName: snap.AI.Model,
-			BaseURL: baseURL, APIKeyCiphertext: ciphertext, Temperature: s.cfg.AI.Temperature,
-			Enabled: true, IsDefault: true,
-		}
-		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
-			return fmt.Errorf("迁移 legacy AI 模型: %w", err)
-		}
-		return nil
-	})
+	row := store.AIModel{
+		APIFormat: format, ModelID: modelID, DisplayName: modelID,
+		BaseURL: baseURL, APIKeyCiphertext: ciphertext, Temperature: s.cfg.AI.Temperature,
+		Enabled: true, IsDefault: true,
+	}
+	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
+		return fmt.Errorf("迁移 legacy AI 模型: %w", err)
+	}
+	return nil
 }
 
 func newAIModelProvider(format, modelID, baseURL, apiKey string, temperature float64) (ai.Provider, error) {
@@ -440,6 +494,13 @@ func newAIModelView(row store.AIModel, plain string) AIModelView {
 		VisionEnabled: row.VisionEnabled, Enabled: row.Enabled, IsDefault: row.IsDefault,
 		CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
 	}
+}
+
+func loadAIModelForUpdate(tx *gorm.DB, modelID int64) (store.AIModel, error) {
+	if tx.Dialector.Name() == "postgres" {
+		tx = tx.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	return loadAIModel(tx, modelID)
 }
 
 func loadAIModel(tx *gorm.DB, modelID int64) (store.AIModel, error) {
