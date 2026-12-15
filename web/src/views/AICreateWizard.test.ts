@@ -1,8 +1,9 @@
-import { createApp, defineComponent, h, nextTick, type App, type VNode } from 'vue'
+import { createApp, defineComponent, h, nextTick, ref, type App, type VNode } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { getGenerationOptions } from '@/api/admin'
 import { createGeneration } from '@/api/litmus'
+import { ElMessage } from 'element-plus'
 import type { GenerationDetail, GenerationOptions } from '@/api/types'
 import GenerationWizardDialog from '@/components/GenerationWizardDialog.vue'
 
@@ -28,7 +29,21 @@ vi.mock('vue-router', () => ({
   useRouter: () => ({ push: router.push }),
 }))
 
-const mounted: Array<{ app: App; container: HTMLElement }> = []
+const mounted: Array<{ app: App; container: HTMLElement; setVisible: (value: boolean) => void }> = []
+
+function deferred<T>(): {
+  promise: Promise<T>
+  resolve: (value: T) => void
+  reject: (reason: unknown) => void
+} {
+  let resolve!: (value: T) => void
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
 
 function renderSlot(slot: (() => VNode[]) | undefined): VNode[] {
   return slot?.() ?? []
@@ -36,9 +51,18 @@ function renderSlot(slot: (() => VNode[]) | undefined): VNode[] {
 
 const stubs = {
   'el-dialog': defineComponent({
-    props: { modelValue: { type: Boolean, default: false }, title: { type: String, default: '' } },
-    setup: (props, { slots }) => () => props.modelValue
-      ? h('section', [h('h2', props.title), renderSlot(slots.default), renderSlot(slots.footer)])
+    props: {
+      modelValue: { type: Boolean, default: false },
+      title: { type: String, default: '' },
+      showClose: { type: Boolean, default: true },
+      closeOnPressEscape: { type: Boolean, default: true },
+    },
+    setup: (props, { slots, attrs }) => () => props.modelValue
+      ? h('section', {
+        'data-show-close': String(props.showClose),
+        'data-close-on-press-escape': String(props.closeOnPressEscape),
+        'data-before-close': String(typeof attrs['before-close'] === 'function'),
+      }, [h('h2', props.title), renderSlot(slots.default), renderSlot(slots.footer)])
       : null,
   }),
   'el-form': defineComponent({
@@ -49,10 +73,11 @@ const stubs = {
     setup: (props, { slots }) => () => h('label', [props.label, renderSlot(slots.default)]),
   }),
   'el-input': defineComponent({
-    props: { modelValue: { type: String, default: '' }, type: { type: String, default: 'text' } },
+    props: { modelValue: { type: String, default: '' }, type: { type: String, default: 'text' }, disabled: { type: Boolean, default: false } },
     emits: ['update:modelValue'],
     setup: (props, { emit, attrs }) => () => h(props.type === 'textarea' ? 'textarea' : 'input', {
       ...attrs,
+      disabled: props.disabled,
       type: props.type === 'textarea' ? undefined : props.type,
       value: props.modelValue,
       onInput: (event: Event) => emit('update:modelValue', (event.target as HTMLInputElement).value),
@@ -77,11 +102,12 @@ const stubs = {
     setup: (props) => () => h('option', { value: props.value }, props.label),
   }),
   'el-radio-group': defineComponent({
-    props: { modelValue: { type: String, default: '' } },
+    props: { modelValue: { type: String, default: '' }, disabled: { type: Boolean, default: false } },
     emits: ['update:modelValue'],
     setup: (props, { emit, slots }) => () => h('select', {
       'data-test': 'prd-source',
       value: props.modelValue,
+      disabled: props.disabled,
       onChange: (event: Event) => emit('update:modelValue', (event.target as HTMLSelectElement).value),
     }, renderSlot(slots.default)),
   }),
@@ -90,11 +116,12 @@ const stubs = {
     setup: (props, { slots }) => () => h('option', { value: props.value }, renderSlot(slots.default)),
   }),
   'el-upload': defineComponent({
-    props: { onChange: { type: Function, required: true } },
+    props: { onChange: { type: Function, required: true }, accept: { type: String, default: '' } },
     setup: (props, { slots }) => () => h('div', [
       h('input', {
         type: 'file',
         'data-test': 'prd-file',
+        accept: props.accept,
         onChange: (event: Event) => {
           const file = (event.target as HTMLInputElement).files?.[0]
           if (file) props.onChange({ name: file.name, raw: file })
@@ -135,12 +162,31 @@ async function flush(): Promise<void> {
 async function mountWizard(): Promise<HTMLElement> {
   const container = document.createElement('div')
   document.body.appendChild(container)
-  const app = createApp(GenerationWizardDialog, { projectId: 'p1', modelValue: true })
+  let setVisible: (value: boolean) => void = () => {}
+  const Host = defineComponent({
+    setup: () => {
+      const visible = ref(true)
+      setVisible = (value: boolean) => { visible.value = value }
+      return () => h(GenerationWizardDialog, {
+        projectId: 'p1',
+        modelValue: visible.value,
+        'onUpdate:modelValue': (value: boolean) => { visible.value = value },
+      })
+    },
+  })
+  const app = createApp(Host)
   for (const [name, component] of Object.entries(stubs)) app.component(name, component)
   app.mount(container)
-  mounted.push({ app, container })
+  mounted.push({ app, container, setVisible })
   await flush()
   return container
+}
+
+async function setDialogVisible(container: HTMLElement, value: boolean): Promise<void> {
+  const mountedWizard = mounted.find(({ container: element }) => element === container)
+  if (!mountedWizard) throw new Error('找不到向导实例')
+  mountedWizard.setVisible(value)
+  await flush()
 }
 
 function query<T extends HTMLElement = HTMLElement>(container: HTMLElement, testId: string): T {
@@ -172,11 +218,11 @@ async function upload(
   container: HTMLElement,
   name: string,
   size: number,
-  content: string,
+  content: string | Promise<string>,
 ): Promise<ReturnType<typeof vi.fn>> {
   const file = new File(['x'], name, { type: 'text/plain' })
   Object.defineProperty(file, 'size', { value: size })
-  const readText = vi.fn().mockResolvedValue(content)
+  const readText = vi.fn().mockReturnValue(content instanceof Promise ? content : Promise.resolve(content))
   Object.defineProperty(file, 'text', { value: readText })
   const element = query<HTMLInputElement>(container, 'prd-file')
   Object.defineProperty(element, 'files', { configurable: true, value: [file] })
@@ -362,6 +408,241 @@ describe('AI 生成向导的 PRD / Figma 组合输入', () => {
     expect(query(container, 'wizard-error').textContent).toContain('generations.wizard.fileTooLarge')
     await click(container, 'submit-generation')
     expect(createGeneration).not.toHaveBeenCalled()
+  })
+
+  it('options 首次失败后可 inline 重试，成功后关闭重开不重复加载', async () => {
+    vi.mocked(getGenerationOptions)
+      .mockRejectedValueOnce(new Error('temporary failure'))
+      .mockResolvedValue(generationOptions())
+    const container = await mountWizard()
+    expect(query(container, 'options-error').textContent).toContain('temporary failure')
+
+    await click(container, 'retry-options')
+    expect(getGenerationOptions).toHaveBeenCalledTimes(2)
+    expect(container.querySelector('[data-test="options-error"]')).toBeNull()
+    expect(query<HTMLSelectElement>(container, 'model-selector').value).toBe('9')
+
+    await setDialogVisible(container, false)
+    await setDialogVisible(container, true)
+    expect(getGenerationOptions).toHaveBeenCalledTimes(2)
+  })
+
+  it('options 重试立即清旧错误并在 loading 期间防重复请求', async () => {
+    const retryRequest = deferred<GenerationOptions>()
+    vi.mocked(getGenerationOptions)
+      .mockRejectedValueOnce(new Error('temporary failure'))
+      .mockReturnValueOnce(retryRequest.promise)
+    const container = await mountWizard()
+    query(container, 'retry-options').dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await nextTick()
+
+    expect(container.querySelector('[data-test="options-error"]')).toBeNull()
+    expect(query<HTMLButtonElement>(container, 'submit-generation').disabled).toBe(true)
+    await click(container, 'submit-generation')
+    expect(getGenerationOptions).toHaveBeenCalledTimes(2)
+    expect(createGeneration).not.toHaveBeenCalled()
+    retryRequest.resolve(generationOptions())
+    await flush()
+    expect(query<HTMLSelectElement>(container, 'model-selector').value).toBe('9')
+  })
+
+  it('options 失败后关闭重开可重新加载', async () => {
+    vi.mocked(getGenerationOptions)
+      .mockRejectedValueOnce(new Error('temporary failure'))
+      .mockResolvedValue(generationOptions())
+    const container = await mountWizard()
+    await setDialogVisible(container, false)
+    await setDialogVisible(container, true)
+
+    expect(getGenerationOptions).toHaveBeenCalledTimes(2)
+    expect(container.querySelector('[data-test="options-error"]')).toBeNull()
+    expect(query<HTMLSelectElement>(container, 'model-selector').value).toBe('9')
+  })
+
+  it('连续 A/B 上传时旧慢读取不得覆盖新文件，读取中禁止提交', async () => {
+    const container = await mountWizard()
+    await select(container, 'prd-source', 'upload')
+    const readA = deferred<string>()
+    const readB = deferred<string>()
+    await upload(container, 'a.md', 10, readA.promise)
+    expect(query<HTMLButtonElement>(container, 'submit-generation').disabled).toBe(true)
+    await upload(container, 'b.md', 10, readB.promise)
+
+    readB.resolve('新文件 B')
+    await flush()
+    readA.resolve('旧文件 A')
+    await flush()
+    await click(container, 'submit-generation')
+
+    expect(createGeneration).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(createGeneration).mock.calls[0][1]).toMatchObject({
+      source: 'upload', ref: 'b.md', content: '新文件 B', model_id: '9',
+    })
+  })
+
+  it('关闭重开后旧文件读取不得写入新表单', async () => {
+    const container = await mountWizard()
+    await select(container, 'prd-source', 'upload')
+    const readA = deferred<string>()
+    await upload(container, 'a.md', 10, readA.promise)
+    await setDialogVisible(container, false)
+    await setDialogVisible(container, true)
+    await select(container, 'prd-source', 'upload')
+    readA.resolve('旧文件 A')
+    await flush()
+
+    expect(query<HTMLTextAreaElement>(container, 'prd-content').value).toBe('')
+    await click(container, 'submit-generation')
+    expect(createGeneration).not.toHaveBeenCalled()
+  })
+
+  it('合法 A 后选择超限 B 会清空 A，且不能凭 A 提交', async () => {
+    const container = await mountWizard()
+    await select(container, 'prd-source', 'upload')
+    await upload(container, 'a.md', 10, '旧 A')
+    await upload(container, 'b.md', 10 * 1024 * 1024 + 1, '不得读取')
+
+    expect(query<HTMLTextAreaElement>(container, 'prd-content').value).toBe('')
+    expect(query(container, 'wizard-error').textContent).toContain('generations.wizard.fileTooLarge')
+    await click(container, 'submit-generation')
+    expect(createGeneration).not.toHaveBeenCalled()
+  })
+
+  it('合法 A 后读取失败的 B 保持无文件状态，不显示旧读取错误', async () => {
+    const container = await mountWizard()
+    await select(container, 'prd-source', 'upload')
+    await upload(container, 'a.md', 10, '旧 A')
+    const readB = deferred<string>()
+    await upload(container, 'b.md', 10, readB.promise)
+    readB.reject(new Error('read failed'))
+    await flush()
+
+    expect(query<HTMLTextAreaElement>(container, 'prd-content').value).toBe('')
+    expect(query(container, 'wizard-error').textContent).toContain('generations.wizard.readFailed')
+    await click(container, 'submit-generation')
+    expect(createGeneration).not.toHaveBeenCalled()
+  })
+
+  it('不支持的上传扩展名 inline 拒绝且不读取，accept 与校验一致', async () => {
+    const container = await mountWizard()
+    await select(container, 'prd-source', 'upload')
+    expect(query<HTMLInputElement>(container, 'prd-file').accept).toBe('.md,.markdown,.txt,.text')
+    const readText = await upload(container, 'binary.png', 10, '乱码')
+
+    expect(readText).not.toHaveBeenCalled()
+    expect(query(container, 'wizard-error').textContent).toContain('generations.wizard.unsupportedFileType')
+    await click(container, 'submit-generation')
+    expect(createGeneration).not.toHaveBeenCalled()
+  })
+
+  it('恰好 200KiB 的上传 PRD 可提交', async () => {
+    const content = 'a'.repeat(200 * 1024)
+    const container = await mountWizard()
+    await select(container, 'prd-source', 'upload')
+    await upload(container, 'exact.md', 200 * 1024, content)
+    await click(container, 'submit-generation')
+
+    expect(createGeneration).toHaveBeenCalledWith('p1', {
+      source: 'upload', ref: 'exact.md', content, model_id: '9',
+    })
+  })
+
+  it('200KiB+1 的上传 PRD 拒绝且不能凭旧文件提交', async () => {
+    const content = 'a'.repeat(200 * 1024 + 1)
+    const container = await mountWizard()
+    await select(container, 'prd-source', 'upload')
+    await upload(container, 'a.md', 10, '旧 A')
+    await upload(container, 'oversized.md', 200 * 1024 + 1, content)
+
+    expect(query(container, 'wizard-error').textContent).toContain('generations.wizard.contentTooLarge')
+    await click(container, 'submit-generation')
+    expect(createGeneration).not.toHaveBeenCalled()
+  })
+
+  it('多字节 PRD 按 UTF-8 字节数判断 200KiB 边界', async () => {
+    const exact = '中'.repeat(Math.floor(200 * 1024 / 3)) + 'aa'
+    const container = await mountWizard()
+    await select(container, 'prd-source', 'upload')
+    await upload(container, 'exact.md', 10, exact)
+    await click(container, 'submit-generation')
+    expect(createGeneration).toHaveBeenCalledTimes(1)
+    await setDialogVisible(container, false)
+    await setDialogVisible(container, true)
+    await select(container, 'prd-source', 'upload')
+
+    const over = `${exact}a`
+    expect(over.length).toBeLessThan(200 * 1024)
+    await upload(container, 'over.md', 10, over)
+    expect(query(container, 'wizard-error').textContent).toContain('generations.wizard.contentTooLarge')
+    await click(container, 'submit-generation')
+    expect(createGeneration).toHaveBeenCalledTimes(1)
+  })
+
+  it('粘贴 PRD 在 submit 前按 UTF-8 字节数拒绝 200KiB+1', async () => {
+    const container = await mountWizard()
+    await input(container, 'prd-content', '中'.repeat(Math.floor(200 * 1024 / 3)) + 'aaa')
+    await click(container, 'submit-generation')
+
+    expect(query(container, 'wizard-error').textContent).toContain('generations.wizard.contentTooLarge')
+    expect(createGeneration).not.toHaveBeenCalled()
+  })
+
+  it('pending 提交禁用关闭交互，外部关闭重开后旧响应不得影响新会话', async () => {
+    const firstRequest = deferred<GenerationDetail>()
+    const secondRequest = deferred<GenerationDetail>()
+    vi.mocked(createGeneration)
+      .mockReturnValueOnce(firstRequest.promise)
+      .mockReturnValueOnce(secondRequest.promise)
+    const container = await mountWizard()
+    await input(container, 'prd-content', '第一次 PRD')
+    query(container, 'submit-generation').dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await nextTick()
+
+    expect(createGeneration).toHaveBeenCalledTimes(1)
+    expect(query<HTMLButtonElement>(container, 'submit-generation').disabled).toBe(true)
+    expect(query<HTMLSelectElement>(container, 'prd-source').disabled).toBe(true)
+    expect(query<HTMLButtonElement>(container, 'cancel-generation').disabled).toBe(true)
+    const dialog = container.querySelector('section')!
+    expect(dialog.getAttribute('data-show-close')).toBe('false')
+    expect(dialog.getAttribute('data-close-on-press-escape')).toBe('false')
+    expect(dialog.getAttribute('data-before-close')).toBe('true')
+
+    await setDialogVisible(container, false)
+    await setDialogVisible(container, true)
+    expect(query<HTMLTextAreaElement>(container, 'prd-content').value).toBe('')
+    await input(container, 'prd-content', '第二次 PRD')
+    query(container, 'submit-generation').dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await nextTick()
+    expect(createGeneration).toHaveBeenCalledTimes(2)
+
+    firstRequest.resolve({ id: 'session-1' } as GenerationDetail)
+    await flush()
+    expect(router.push).not.toHaveBeenCalled()
+    expect(vi.mocked(ElMessage.success)).not.toHaveBeenCalled()
+    expect(query<HTMLTextAreaElement>(container, 'prd-content').value).toBe('第二次 PRD')
+    expect(query<HTMLButtonElement>(container, 'submit-generation').disabled).toBe(true)
+
+    secondRequest.resolve({ id: 'session-2' } as GenerationDetail)
+    await flush()
+    expect(router.push).toHaveBeenCalledWith({
+      name: 'generation-review', params: { projectId: 'p1', sessionId: 'session-2' },
+    })
+    expect(vi.mocked(ElMessage.success)).toHaveBeenCalledTimes(1)
+  })
+
+  it('没有视觉模型时保留原 PRD 模型选择，删除 design 后恢复', async () => {
+    vi.mocked(getGenerationOptions).mockResolvedValue(generationOptions({
+      models: [{ id: '10', model_id: 'text-model', display_name: 'Text', is_default: true, vision_enabled: false }],
+    }))
+    const container = await mountWizard()
+    await input(container, 'design-ref', designURL)
+    await click(container, 'submit-generation')
+    expect(createGeneration).not.toHaveBeenCalled()
+
+    await input(container, 'design-ref', '')
+    const selector = query<HTMLSelectElement>(container, 'model-selector')
+    expect(selector.value).toBe('10')
+    expect(Array.from(selector.options).map((option) => option.value)).toEqual(['10'])
   })
 
   it('雪花字符串模型 ID 原样提交，不经过 Number 转换', async () => {
