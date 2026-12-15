@@ -7688,7 +7688,7 @@ components:
               description: GitLab 出向同步当前是否可用（base_url 与 api_token 均已配置；入向 webhook secret 走 config.yaml，不在本视图）
         figma_mcp:
           type: object
-          description: Figma MCP 连接参数（Token 可选；URL 非空即启用）
+          description: Figma MCP 连接参数（Token 可选；URL 合法且客户端已创建时启用）
           required: [url, access_token, enabled]
           properties:
             url:
