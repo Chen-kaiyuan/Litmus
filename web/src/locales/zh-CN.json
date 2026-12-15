@@ -277,6 +277,7 @@
       "contentRequired": "请输入 PRD 内容",
       "pickFile": "选择文件",
       "fileHint": "文件由前端读取为文本，填入下方内容框",
+      "fileTooLarge": "PRD 文件不能超过 10MiB",
       "readFailed": "读取文件失败",
       "refLabel": "飞书文档链接",
       "refPlaceholder": "粘贴飞书文档链接或 token",

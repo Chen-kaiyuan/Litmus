@@ -90,7 +90,18 @@ const stubs = {
     setup: (props, { slots }) => () => h('option', { value: props.value }, renderSlot(slots.default)),
   }),
   'el-upload': defineComponent({
-    setup: (_, { slots }) => () => h('div', renderSlot(slots.default)),
+    props: { onChange: { type: Function, required: true } },
+    setup: (props, { slots }) => () => h('div', [
+      h('input', {
+        type: 'file',
+        'data-test': 'prd-file',
+        onChange: (event: Event) => {
+          const file = (event.target as HTMLInputElement).files?.[0]
+          if (file) props.onChange({ name: file.name, raw: file })
+        },
+      }),
+      renderSlot(slots.default),
+    ]),
   }),
   'el-button': defineComponent({
     props: { disabled: { type: Boolean, default: false }, loading: { type: Boolean, default: false } },
@@ -155,6 +166,23 @@ async function select(container: HTMLElement, testId: string, value: string): Pr
 async function click(container: HTMLElement, testId: string): Promise<void> {
   query(container, testId).dispatchEvent(new MouseEvent('click', { bubbles: true }))
   await flush()
+}
+
+async function upload(
+  container: HTMLElement,
+  name: string,
+  size: number,
+  content: string,
+): Promise<ReturnType<typeof vi.fn>> {
+  const file = new File(['x'], name, { type: 'text/plain' })
+  Object.defineProperty(file, 'size', { value: size })
+  const readText = vi.fn().mockResolvedValue(content)
+  Object.defineProperty(file, 'text', { value: readText })
+  const element = query<HTMLInputElement>(container, 'prd-file')
+  Object.defineProperty(element, 'files', { configurable: true, value: [file] })
+  element.dispatchEvent(new Event('change', { bubbles: true }))
+  await flush()
+  return readText
 }
 
 describe('AI 生成向导的 PRD / Figma 组合输入', () => {
@@ -288,6 +316,50 @@ describe('AI 生成向导的 PRD / Figma 组合输入', () => {
     expect(query(container, 'options-error').textContent).toContain('options unavailable')
 
     await input(container, 'prd-content', 'PRD')
+    await click(container, 'submit-generation')
+    expect(createGeneration).not.toHaveBeenCalled()
+  })
+
+  it('upload-only 读取合法文件并提交文件名 ref、文本内容和字符串 model_id', async () => {
+    const container = await mountWizard()
+    await select(container, 'prd-source', 'upload')
+    const readText = await upload(container, 'checkout-prd.md', 1024, '# 上传 PRD\n结算规则')
+    await click(container, 'submit-generation')
+
+    expect(readText).toHaveBeenCalledTimes(1)
+    expect(createGeneration).toHaveBeenCalledWith('p1', {
+      source: 'upload',
+      ref: 'checkout-prd.md',
+      content: '# 上传 PRD\n结算规则',
+      model_id: '9',
+    })
+    expect(vi.mocked(createGeneration).mock.calls[0][1]).not.toHaveProperty('design_ref')
+  })
+
+  it('upload+design 同时提交文件名、文件内容、design_ref 和 model_id', async () => {
+    const container = await mountWizard()
+    await select(container, 'prd-source', 'upload')
+    const readText = await upload(container, 'payment.txt', 2048, '支付需求')
+    await input(container, 'design-ref', designURL)
+    await click(container, 'submit-generation')
+
+    expect(readText).toHaveBeenCalledTimes(1)
+    expect(createGeneration).toHaveBeenCalledWith('p1', {
+      source: 'upload',
+      ref: 'payment.txt',
+      content: '支付需求',
+      design_ref: designURL,
+      model_id: '9',
+    })
+  })
+
+  it('10MiB+1 文件显示内联错误、不读取内容且不能凭该文件提交', async () => {
+    const container = await mountWizard()
+    await select(container, 'prd-source', 'upload')
+    const readText = await upload(container, 'oversized.md', 10 * 1024 * 1024 + 1, '不得读取')
+
+    expect(readText).not.toHaveBeenCalled()
+    expect(query(container, 'wizard-error').textContent).toContain('generations.wizard.fileTooLarge')
     await click(container, 'submit-generation')
     expect(createGeneration).not.toHaveBeenCalled()
   })

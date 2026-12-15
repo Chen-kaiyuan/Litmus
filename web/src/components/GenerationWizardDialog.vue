@@ -90,6 +90,11 @@ watch(() => [form.source, form.ref, form.content, form.designRef, form.modelId],
 /** 上传来源：前端把文件读为文本填入内容框（文件名作为 ref 提交） */
 async function onFileChange(file: UploadFile): Promise<void> {
   if (!file.raw) return
+  if (file.raw.size > 10 * 1024 * 1024) {
+    validationError.value = t('generations.wizard.fileTooLarge')
+    ElMessage.error(validationError.value)
+    return
+  }
   try {
     form.fileName = file.name
     form.content = await file.raw.text()
@@ -141,7 +146,9 @@ async function submit(): Promise<void> {
     const source: GenerationSource = hasPRD.value ? form.source : 'none'
     const payload: CreateGenerationRequest = { source }
     if (source !== 'none') {
-      payload.ref = form.source === 'text' ? undefined : form.ref.trim() || undefined
+      payload.ref = form.source === 'feishu'
+        ? form.ref.trim() || undefined
+        : form.source === 'upload' ? form.fileName : undefined
       payload.content = form.source === 'feishu' ? undefined : form.content
     }
     if (hasDesign.value) payload.design_ref = form.designRef.trim()
