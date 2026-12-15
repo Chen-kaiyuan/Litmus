@@ -604,18 +604,19 @@ func TestClientRejectsOversizedRPCResponse(t *testing.T) {
 
 func TestClientRejectsInvalidDesignContent(t *testing.T) {
 	tests := []struct {
-		name  string
-		setup func(*fakeMCPServer)
+		name     string
+		setup    func(*fakeMCPServer)
+		tooLarge bool
 	}{
 		{name: "whitespace text", setup: func(f *fakeMCPServer) { f.contextText = []string{" \n\t "} }},
-		{name: "text too large", setup: func(f *fakeMCPServer) { f.contextText = []string{strings.Repeat("x", (200<<10)+1)} }},
+		{name: "text too large", setup: func(f *fakeMCPServer) { f.contextText = []string{strings.Repeat("x", (200<<10)+1)} }, tooLarge: true},
 		{name: "empty screenshot", setup: func(f *fakeMCPServer) { f.screenshot = nil }},
 		{name: "unsupported MIME", setup: func(f *fakeMCPServer) { f.screenshotMIME = "image/svg+xml" }},
 		{name: "invalid base64", setup: func(f *fakeMCPServer) {
 			data := "not-base64!"
 			f.screenshotData = &data
 		}},
-		{name: "screenshot too large", setup: func(f *fakeMCPServer) { f.screenshot = make([]byte, (5<<20)+1) }},
+		{name: "screenshot too large", setup: func(f *fakeMCPServer) { f.screenshot = make([]byte, (5<<20)+1) }, tooLarge: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -624,6 +625,9 @@ func TestClientRejectsInvalidDesignContent(t *testing.T) {
 			snapshot, err := NewClient(f.server.URL, "").FetchSnapshot(context.Background(), testDesignRef())
 			if !errors.Is(err, ErrInvalidDesign) {
 				t.Fatalf("error=%v, want ErrInvalidDesign", err)
+			}
+			if errors.Is(err, ErrDesignTooLarge) != tt.tooLarge {
+				t.Fatalf("error=%v, ErrDesignTooLarge match=%t, want %t", err, errors.Is(err, ErrDesignTooLarge), tt.tooLarge)
 			}
 			if snapshot != nil {
 				t.Fatalf("snapshot=%+v, want nil", snapshot)

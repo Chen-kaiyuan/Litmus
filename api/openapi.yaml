@@ -1559,7 +1559,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/GenerationDetail"
         "400":
-          description: 请求体格式错误（来源非法、content/ref/design_ref 缺失、model_id 小于 1、模型不可用或未启用视觉、超 200KB、飞书凭据未配置等）
+          description: 请求体格式错误（来源非法、content/ref/design_ref 缺失、model_id 非法、模型不可用或未启用视觉、Figma URL/内容无效、MCP 工具不兼容、PRD 超 200KB、飞书凭据未配置等）
           content:
             application/json:
               schema:
@@ -1582,8 +1582,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
-        "422":
-          description: Figma 设计 URL 非法、设计内容为空或设计响应不受支持
+        "413":
+          description: Figma 设计文本超过 200KiB 或截图超过 5MiB
           content:
             application/json:
               schema:
@@ -6045,6 +6045,7 @@ components:
         - status
         - provider_type
         - model
+        - model_id
         - created_at
         - updated_at
       properties:
@@ -6070,6 +6071,11 @@ components:
           type: string
           description: 发起时的模型名（mock 或配置的模型名）
           example: deepseek-chat
+        model_id:
+          allOf:
+            - $ref: "#/components/schemas/Id"
+          nullable: true
+          description: 发起时选择的 AI 模型注册表 ID；registry 新会话返回固化的雪花 ID，legacy NULL 会话返回 null
         error:
           type: string
           nullable: true

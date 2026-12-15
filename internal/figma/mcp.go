@@ -30,6 +30,7 @@ var (
 	ErrMCPUnavailable  = errors.New("Figma MCP 不可用")
 	ErrMCPIncompatible = fmt.Errorf("%w: 工具不兼容", ErrMCPUnavailable)
 	ErrInvalidDesign   = errors.New("Figma 设计稿无效")
+	ErrDesignTooLarge  = fmt.Errorf("%w: 设计内容或截图过大", ErrInvalidDesign)
 )
 
 type DesignRef struct {
@@ -165,7 +166,7 @@ func (c *Client) FetchSnapshot(ctx context.Context, ref DesignRef) (*Snapshot, e
 		return nil, fmt.Errorf("%w: 设计上下文为空", ErrInvalidDesign)
 	}
 	if len(text) > maxDesignTextBytes {
-		return nil, fmt.Errorf("%w: 设计上下文超过 %d 字节", ErrInvalidDesign, maxDesignTextBytes)
+		return nil, fmt.Errorf("%w: 设计上下文超过 %d 字节", ErrDesignTooLarge, maxDesignTextBytes)
 	}
 
 	var screenshotResult toolResult
@@ -198,7 +199,7 @@ func (c *Client) FetchSnapshot(ctx context.Context, ref DesignRef) (*Snapshot, e
 			return nil, fmt.Errorf("%w: 截图为空", ErrInvalidDesign)
 		}
 		if len(decoded) > maxScreenshotBytes {
-			return nil, fmt.Errorf("%w: 截图超过 %d 字节", ErrInvalidDesign, maxScreenshotBytes)
+			return nil, fmt.Errorf("%w: 截图超过 %d 字节", ErrDesignTooLarge, maxScreenshotBytes)
 		}
 		screenshot = decoded
 		screenshotMIME = mime

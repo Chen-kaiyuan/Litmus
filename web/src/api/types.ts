@@ -225,6 +225,8 @@ export interface GenerationInfo {
   status: GenerationStatus
   provider_type: string
   model: string
+  /** 新会话固化的 AI 模型注册表 ID；legacy 会话为 null */
+  model_id: string | null
   error: string | null
   created_at: string
   updated_at: string

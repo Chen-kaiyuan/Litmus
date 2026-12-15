@@ -851,8 +851,87 @@ func TestGenerationAPIDesignModelIDLosslessRoundTrip(t *testing.T) {
 	if detail.Model != selected.ModelId || detail.ProviderType != "visual-mock" {
 		t.Fatalf("未无损选择 GenerationOptions 返回的模型: model=%q provider=%q, want %q", detail.Model, detail.ProviderType, selected.ModelId)
 	}
+	var created map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	assertGenerationModelID(t, created, selected.Id.String())
+
+	w = doJSON(t, engine, http.MethodGet, "/api/v1/generations/"+detail.Id.String(), "", cookieHeader(admin))
+	if w.Code != http.StatusOK {
+		t.Fatalf("详情 status=%d body=%s", w.Code, w.Body.String())
+	}
+	var got map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	assertGenerationModelID(t, got, selected.Id.String())
+
+	w = doJSON(t, engine, http.MethodGet, "/api/v1/projects/"+project.Id.String()+"/generations", "", cookieHeader(admin))
+	if w.Code != http.StatusOK {
+		t.Fatalf("列表 status=%d body=%s", w.Code, w.Body.String())
+	}
+	var listed []map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 1 {
+		t.Fatalf("列表长度=%d, want 1", len(listed))
+	}
+	assertGenerationModelID(t, listed[0], selected.Id.String())
 	if calls := provider.Calls(); len(calls) != 1 {
 		t.Fatalf("生成调用次数=%d, want 1", len(calls))
+	}
+}
+
+func assertGenerationModelID(t *testing.T, body map[string]any, want string) {
+	t.Helper()
+	got, ok := body["model_id"].(string)
+	if !ok || got != want {
+		t.Fatalf("model_id=%#v (%T), want 字符串 %q", body["model_id"], body["model_id"], want)
+	}
+}
+
+func TestGenerationAPIModelIDLegacyNull(t *testing.T) {
+	engine, db, _ := newGenerationServer(t, nil, nil, nil)
+	admin := loginAdmin(t, engine)
+	project := createProjectAs(t, engine, admin, "legacy-model-project")
+	var creator store.User
+	if err := db.Where("username = ?", "admin").First(&creator).Error; err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	legacy := store.AIGenerationSession{
+		ID: store.NewID(), ProjectID: int64(project.Id), CreatedBy: creator.ID,
+		PRDSource: "text", PRDContent: testPRD, Status: "plan_review",
+		ProviderType: "mock", Model: "mock", ModelID: nil, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := db.Create(&legacy).Error; err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{
+		"/api/v1/generations/" + store.ID(legacy.ID).String(),
+		"/api/v1/projects/" + project.Id.String() + "/generations",
+	}
+	for _, path := range paths {
+		w := doJSON(t, engine, http.MethodGet, path, "", cookieHeader(admin))
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", path, w.Code, w.Body.String())
+		}
+		var body map[string]any
+		if strings.Contains(path, "/projects/") {
+			var listed []map[string]any
+			if err := json.Unmarshal(w.Body.Bytes(), &listed); err != nil || len(listed) != 1 {
+				t.Fatalf("解析 legacy 列表失败: %v body=%s", err, w.Body.String())
+			}
+			body = listed[0]
+		} else if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		value, exists := body["model_id"]
+		if !exists || value != nil {
+			t.Fatalf("legacy model_id 必须显式为 null: %#v", body)
+		}
 	}
 }
 
@@ -869,10 +948,13 @@ func TestGenerationAPIFigmaErrorMapping(t *testing.T) {
 		wantMessage string
 	}{
 		{name: "非视觉模型", modelID: "10", designRef: validURL, wantStatus: 400, wantMessage: "视觉"},
-		{name: "设计 URL 非法", modelID: "9", designRef: "https://example.com/not-figma", wantStatus: 422, wantMessage: "Figma 设计 URL 或内容无法处理"},
+		{name: "设计 URL 非法不泄露秘密", modelID: "9", designRef: "https://example.com/not-figma?api_key=invalid-url-canary-2d8e", canary: "invalid-url-canary-2d8e", wantStatus: 400, wantMessage: "Figma 设计 URL 或内容无法处理"},
+		{name: "MCP 工具不兼容不泄露秘密", modelID: "9", designRef: validURL, fetchErr: fmt.Errorf("%w: api_key=incompatible-canary-4c1f", figma.ErrMCPIncompatible), canary: "incompatible-canary-4c1f", wantStatus: 400, wantMessage: "Figma MCP 工具不兼容"},
+		{name: "设计文本过大不泄露秘密", modelID: "9", designRef: validURL, fetchErr: fmt.Errorf("%w: api_key=text-size-canary-5a7d", figma.ErrDesignTooLarge), canary: "text-size-canary-5a7d", wantStatus: 413, wantMessage: "Figma 设计文本或截图过大"},
+		{name: "设计截图过大不泄露秘密", modelID: "9", designRef: validURL, fetchErr: fmt.Errorf("%w: api_key=image-size-canary-6e3b", figma.ErrDesignTooLarge), canary: "image-size-canary-6e3b", wantStatus: 413, wantMessage: "Figma 设计文本或截图过大"},
 		{name: "MCP 上游失败不泄露秘密", modelID: "9", designRef: validURL, fetchErr: fmt.Errorf("%w: api_key=mcp-canary-7f3a", figma.ErrMCPUnavailable), canary: "mcp-canary-7f3a", wantStatus: 502, wantMessage: "Figma MCP 不可用或响应异常"},
 		{name: "MCP 未配置", modelID: "9", designRef: validURL, nilFetcher: true, wantStatus: 502, wantMessage: "Figma MCP 不可用或响应异常"},
-		{name: "设计内容错误不泄露秘密", modelID: "9", designRef: validURL, fetchErr: fmt.Errorf("%w: api_key=design-canary-9b2c", figma.ErrInvalidDesign), canary: "design-canary-9b2c", wantStatus: 422, wantMessage: "Figma 设计 URL 或内容无法处理"},
+		{name: "设计内容错误不泄露秘密", modelID: "9", designRef: validURL, fetchErr: fmt.Errorf("%w: api_key=design-canary-9b2c", figma.ErrInvalidDesign), canary: "design-canary-9b2c", wantStatus: 400, wantMessage: "Figma 设计 URL 或内容无法处理"},
 		{name: "模型不可用", modelID: "999", designRef: validURL, wantStatus: 400, wantMessage: "模型不可用"},
 	}
 	for _, tt := range tests {
