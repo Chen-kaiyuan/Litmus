@@ -191,8 +191,8 @@ func TestSettingsSnapshotFallback(t *testing.T) {
 // lastAIURL 假 AI 端点最近一次命中的服务标识（TestSettingsRebuildHotSwapsAIProvider 用）。
 var lastAIURL string
 
-// TestSettingsRebuildHotSwapsAIProvider 热重建：假 OpenAI 兼容端点记录命中——初建请求打
-// A 端点，Set 改 base_url 后 Rebuild，第二次请求打 B 端点（Holder 语义 + 装配验证）。
+// TestSettingsRebuildHotSwapsAIProvider 热重建：旧配置迁移为业务模型后，初建请求打
+// A 端点；修改模型 base_url 立即重建，第二次请求打 B 端点（Holder 语义 + 装配验证）。
 func TestSettingsRebuildHotSwapsAIProvider(t *testing.T) {
 	_, db := newSettingsDB(t)
 	hit := func(name string) *httptest.Server { // 记录请求命中的假 OpenAI 兼容端点
@@ -218,7 +218,7 @@ func TestSettingsRebuildHotSwapsAIProvider(t *testing.T) {
 	}
 
 	rt := holders.AI.Get()
-	if rt.Provider == nil || rt.Type != ai.TypeOpenAICompat || rt.Model != "test-model" {
+	if rt.Provider == nil || rt.Type != "openai-chat" || rt.Model != "test-model" || rt.DefaultModelID == 0 {
 		t.Fatalf("初建运行时异常: %+v", rt)
 	}
 	if _, err := rt.Provider.ChatCompletion(context.Background(),
@@ -229,12 +229,9 @@ func TestSettingsRebuildHotSwapsAIProvider(t *testing.T) {
 		t.Fatalf("首次请求应打 A 端点, got %q", lastAIURL)
 	}
 
-	// 热重建：改 base_url 后 Rebuild → 新请求打 B 端点
-	if err := svc.Set(nil, SettingAIBaseURL, srvB.URL, false); err != nil {
-		t.Fatalf("Set 失败: %v", err)
-	}
-	if err := svc.Rebuild(); err != nil {
-		t.Fatalf("Rebuild 失败: %v", err)
+	// 模型保存即时生效，不再读取已经迁移的 legacy base_url。
+	if _, err := svc.UpdateAIModel(adminIdentity(), rt.DefaultModelID, AIModelPatch{BaseURL: ptr(srvB.URL)}); err != nil {
+		t.Fatalf("更新模型失败: %v", err)
 	}
 	rt2 := holders.AI.Get()
 	if _, err := rt2.Provider.ChatCompletion(context.Background(),
@@ -348,5 +345,84 @@ func TestSettingsLegacyGitlabMigration(t *testing.T) {
 	db2.First(&q1, 2001)
 	if q1.GitlabProjectID != nil {
 		t.Fatalf("已有项目级映射时 legacy 不应迁移覆盖: %v", q1.GitlabProjectID)
+	}
+}
+
+func TestLegacyAIModelMigrationSeedsEncryptedDefaultOnce(t *testing.T) {
+	_, db := newSettingsDB(t)
+	cfg := settingsCfgWithAI("http://ai.example.com/v1///")
+	holders := NewIntegrationHolders()
+	svc := NewSettingsService(db, testSettingsKey(), cfg, holders)
+	if err := svc.EnsureSettings(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.EnsureSettings(cfg); err != nil {
+		t.Fatal(err)
+	}
+	var rows []store.AIModel
+	if err := db.Find(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("legacy 迁移模型数=%d, want 1", len(rows))
+	}
+	row := rows[0]
+	if row.APIFormat != "openai-chat" || row.ModelID != "test-model" || row.BaseURL != "http://ai.example.com/v1" ||
+		!row.Enabled || !row.IsDefault || row.Temperature != cfg.AI.Temperature {
+		t.Fatalf("legacy 迁移字段异常: %+v", row)
+	}
+	if row.APIKeyCiphertext == cfg.AI.APIKey {
+		t.Fatal("legacy API Key 未加密")
+	}
+	plain, err := store.Decrypt(testEncryptionKey(t), row.APIKeyCiphertext)
+	if err != nil || string(plain) != cfg.AI.APIKey {
+		t.Fatalf("legacy API Key 解密失败: %v", err)
+	}
+	rt := holders.AI.Get()
+	if rt.DefaultModelID != row.ID || rt.Type != "openai-chat" || rt.Model != row.ModelID || rt.Models[row.ID].Provider == nil {
+		t.Fatalf("legacy 默认运行时异常: %+v", rt)
+	}
+}
+
+func TestLegacyAIModelMigrationSkipsMockAndIncompleteConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cfg     *config.Config
+		wantErr bool
+	}{
+		{name: "mock", cfg: func() *config.Config {
+			cfg := config.Default()
+			cfg.AI = config.AIConfig{Type: ai.TypeMock, MockResponses: []string{"ok"}}
+			return cfg
+		}()},
+		{name: "配置不完整", wantErr: true, cfg: func() *config.Config {
+			cfg := settingsCfgWithAI("http://ai.example.com/v1")
+			cfg.AI.APIKey = ""
+			return cfg
+		}()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, db := newSettingsDB(t)
+			holders := NewIntegrationHolders()
+			svc := NewSettingsService(db, testSettingsKey(), tc.cfg, holders)
+			err := svc.EnsureSettings(tc.cfg)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("EnsureSettings err=%v, wantErr=%v", err, tc.wantErr)
+			}
+			var count int64
+			if err := db.Model(&store.AIModel{}).Count(&count).Error; err != nil || count != 0 {
+				t.Fatalf("不应迁移业务模型: count=%d err=%v", count, err)
+			}
+			rt := holders.AI.Get()
+			if tc.cfg.AI.Type == ai.TypeMock {
+				if rt.Provider == nil || rt.Type != ai.TypeMock || rt.DefaultModelID != 0 {
+					t.Fatalf("mock 运行时未保留: %+v", rt)
+				}
+				got, err := rt.Resolve(0)
+				if err != nil || got.Provider == nil || got.Model != "mock" {
+					t.Fatalf("mock 默认解析异常: runtime=%+v err=%v", got, err)
+				}
+			}
+		})
 	}
 }

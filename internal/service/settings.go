@@ -189,11 +189,13 @@ type SettingsService struct {
 	sec config.SecurityConfig
 	// cfg 配置兜底与 AI type 等不入库项的来源（快照回退 + Rebuild 构建参数）。
 	cfg *config.Config
-	// holders 热重建容器（nil=纯 KV 用途，如测试：Rebuild 为空操作）。
+	// holders 热重建容器（nil=纯 KV 用途，如测试：仅迁移模型，不发布运行时）。
 	holders *IntegrationHolders
 
-	mu    sync.RWMutex
-	cache map[string]settingCacheEntry
+	// modelMu 串行化模型变更、legacy 种子与运行时重建，防止空表并发迁移和默认切换竞争。
+	modelMu sync.Mutex
+	mu      sync.RWMutex
+	cache   map[string]settingCacheEntry
 }
 
 // NewSettingsService 构造集成配置服务；holders 可为 nil（不挂载热重建，仅 KV 读写）。
@@ -451,20 +453,25 @@ func aiConfigComplete(typ, baseURL, apiKey, model string) bool {
 	}
 }
 
-// Rebuild 按当前快照重建三组集成客户端并整体替换 Holder 内容（启动种子后与每次保存后
-// 调用）。快照解密失败或 Provider 构建失败返回错误（启动时 fail-fast；保存路径前置
-// 校验已拦截，此处为防御）。
+// Rebuild 按当前快照重建模型注册表与三组集成客户端并整体替换 Holder 内容（启动种子后
+// 与每次保存后调用）。模型 CRUD 持有 modelMu 时调用内部 rebuild，避免重复加锁。
 func (s *SettingsService) Rebuild() error {
+	s.modelMu.Lock()
+	defer s.modelMu.Unlock()
+	return s.rebuild()
+}
+
+func (s *SettingsService) rebuild() error {
 	snap, err := s.Snapshot()
 	if err != nil {
 		return err
 	}
-	if s.holders == nil {
-		return nil // 未挂载热重建（纯 KV 用途）
-	}
-	rt, err := buildAIRuntime(s.cfg, snap)
+	rt, err := s.buildAIModelRuntime(snap)
 	if err != nil {
 		return err
+	}
+	if s.holders == nil {
+		return nil // 未挂载热重建（纯 KV 用途），legacy 模型迁移仍已完成
 	}
 	s.holders.AI.Set(rt)
 
