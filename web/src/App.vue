@@ -259,6 +259,7 @@ const pageTitle = computed(() => {
       '/users': t('nav.users'),
       '/job-roles': t('nav.jobRoles'),
       '/sessions': t('nav.sessions'),
+      '/models': t('nav.models'),
       '/integrations': t('nav.integrations'),
       '/settings': t('nav.settings'),
     }

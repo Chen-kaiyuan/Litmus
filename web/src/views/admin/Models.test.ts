@@ -1,4 +1,4 @@
-import { createApp, defineComponent, h, nextTick, type App, type VNode } from 'vue'
+import { createApp, defineComponent, h, nextTick, type App, type PropType, type VNode } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -141,10 +141,23 @@ const stubs = {
     props: {
       modelValue: { type: Boolean, default: false },
       title: { type: String, default: '' },
+      beforeClose: { type: Function as PropType<(done: () => void) => void>, default: undefined },
     },
     emits: ['update:modelValue', 'close'],
-    setup: (props, { slots, attrs }) => () => props.modelValue
-      ? h('section', { ...attrs, class: 'drawer-stub' }, [h('h2', props.title), renderSlot(slots.default), renderSlot(slots.footer)])
+    setup: (props, { slots, attrs, emit }) => () => props.modelValue
+      ? h('section', { ...attrs, class: 'drawer-stub' }, [
+          h('h2', props.title),
+          h('button', {
+            'data-test': 'drawer-close',
+            type: 'button',
+            onClick: () => {
+              if (props.beforeClose) props.beforeClose(() => undefined)
+              else emit('update:modelValue', false)
+            },
+          }, '关闭'),
+          renderSlot(slots.default),
+          renderSlot(slots.footer),
+        ])
       : null,
   }),
   'el-tag': defineComponent({
@@ -200,6 +213,13 @@ function query<T extends HTMLElement = HTMLElement>(container: HTMLElement, test
 
 async function click(container: HTMLElement, testId: string): Promise<void> {
   query(container, testId).dispatchEvent(new MouseEvent('click', { bubbles: true }))
+  await flush()
+}
+
+async function clickButtonText(container: HTMLElement, text: string): Promise<void> {
+  const button = Array.from(container.querySelectorAll('button')).find((item) => item.textContent === text)
+  if (!button) throw new Error(`缺少按钮 ${text}`)
+  button.dispatchEvent(new MouseEvent('click', { bubbles: true }))
   await flush()
 }
 
@@ -279,6 +299,39 @@ describe('管理员 AI 模型配置', () => {
     expect(query<HTMLInputElement>(container, 'model-base-url').value).toBe('https://gateway.example.com/custom')
   })
 
+  it('脏表单取消确认后保持打开，确认放弃才关闭；无修改可直接关闭', async () => {
+    const container = await mountModels()
+    await click(container, 'new-model')
+    await clickButtonText(container, 'common.cancel')
+    expect(ElMessageBox.confirm).not.toHaveBeenCalled()
+    expect(container.querySelector('[data-test="model-display-name"]')).toBeNull()
+
+    await click(container, 'new-model')
+    await input(container, 'model-display-name', '尚未保存的名称')
+    vi.mocked(ElMessageBox.confirm).mockRejectedValueOnce(new Error('cancel'))
+    await clickButtonText(container, 'common.cancel')
+    expect(ElMessageBox.confirm).toHaveBeenCalledTimes(1)
+    expect(query<HTMLInputElement>(container, 'model-display-name').value).toBe('尚未保存的名称')
+
+    await clickButtonText(container, 'common.cancel')
+    expect(ElMessageBox.confirm).toHaveBeenCalledTimes(2)
+    expect(container.querySelector('[data-test="model-display-name"]')).toBeNull()
+  })
+
+  it('抽屉关闭图标或 Esc 的 before-close 入口同样拦截脏表单', async () => {
+    const container = await mountModels()
+    await click(container, 'new-model')
+    await input(container, 'model-id', 'dirty-model')
+    vi.mocked(ElMessageBox.confirm).mockRejectedValueOnce(new Error('cancel'))
+    await click(container, 'drawer-close')
+    expect(ElMessageBox.confirm).toHaveBeenCalledTimes(1)
+    expect(query<HTMLInputElement>(container, 'model-id').value).toBe('dirty-model')
+
+    await click(container, 'drawer-close')
+    expect(ElMessageBox.confirm).toHaveBeenCalledTimes(2)
+    expect(container.querySelector('[data-test="model-id"]')).toBeNull()
+  })
+
   it('新建要求非空 API Key，保存后刷新模型与生成选项', async () => {
     const container = await mountModels()
     await click(container, 'new-model')
@@ -302,6 +355,7 @@ describe('管理员 AI 模型配置', () => {
     })
     expect(listAIModels).toHaveBeenCalledTimes(2)
     expect(getGenerationOptions).toHaveBeenCalledTimes(2)
+    expect(ElMessageBox.confirm).not.toHaveBeenCalled()
   })
 
   it('编辑表单密钥初始为空，空密钥保存绝不回传列表掩码', async () => {

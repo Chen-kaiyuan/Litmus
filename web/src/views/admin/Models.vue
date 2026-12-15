@@ -63,6 +63,10 @@ onMounted(() => void loadModels())
 
 onBeforeRouteLeave(async () => {
   if (!drawerDirty.value) return true
+  return confirmDiscardChanges()
+})
+
+async function confirmDiscardChanges(): Promise<boolean> {
   try {
     await ElMessageBox.confirm(t('models.drawer.leaveConfirm'), t('common.confirm'), {
       type: 'warning',
@@ -73,7 +77,13 @@ onBeforeRouteLeave(async () => {
   } catch {
     return false
   }
-})
+}
+
+async function closeDrawer(done?: () => void): Promise<void> {
+  if (drawerDirty.value && !(await confirmDiscardChanges())) return
+  drawerVisible.value = false
+  done?.()
+}
 
 async function refresh(): Promise<void> {
   loading.value = true
@@ -383,6 +393,7 @@ async function onDelete(row: AIModelInfo): Promise<void> {
       :title="editingId ? t('models.drawer.editTitle') : t('models.drawer.createTitle')"
       size="520px"
       :close-on-click-modal="false"
+      :before-close="closeDrawer"
     >
       <el-form label-width="96px" @submit.prevent>
         <el-form-item :label="t('models.fields.displayName')">
@@ -448,7 +459,7 @@ async function onDelete(row: AIModelInfo): Promise<void> {
         <el-button data-test="test-model" :loading="testing" :disabled="saving" @click="testModel">
           {{ t('models.drawer.test') }}
         </el-button>
-        <el-button @click="drawerVisible = false">{{ t('common.cancel') }}</el-button>
+        <el-button @click="closeDrawer()">{{ t('common.cancel') }}</el-button>
         <el-button data-test="save-model" type="primary" :loading="saving" :disabled="testing" @click="saveModel">
           {{ t('common.save') }}
         </el-button>
