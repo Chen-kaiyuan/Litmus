@@ -77,8 +77,8 @@ func TestMigrateSQLite(t *testing.T) {
 	if err := db.Raw("SELECT version FROM schema_migrations").Scan(&version).Error; err != nil {
 		t.Fatalf("读取迁移版本失败: %v", err)
 	}
-	if version != 22 {
-		t.Errorf("迁移版本 = %d, 期望 22", version)
+	if version != 23 {
+		t.Errorf("迁移版本 = %d, 期望 23", version)
 	}
 
 	var mode string
@@ -87,6 +87,61 @@ func TestMigrateSQLite(t *testing.T) {
 	}
 	if mode != "wal" {
 		t.Errorf("journal_mode = %q, 期望 wal", mode)
+	}
+}
+
+func TestCustomAIModelMigration(t *testing.T) {
+	db, err := Open(config.DatabaseConfig{Type: "sqlite", SQLitePath: filepath.Join(t.TempDir(), "test.db")})
+	if err != nil {
+		t.Fatalf("打开数据库失败: %v", err)
+	}
+	if err := Migrate(db); err != nil {
+		t.Fatalf("执行迁移失败: %v", err)
+	}
+
+	if !db.Migrator().HasTable("ai_models") {
+		t.Fatal("000023 后 ai_models 表应存在")
+	}
+	if !hasTableColumn(t, db, "ai_generation_sessions", "model_id") {
+		t.Fatal("000023 后 ai_generation_sessions.model_id 列应存在")
+	}
+	var notNull int
+	if err := db.Raw(`SELECT "notnull" FROM pragma_table_info('ai_generation_sessions') WHERE name = 'model_id'`).Scan(&notNull).Error; err != nil {
+		t.Fatalf("读取 ai_generation_sessions.model_id 空值约束失败: %v", err)
+	}
+	if notNull != 0 {
+		t.Fatal("ai_generation_sessions.model_id 应可空")
+	}
+
+	const plaintext = "sk-custom-model-secret"
+	ciphertext, err := Encrypt(make([]byte, AESKeyLen), []byte(plaintext))
+	if err != nil {
+		t.Fatalf("加密 API Key 失败: %v", err)
+	}
+	if ciphertext == plaintext {
+		t.Fatal("加密后的 API Key 不应等于明文")
+	}
+	model := AIModel{
+		APIFormat: "openai-chat", ModelID: "gpt-test", DisplayName: "测试模型",
+		BaseURL: "https://ai.example.com/v1", APIKeyCiphertext: ciphertext,
+		Temperature: 0.5, VisionEnabled: true, Enabled: true, IsDefault: true,
+	}
+	if err := db.Create(&model).Error; err != nil {
+		t.Fatalf("创建 AI 模型失败: %v", err)
+	}
+	if model.ID == 0 {
+		t.Fatal("创建 AI 模型应生成应用层主键")
+	}
+	var stored AIModel
+	if err := db.First(&stored, model.ID).Error; err != nil {
+		t.Fatalf("查询 AI 模型失败: %v", err)
+	}
+	if stored.APIKeyCiphertext != ciphertext || stored.APIKeyCiphertext == plaintext {
+		t.Fatal("api_key_ciphertext 应原样保存密文，不得保存明文")
+	}
+	plain, err := Decrypt(make([]byte, AESKeyLen), stored.APIKeyCiphertext)
+	if err != nil || string(plain) != plaintext {
+		t.Fatalf("持久化密文解密结果 = %q, err=%v", plain, err)
 	}
 }
 
@@ -138,6 +193,17 @@ func TestMigrateBackfillsProjectCode(t *testing.T) {
 	err = db.Exec("UPDATE projects SET code = 'P01' WHERE id = 101").Error
 	if err == nil {
 		t.Fatal("code 唯一索引未生效：重复 P01 更新成功")
+	}
+
+	// 回滚 000023：会话模型引用列与模型注册表均应删除。
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("回滚 000023 失败: %v", err)
+	}
+	if hasTableColumn(t, db, "ai_generation_sessions", "model_id") {
+		t.Fatal("回滚 000023 后 ai_generation_sessions.model_id 列应已删除")
+	}
+	if db.Migrator().HasTable("ai_models") {
+		t.Fatal("回滚 000023 后 ai_models 表应已删除")
 	}
 
 	// 回滚 000022（项目成员制退役 DROP project_members）：表按 000003 结构重建

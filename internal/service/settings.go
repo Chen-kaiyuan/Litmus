@@ -77,12 +77,42 @@ type IntegrationsSnapshot struct {
 	}
 }
 
+// AIModelRuntime 已装配的自定义模型运行时。
+type AIModelRuntime struct {
+	ID          int64
+	DisplayName string
+	Provider    ai.Provider
+	Type        string
+	Model       string
+	Vision      bool
+	Enabled     bool
+}
+
 // AIRuntime AI 集成运行时（Holder 单元）：Provider nil=未配置（生成/分析降级 400），
 // Type/Model 供会话与缺陷分析落库记录（mock / openai-compatible + 模型名）。
+// Models/DefaultModelID/DefaultVision 随整个 AIRuntime 值由 Holder 原子替换。
 type AIRuntime struct {
-	Provider ai.Provider
-	Type     string
-	Model    string
+	Provider       ai.Provider
+	Type           string
+	Model          string
+	Models         map[int64]AIModelRuntime
+	DefaultModelID int64
+	DefaultVision  bool
+}
+
+// Resolve 解析模型运行时：id=0 使用显式默认注册模型，未配置注册默认时回退旧集成配置。
+func (r AIRuntime) Resolve(id int64) (AIModelRuntime, error) {
+	if id == 0 {
+		if r.DefaultModelID != 0 {
+			return r.Resolve(r.DefaultModelID)
+		}
+		return AIModelRuntime{Provider: r.Provider, Type: r.Type, Model: r.Model, Vision: r.DefaultVision, Enabled: r.Provider != nil}, nil
+	}
+	m, ok := r.Models[id]
+	if !ok || !m.Enabled || m.Provider == nil {
+		return AIModelRuntime{}, fmt.Errorf("%w: 模型不可用", ErrInvalidArgument)
+	}
+	return m, nil
 }
 
 // IntegrationHolders 热重建容器集（main 装配一次，本服务保存后整体替换内容）：
