@@ -1,5 +1,8 @@
 import { createApp, defineComponent, h, nextTick, type App, type VNode } from 'vue'
+import { ElMessageBox } from 'element-plus'
+import { onBeforeRouteLeave } from 'vue-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { NavigationGuardReturn } from 'vue-router'
 
 import { testFigmaMCPConnection } from '@/api/admin'
 import { getIntegrations, updateIntegrations } from '@/api/litmus'
@@ -141,6 +144,22 @@ async function mountIntegrations(): Promise<HTMLElement> {
   return container
 }
 
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void; reject: (reason: Error) => void } {
+  let resolve!: (value: T) => void
+  let reject!: (reason: Error) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+async function runLeaveGuard(name: string): Promise<NavigationGuardReturn> {
+  const guard = vi.mocked(onBeforeRouteLeave).mock.calls.at(-1)?.[0]
+  if (!guard) throw new Error('未注册离开守卫')
+  return guard({ name } as never, {} as never, () => undefined)
+}
+
 function query<T extends HTMLElement = HTMLElement>(container: HTMLElement, testId: string): T {
   const element = container.querySelector<T>(`[data-test="${testId}"]`)
   if (!element) throw new Error(`缺少元素 ${testId}`)
@@ -173,6 +192,7 @@ describe('Figma MCP 集成配置', () => {
     vi.mocked(getIntegrations).mockResolvedValue(integrationInfo())
     vi.mocked(updateIntegrations).mockResolvedValue(integrationInfo())
     vi.mocked(testFigmaMCPConnection).mockResolvedValue()
+    vi.mocked(ElMessageBox.confirm).mockResolvedValue('confirm' as never)
   })
 
   afterEach(() => {
@@ -242,5 +262,83 @@ describe('Figma MCP 集成配置', () => {
     })
     expect(updateIntegrations).not.toHaveBeenCalled()
     expect(query(container, 'figma-test-result').textContent).toContain('Figma 连接失败')
+  })
+
+  it('clearToken 后直接测试同 URL 发送显式 {url}，绝不走 saved test 复用旧 Token', async () => {
+    const container = await mountIntegrations()
+    await toggle(container, 'figma-clear-token', true)
+    await click(container, 'test-figma')
+    expect(testFigmaMCPConnection).toHaveBeenCalledWith({ url: savedUrl })
+    const payload = vi.mocked(testFigmaMCPConnection).mock.calls[0][0]
+    expect(payload && 'access_token' in payload).toBe(false)
+  })
+
+  it('clearToken 前已输入新 Token，测试仍忽略被禁用字段且不发送该值', async () => {
+    const container = await mountIntegrations()
+    await input(container, 'figma-token', 'must-not-send')
+    await toggle(container, 'figma-clear-token', true)
+    await click(container, 'test-figma')
+    expect(testFigmaMCPConnection).toHaveBeenCalledWith({ url: savedUrl })
+    expect(JSON.stringify(vi.mocked(testFigmaMCPConnection).mock.calls[0][0])).not.toContain('must-not-send')
+  })
+
+  it('慢保存和测试期间锁定 Figma 字段及另一操作，防止 stale callback 覆盖新表单', async () => {
+    const savePending = deferred<IntegrationInfo>()
+    vi.mocked(updateIntegrations).mockReturnValueOnce(savePending.promise)
+    const container = await mountIntegrations()
+    await input(container, 'figma-url', 'https://candidate.example.com/mcp')
+    const saveClick = click(container, 'save-figma')
+    await nextTick()
+    expect(query<HTMLInputElement>(container, 'figma-url').disabled).toBe(true)
+    expect(query<HTMLInputElement>(container, 'figma-token').disabled).toBe(true)
+    expect(query<HTMLButtonElement>(container, 'test-figma').disabled).toBe(true)
+    savePending.resolve(integrationInfo({ url: savedUrl }))
+    await saveClick
+    expect(query<HTMLInputElement>(container, 'figma-url').disabled).toBe(false)
+
+    const testPending = deferred<void>()
+    vi.mocked(testFigmaMCPConnection).mockReturnValueOnce(testPending.promise)
+    const testClick = click(container, 'test-figma')
+    await nextTick()
+    expect(query<HTMLInputElement>(container, 'figma-url').disabled).toBe(true)
+    expect(query<HTMLButtonElement>(container, 'save-figma').disabled).toBe(true)
+    testPending.resolve()
+    await testClick
+    expect(query<HTMLInputElement>(container, 'figma-url').disabled).toBe(false)
+  })
+
+  it('Figma 测试完成后 URL、Token、clearToken 任一变化都清除旧结果', async () => {
+    const container = await mountIntegrations()
+    await click(container, 'test-figma')
+    expect(query(container, 'figma-test-result').textContent).toContain('integrations.figma.testSucceeded')
+    await input(container, 'figma-url', 'https://changed.example.com/mcp')
+    expect(container.querySelector('[data-test="figma-test-result"]')).toBeNull()
+
+    await input(container, 'figma-token', 'candidate-token')
+    await click(container, 'test-figma')
+    await input(container, 'figma-token', 'changed-token')
+    expect(container.querySelector('[data-test="figma-test-result"]')).toBeNull()
+
+    await toggle(container, 'figma-clear-token', true)
+    await click(container, 'test-figma')
+    await toggle(container, 'figma-clear-token', false)
+    expect(container.querySelector('[data-test="figma-test-result"]')).toBeNull()
+  })
+
+  it('真实离开守卫对脏 Figma login 导航放行，其他导航仍确认', async () => {
+    const container = await mountIntegrations()
+    await input(container, 'figma-url', 'https://dirty.example.com/mcp')
+    await expect(runLeaveGuard('login')).resolves.toBe(true)
+    expect(ElMessageBox.confirm).not.toHaveBeenCalled()
+    await expect(runLeaveGuard('home')).resolves.toBe(true)
+    expect(ElMessageBox.confirm).toHaveBeenCalledTimes(1)
+  })
+
+  it('初始 GET 失败无 saved snapshot 时当前 Figma 输入也触发 dirty guard', async () => {
+    vi.mocked(getIntegrations).mockRejectedValue(new Error('加载失败'))
+    const container = await mountIntegrations()
+    await input(container, 'figma-url', 'https://offline.example.com/mcp')
+    await expect(runLeaveGuard('home')).resolves.toBe(true)
+    expect(ElMessageBox.confirm).toHaveBeenCalledTimes(1)
   })
 })

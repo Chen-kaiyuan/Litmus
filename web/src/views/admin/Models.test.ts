@@ -1,6 +1,8 @@
 import { createApp, defineComponent, h, nextTick, type App, type PropType, type VNode } from 'vue'
-import { ElMessageBox } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { onBeforeRouteLeave } from 'vue-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { NavigationGuardReturn } from 'vue-router'
 
 import {
   createAIModel,
@@ -77,21 +79,23 @@ const stubs = {
     }),
   }),
   'el-input-number': defineComponent({
-    props: { modelValue: { type: Number, default: 0 } },
+    props: { modelValue: { type: Number, default: 0 }, disabled: { type: Boolean, default: false } },
     emits: ['update:modelValue', 'change'],
     setup: (props, { emit, attrs }) => () => h('input', {
       ...attrs,
       type: 'number',
       value: props.modelValue,
+      disabled: props.disabled,
       onInput: (event: Event) => emit('update:modelValue', Number((event.target as HTMLInputElement).value)),
     }),
   }),
   'el-select': defineComponent({
-    props: { modelValue: { type: [String, Number], default: '' } },
+    props: { modelValue: { type: [String, Number], default: '' }, disabled: { type: Boolean, default: false } },
     emits: ['update:modelValue', 'change'],
     setup: (props, { emit, attrs, slots }) => () => h('select', {
       ...attrs,
       value: props.modelValue,
+      disabled: props.disabled,
       onChange: (event: Event) => {
         const value = (event.target as HTMLSelectElement).value
         emit('update:modelValue', value)
@@ -203,6 +207,22 @@ async function mountModels(): Promise<HTMLElement> {
   mounted.push({ app, container })
   await flush()
   return container
+}
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void; reject: (reason: Error) => void } {
+  let resolve!: (value: T) => void
+  let reject!: (reason: Error) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+async function runLeaveGuard(name: string): Promise<NavigationGuardReturn> {
+  const guard = vi.mocked(onBeforeRouteLeave).mock.calls.at(-1)?.[0]
+  if (!guard) throw new Error('未注册离开守卫')
+  return guard({ name } as never, {} as never, () => undefined)
 }
 
 function query<T extends HTMLElement = HTMLElement>(container: HTMLElement, testId: string): T {
@@ -332,7 +352,138 @@ describe('管理员 AI 模型配置', () => {
     expect(container.querySelector('[data-test="model-id"]')).toBeNull()
   })
 
-  it('新建要求非空 API Key，保存后刷新模型与生成选项', async () => {
+  it('模型列表只请求 listAIModels，加载失败与空态区分且可重试', async () => {
+    vi.mocked(listAIModels).mockRejectedValueOnce(new Error('模型加载失败')).mockResolvedValueOnce([])
+    vi.mocked(getGenerationOptions).mockRejectedValueOnce(new Error('options 不应被请求'))
+    const container = await mountModels()
+    expect(getGenerationOptions).not.toHaveBeenCalled()
+    expect(query(container, 'model-action-error').textContent).toContain('模型加载失败')
+    expect(container.textContent).not.toContain('models.empty')
+    expect(query<HTMLButtonElement>(container, 'retry-models').disabled).toBe(false)
+
+    await click(container, 'retry-models')
+    expect(getGenerationOptions).not.toHaveBeenCalled()
+    expect(container.querySelector('[data-test="model-action-error"]')).toBeNull()
+    expect(container.textContent).toContain('models.empty')
+  })
+
+  it('options 失败不会阻断模型列表或产生页面请求', async () => {
+    vi.mocked(getGenerationOptions).mockRejectedValue(new Error('options 失败'))
+    const container = await mountModels()
+    expect(getGenerationOptions).not.toHaveBeenCalled()
+    expect(container.querySelector('[data-test="model-action-error"]')).toBeNull()
+    expect(container.textContent).toContain('默认模型')
+  })
+
+  it('新建写成功但刷新失败仍提示保存成功，保留旧列表并显示独立刷新错误与重试', async () => {
+    vi.mocked(listAIModels).mockResolvedValueOnce([model()]).mockRejectedValueOnce(new Error('刷新接口失败'))
+    const container = await mountModels()
+    await click(container, 'new-model')
+    await input(container, 'model-id', 'gpt-new')
+    await input(container, 'model-api-key', 'secret')
+    await click(container, 'save-model')
+    expect(createAIModel).toHaveBeenCalled()
+    expect(ElMessage.success).toHaveBeenCalledWith('models.saved')
+    expect(query(container, 'model-action-error').textContent).toContain('models.refreshFailed')
+    expect(container.textContent).toContain('默认模型')
+    expect(query<HTMLButtonElement>(container, 'retry-models').disabled).toBe(false)
+  })
+
+  it('删除写成功但刷新失败不误报删除失败，成功重试清除旧错误', async () => {
+    vi.mocked(listAIModels)
+      .mockResolvedValueOnce([model(), model({ id: '2', display_name: '备用模型', is_default: false })])
+      .mockRejectedValueOnce(new Error('刷新接口失败'))
+      .mockResolvedValueOnce([model()])
+    const container = await mountModels()
+    await click(container, 'delete-model-2')
+    expect(deleteAIModel).toHaveBeenCalledWith('2')
+    expect(ElMessage.success).toHaveBeenCalledWith('models.deleted')
+    expect(query(container, 'model-action-error').textContent).toContain('models.refreshFailed')
+    expect(container.textContent).toContain('备用模型')
+
+    await click(container, 'retry-models')
+    expect(container.querySelector('[data-test="model-action-error"]')).toBeNull()
+    expect(container.textContent).not.toContain('备用模型')
+  })
+
+  it('任一 deferred 行操作 pending 时其他行 default、enabled、delete 均不可点击', async () => {
+    const pending = deferred<void>()
+    vi.mocked(setDefaultAIModel).mockReturnValue(pending.promise)
+    const container = await mountModels()
+    const clickPromise = click(container, 'default-model-2').catch(() => undefined)
+    await nextTick()
+    try {
+      expect(query<HTMLButtonElement>(container, 'default-model-2').disabled).toBe(true)
+      expect(query<HTMLInputElement>(container, 'enabled-model-2').disabled).toBe(true)
+      expect(query<HTMLButtonElement>(container, 'delete-model-2').disabled).toBe(true)
+    } finally {
+      pending.resolve()
+      await clickPromise
+    }
+  })
+
+  it('慢测试期间表单、保存与取消被锁定，完成后仍对应原请求', async () => {
+    const pending = deferred<void>()
+    vi.mocked(testAIModelCandidate).mockReturnValue(pending.promise)
+    const container = await mountModels()
+    await click(container, 'new-model')
+    await input(container, 'model-id', 'slow-candidate')
+    await input(container, 'model-api-key', 'secret')
+    const clickPromise = click(container, 'test-model')
+    await nextTick()
+    expect(query<HTMLInputElement>(container, 'model-id').disabled).toBe(true)
+    await expect(runLeaveGuard('home')).resolves.toBe(false)
+    expect(query<HTMLButtonElement>(container, 'save-model').disabled).toBe(true)
+    const cancel = Array.from(container.querySelectorAll('button')).find((button) => button.textContent === 'common.cancel')
+    expect(cancel?.disabled).toBe(true)
+    pending.resolve()
+    await clickPromise
+    await flush()
+    expect(query(container, 'model-test-result').textContent).toContain('models.drawer.testSucceeded')
+    expect(query<HTMLInputElement>(container, 'model-id').disabled).toBe(false)
+  })
+
+  it('慢保存期间锁定模型 ID 和取消，防止旧响应覆盖新输入', async () => {
+    const pending = deferred<AIModelInfo>()
+    vi.mocked(updateAIModel).mockReturnValue(pending.promise)
+    const container = await mountModels()
+    await click(container, 'edit-model-1')
+    const clickPromise = click(container, 'save-model')
+    await nextTick()
+    expect(query<HTMLInputElement>(container, 'model-id').disabled).toBe(true)
+    const cancel = Array.from(container.querySelectorAll('button')).find((button) => button.textContent === 'common.cancel')
+    expect(cancel?.disabled).toBe(true)
+    pending.resolve(model())
+    await clickPromise
+    expect(ElMessage.success).toHaveBeenCalledWith('models.saved')
+  })
+
+  it('测试完成后修改字段清除旧结果，重新打开抽屉也清状态', async () => {
+    const container = await mountModels()
+    await click(container, 'new-model')
+    await input(container, 'model-id', 'candidate')
+    await input(container, 'model-api-key', 'secret')
+    await click(container, 'test-model')
+    expect(query(container, 'model-test-result').textContent).toContain('models.drawer.testSucceeded')
+    await input(container, 'model-id', 'candidate-2')
+    expect(container.querySelector('[data-test="model-test-result"]')).toBeNull()
+
+    await clickButtonText(container, 'common.cancel')
+    await click(container, 'new-model')
+    expect(container.querySelector('[data-test="model-test-result"]')).toBeNull()
+  })
+
+  it('真实离开守卫对脏表单 login 导航直接放行，其他页面仍需确认', async () => {
+    const container = await mountModels()
+    await click(container, 'new-model')
+    await input(container, 'model-id', 'dirty')
+    await expect(runLeaveGuard('login')).resolves.toBe(true)
+    expect(ElMessageBox.confirm).not.toHaveBeenCalled()
+    await expect(runLeaveGuard('home')).resolves.toBe(true)
+    expect(ElMessageBox.confirm).toHaveBeenCalledTimes(1)
+  })
+
+  it('新建要求非空 API Key，保存后刷新模型列表', async () => {
     const container = await mountModels()
     await click(container, 'new-model')
     await input(container, 'model-display-name', 'GPT 4.1')
@@ -354,7 +505,7 @@ describe('管理员 AI 模型配置', () => {
       enabled: true,
     })
     expect(listAIModels).toHaveBeenCalledTimes(2)
-    expect(getGenerationOptions).toHaveBeenCalledTimes(2)
+    expect(getGenerationOptions).not.toHaveBeenCalled()
     expect(ElMessageBox.confirm).not.toHaveBeenCalled()
   })
 
@@ -424,7 +575,7 @@ describe('管理员 AI 模型配置', () => {
     await click(container, 'default-model-2')
     expect(setDefaultAIModel).toHaveBeenCalledWith('2')
     expect(listAIModels).toHaveBeenCalledTimes(2)
-    expect(getGenerationOptions).toHaveBeenCalledTimes(2)
+    expect(getGenerationOptions).not.toHaveBeenCalled()
 
     await toggle(container, 'enabled-model-2', false)
     expect(updateAIModel).toHaveBeenCalledWith('2', { enabled: false })

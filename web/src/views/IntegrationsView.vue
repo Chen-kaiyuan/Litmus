@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { onBeforeRouteLeave } from 'vue-router'
 import { useI18n } from 'vue-i18n'
@@ -31,11 +31,19 @@ const figmaTestSucceeded = ref(false)
 
 const figmaDirty = computed(() => {
   const saved = info.value?.figma_mcp
-  if (!saved) return false
+  if (!saved) return figma.url !== '' || figma.accessToken !== '' || figma.clearToken
   return figma.url !== saved.url || figma.accessToken !== '' || figma.clearToken
 })
 
-onBeforeRouteLeave(async () => {
+const figmaLocked = computed(() => figmaSubmitting.value || figmaTesting.value)
+
+watch(figma, () => {
+  if (!figmaLocked.value) figmaTestMessage.value = ''
+})
+
+onBeforeRouteLeave(async (to) => {
+  if (to.name === 'login') return true
+  if (figmaLocked.value) return false
   if (!figmaDirty.value) return true
   try {
     await ElMessageBox.confirm(t('integrations.figma.leaveConfirm'), t('common.confirm'), {
@@ -167,10 +175,10 @@ async function testFigma(): Promise<void> {
   figmaSaveError.value = ''
   try {
     const url = figma.url.trim()
-    const token = figma.accessToken.trim()
+    const token = figma.clearToken ? '' : figma.accessToken.trim()
     const savedUrl = info.value?.figma_mcp.url.trim() ?? ''
     let payload: TestFigmaMCPRequest
-    if (url === savedUrl && token === '') {
+    if (!figma.clearToken && url === savedUrl && token === '') {
       // 空 body 明确表示测试已保存配置，后端才会复用已存 URL 与 Token。
       payload = {}
     } else {
@@ -326,6 +334,7 @@ async function testFigma(): Promise<void> {
             v-model="figma.url"
             data-test="figma-url"
             maxlength="512"
+            :disabled="figmaLocked"
             :placeholder="t('integrations.figma.urlPlaceholder')"
           />
         </el-form-item>
@@ -336,13 +345,13 @@ async function testFigma(): Promise<void> {
             type="password"
             show-password
             maxlength="512"
-            :disabled="figma.clearToken"
+            :disabled="figma.clearToken || figmaLocked"
             :placeholder="info?.figma_mcp.access_token ?? t('integrations.figma.accessToken')"
           />
           <div class="field-hint">{{ t('integrations.figma.tokenHint') }}</div>
         </el-form-item>
         <el-form-item>
-          <el-checkbox v-model="figma.clearToken" data-test="figma-clear-token">
+          <el-checkbox v-model="figma.clearToken" data-test="figma-clear-token" :disabled="figmaLocked">
             {{ t('integrations.figma.clearToken') }}
           </el-checkbox>
         </el-form-item>

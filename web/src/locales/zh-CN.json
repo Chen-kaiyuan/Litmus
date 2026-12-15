@@ -968,6 +968,9 @@
     "saved": "模型配置已保存",
     "deleted": "模型已删除",
     "defaultSet": "默认模型已切换",
+    "enabledSaved": "模型启用状态已保存",
+    "refreshFailed": "数据已变更但列表刷新失败，请重试；当前列表可能不是最新数据。",
+    "retry": "重试加载",
     "deleteConfirm": "确定删除模型「{name}」？已被生成会话引用的模型无法删除。",
     "fields": {
       "displayName": "展示名称",

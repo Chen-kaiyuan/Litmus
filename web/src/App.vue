@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch, type Component } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useRoute, useRouter, isNavigationFailure, type NavigationFailure } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import {
   Calendar,
@@ -105,37 +105,52 @@ const railModules = computed<Array<{ key: Module; label: string; icon: Component
 
 /** 点击 rail：切换模块；testing/knowledge/code 有记忆项目则直达（用例库/知识库/代码分析），
  *  否则留在原地展示选择面板 */
-function onRailClick(m: Module): void {
-  selectedModule.value = m
+async function onRailClick(m: Module): Promise<void> {
+  let path = '/'
   switch (m) {
     case 'testing': {
       const id = projects.activeProjectId
-      if (id) void router.push(`/projects/${id}/cases`)
+      if (!id) {
+        selectedModule.value = m
+        return
+      }
+      path = `/projects/${id}/cases`
       break
     }
     case 'knowledge': {
       const id = projects.activeProjectId
-      if (id) void router.push(`/projects/${id}/knowledge`)
+      if (!id) {
+        selectedModule.value = m
+        return
+      }
+      path = `/projects/${id}/knowledge`
       break
     }
     case 'code': {
       const id = projects.activeProjectId
-      if (id) void router.push(`/projects/${id}/code/analyses`)
+      if (!id) {
+        selectedModule.value = m
+        return
+      }
+      path = `/projects/${id}/code/analyses`
       break
     }
     case 'workbench':
-      void router.push('/')
+      path = '/'
       break
     case 'pm':
-      void router.push('/projects')
+      path = '/projects'
       break
     case 'system':
-      void router.push('/users')
+      path = '/users'
       break
     case 'profile':
-      void router.push('/settings')
+      path = '/settings'
       break
   }
+  const failure = await router.push(path) as NavigationFailure | void
+  if (isNavigationFailure(failure)) return
+  selectedModule.value = m
 }
 
 /** 项目内二级菜单：testing = 用例库/测试计划/缺陷/看板（项目设置仅全局管理员，模板内渲染）；

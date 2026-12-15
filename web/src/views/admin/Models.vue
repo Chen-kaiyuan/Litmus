@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { onBeforeRouteLeave } from 'vue-router'
 import { useI18n } from 'vue-i18n'
@@ -7,7 +7,6 @@ import { useI18n } from 'vue-i18n'
 import {
   createAIModel,
   deleteAIModel,
-  getGenerationOptions,
   listAIModels,
   setDefaultAIModel,
   testAIModelCandidate,
@@ -25,6 +24,7 @@ import type {
 const { t } = useI18n()
 
 const models = ref<AIModelInfo[]>([])
+const hasLoaded = ref(false)
 const loading = ref(false)
 const actionError = ref('')
 const actionPending = ref('')
@@ -58,10 +58,17 @@ const protocolDefaults: Record<AIModelAPIFormat, string> = {
 const defaultBaseUrls = new Set(Object.values(protocolDefaults))
 
 const drawerDirty = computed(() => drawerVisible.value && JSON.stringify(form) !== initialSnapshot.value)
+const formLocked = computed(() => saving.value || testing.value)
 
-onMounted(() => void loadModels())
+watch(form, () => {
+  if (!formLocked.value) testMessage.value = ''
+})
 
-onBeforeRouteLeave(async () => {
+onMounted(() => void refreshModels())
+
+onBeforeRouteLeave(async (to) => {
+  if (to.name === 'login') return true
+  if (formLocked.value) return false
   if (!drawerDirty.value) return true
   return confirmDiscardChanges()
 })
@@ -80,27 +87,37 @@ async function confirmDiscardChanges(): Promise<boolean> {
 }
 
 async function closeDrawer(done?: () => void): Promise<void> {
+  if (formLocked.value) return
   if (drawerDirty.value && !(await confirmDiscardChanges())) return
   drawerVisible.value = false
   done?.()
 }
 
-async function refresh(): Promise<void> {
+async function refreshModels(): Promise<void> {
   loading.value = true
   try {
-    const [rows] = await Promise.all([listAIModels(), getGenerationOptions()])
+    const rows = await listAIModels()
     models.value = rows
+    hasLoaded.value = true
     actionError.value = ''
+  } catch (err) {
+    actionError.value = errorMessage(err)
   } finally {
     loading.value = false
   }
 }
 
-async function loadModels(): Promise<void> {
+async function refreshAfterWrite(successMessage: string): Promise<void> {
+  ElMessage.success(successMessage)
+  loading.value = true
   try {
-    await refresh()
-  } catch (err) {
-    actionError.value = errorMessage(err)
+    models.value = await listAIModels()
+    hasLoaded.value = true
+    actionError.value = ''
+  } catch {
+    actionError.value = t('models.refreshFailed')
+  } finally {
+    loading.value = false
   }
 }
 
@@ -203,8 +220,7 @@ async function saveModel(): Promise<void> {
       await updateAIModel(editingId.value, payload)
     }
     drawerVisible.value = false
-    await refresh()
-    ElMessage.success(t('models.saved'))
+    await refreshAfterWrite(t('models.saved'))
   } catch (err) {
     if (drawerVisible.value) formError.value = errorMessage(err)
     else actionError.value = errorMessage(err)
@@ -244,8 +260,7 @@ async function onSetDefault(row: AIModelInfo): Promise<void> {
   actionError.value = ''
   try {
     await setDefaultAIModel(row.id)
-    await refresh()
-    ElMessage.success(t('models.defaultSet'))
+    await refreshAfterWrite(t('models.defaultSet'))
   } catch (err) {
     actionError.value = errorMessage(err)
   } finally {
@@ -259,7 +274,7 @@ async function onEnabledChange(row: AIModelInfo, value: string | number | boolea
   actionError.value = ''
   try {
     await updateAIModel(row.id, { enabled: value === true })
-    await refresh()
+    await refreshAfterWrite(t('models.enabledSaved'))
   } catch (err) {
     actionError.value = errorMessage(err)
   } finally {
@@ -282,8 +297,7 @@ async function onDelete(row: AIModelInfo): Promise<void> {
   actionError.value = ''
   try {
     await deleteAIModel(row.id)
-    await refresh()
-    ElMessage.success(t('models.deleted'))
+    await refreshAfterWrite(t('models.deleted'))
   } catch (err) {
     // 默认模型/历史会话引用等 409 后端文案保留在行内，便于管理员处理冲突。
     actionError.value = errorMessage(err)
@@ -300,7 +314,7 @@ async function onDelete(row: AIModelInfo): Promise<void> {
         <h1>{{ t('models.title') }}</h1>
         <p class="subtitle">{{ t('models.subtitle') }}</p>
       </div>
-      <el-button data-test="new-model" type="primary" @click="openCreate">{{ t('models.create') }}</el-button>
+      <el-button data-test="new-model" type="primary" :disabled="!!actionPending || loading" @click="openCreate">{{ t('models.create') }}</el-button>
     </div>
 
     <el-alert
@@ -312,10 +326,13 @@ async function onDelete(row: AIModelInfo): Promise<void> {
       :closable="false"
       show-icon
     />
+    <el-button v-if="actionError" data-test="retry-models" class="retry-button" :disabled="loading" @click="refreshModels">
+      {{ t('models.retry') }}
+    </el-button>
 
     <section class="models-main">
       <p v-if="loading" class="loading-text">{{ t('common.loading') }}</p>
-      <table v-else class="model-table">
+      <table class="model-table">
         <thead>
           <tr>
             <th>{{ t('models.fields.displayName') }}</th>
@@ -348,7 +365,7 @@ async function onDelete(row: AIModelInfo): Promise<void> {
               <el-switch
                 :data-test="`enabled-model-${row.id}`"
                 :model-value="row.enabled"
-                :disabled="row.is_default || actionPending === row.id"
+                :disabled="row.is_default || !!actionPending || loading"
                 @change="onEnabledChange(row, $event)"
               />
               <div v-if="row.is_default" class="field-hint">{{ t('models.list.defaultEnabledHint') }}</div>
@@ -359,14 +376,14 @@ async function onDelete(row: AIModelInfo): Promise<void> {
                 size="small"
                 text
                 type="primary"
-                :disabled="row.is_default || actionPending === row.id"
+                :disabled="row.is_default || !!actionPending || loading"
                 @click="onSetDefault(row)"
               >
                 {{ row.is_default ? t('models.list.default') : t('models.list.setDefault') }}
               </el-button>
             </td>
             <td class="row-actions">
-              <el-button :data-test="`edit-model-${row.id}`" size="small" text type="primary" @click="openEdit(row)">
+              <el-button :data-test="`edit-model-${row.id}`" size="small" text type="primary" :disabled="!!actionPending || loading" @click="openEdit(row)">
                 {{ t('common.edit') }}
               </el-button>
               <el-button
@@ -374,14 +391,14 @@ async function onDelete(row: AIModelInfo): Promise<void> {
                 size="small"
                 text
                 type="danger"
-                :disabled="actionPending === row.id"
+                :disabled="actionPending !== '' || loading"
                 @click="onDelete(row)"
               >
                 {{ t('common.delete') }}
               </el-button>
             </td>
           </tr>
-          <tr v-if="models.length === 0">
+          <tr v-if="models.length === 0 && !loading && hasLoaded">
             <td colspan="8" class="empty-cell">{{ t('models.empty') }}</td>
           </tr>
         </tbody>
@@ -394,23 +411,25 @@ async function onDelete(row: AIModelInfo): Promise<void> {
       size="520px"
       :close-on-click-modal="false"
       :before-close="closeDrawer"
+      :show-close="!formLocked"
+      :close-on-press-escape="!formLocked"
     >
       <el-form label-width="96px" @submit.prevent>
         <el-form-item :label="t('models.fields.displayName')">
-          <el-input v-model="form.displayName" data-test="model-display-name" maxlength="128" />
+          <el-input v-model="form.displayName" data-test="model-display-name" maxlength="128" :disabled="formLocked" />
         </el-form-item>
         <el-form-item :label="t('models.fields.modelId')" required>
-          <el-input v-model="form.modelId" data-test="model-id" maxlength="128" />
+          <el-input v-model="form.modelId" data-test="model-id" maxlength="128" :disabled="formLocked" />
         </el-form-item>
         <el-form-item :label="t('models.fields.protocol')" required>
-          <el-select v-model="form.apiFormat" data-test="model-protocol" style="width: 100%" @change="onProtocolChange">
+          <el-select v-model="form.apiFormat" data-test="model-protocol" style="width: 100%" :disabled="formLocked" @change="onProtocolChange">
             <el-option value="openai-chat" label="OpenAI Chat Completions" />
             <el-option value="openai-responses" label="OpenAI Responses" />
             <el-option value="anthropic-messages" label="Anthropic Messages" />
           </el-select>
         </el-form-item>
         <el-form-item :label="t('models.fields.baseUrl')" required>
-          <el-input v-model="form.baseUrl" data-test="model-base-url" maxlength="512" />
+          <el-input v-model="form.baseUrl" data-test="model-base-url" maxlength="512" :disabled="formLocked" />
         </el-form-item>
         <el-form-item :label="t('models.fields.apiKey')" :required="editingId === null">
           <el-input
@@ -419,6 +438,7 @@ async function onDelete(row: AIModelInfo): Promise<void> {
             type="password"
             show-password
             maxlength="512"
+            :disabled="formLocked"
             :placeholder="editingKeyMask || t('models.drawer.apiKeyPlaceholder')"
           />
           <div class="field-hint">
@@ -426,13 +446,13 @@ async function onDelete(row: AIModelInfo): Promise<void> {
           </div>
         </el-form-item>
         <el-form-item :label="t('models.fields.temperature')">
-          <el-input-number v-model="form.temperature" data-test="model-temperature" :min="0" :max="2" :step="0.1" />
+          <el-input-number v-model="form.temperature" data-test="model-temperature" :min="0" :max="2" :step="0.1" :disabled="formLocked" />
         </el-form-item>
         <el-form-item :label="t('models.fields.vision')">
-          <el-switch v-model="form.visionEnabled" data-test="model-vision" />
+          <el-switch v-model="form.visionEnabled" data-test="model-vision" :disabled="formLocked" />
         </el-form-item>
         <el-form-item :label="t('models.fields.enabled')">
-          <el-switch v-model="form.enabled" data-test="model-enabled" :disabled="!!editingId && models.find((row) => row.id === editingId)?.is_default" />
+          <el-switch v-model="form.enabled" data-test="model-enabled" :disabled="formLocked || (!!editingId && models.find((row) => row.id === editingId)?.is_default)" />
         </el-form-item>
       </el-form>
 
@@ -459,7 +479,7 @@ async function onDelete(row: AIModelInfo): Promise<void> {
         <el-button data-test="test-model" :loading="testing" :disabled="saving" @click="testModel">
           {{ t('models.drawer.test') }}
         </el-button>
-        <el-button @click="closeDrawer()">{{ t('common.cancel') }}</el-button>
+        <el-button :disabled="formLocked" @click="closeDrawer()">{{ t('common.cancel') }}</el-button>
         <el-button data-test="save-model" type="primary" :loading="saving" :disabled="testing" @click="saveModel">
           {{ t('common.save') }}
         </el-button>
@@ -494,6 +514,10 @@ async function onDelete(row: AIModelInfo): Promise<void> {
 
 .action-alert {
   margin-bottom: 12px;
+}
+
+.retry-button {
+  margin: 0 0 12px;
 }
 
 .models-main {
