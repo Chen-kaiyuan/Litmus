@@ -39,6 +39,7 @@ import (
 	"github.com/Chen-kaiyuan/Litmus/internal/ai"
 	"github.com/Chen-kaiyuan/Litmus/internal/ai/prompts"
 	"github.com/Chen-kaiyuan/Litmus/internal/feishu"
+	"github.com/Chen-kaiyuan/Litmus/internal/figma"
 	"github.com/Chen-kaiyuan/Litmus/internal/store"
 )
 
@@ -78,17 +79,22 @@ type GenerationService struct {
 	// feishu 飞书文档拉取容器（settings 保存后热替换；内容 nil=未配置飞书凭据，
 	// feishu 来源发起时返回 400 明确提示）
 	feishu    *Holder[FeishuFetcher]
+	figma     *Holder[figma.DesignFetcher]
 	cases     *CaseService      // 采纳草稿复用 CreateCase（编号生成 + v1 快照）
 	knowledge *KnowledgeService // RAG 注入：生成用例前检索项目知识库（nil=跳过注入）
 }
 
 // NewGenerationService 构造生成会话服务。ai/feishu 为集成容器（main 由
 // SettingsService 挂载；测试注入 Mock 运行时/拉取桩）；knowledge 为 nil 时生成链路
-// 跳过知识库 RAG 注入。
+// 跳过知识库 RAG 注入。可选 design 容器未传或内容为 nil 时，Figma 来源返回 MCP 不可用。
 func NewGenerationService(db *gorm.DB, ai *Holder[AIRuntime], feishu *Holder[FeishuFetcher],
-	cases *CaseService, knowledge *KnowledgeService) *GenerationService {
+	cases *CaseService, knowledge *KnowledgeService, design ...*Holder[figma.DesignFetcher]) *GenerationService {
+	var figmaHolder *Holder[figma.DesignFetcher]
+	if len(design) > 0 {
+		figmaHolder = design[0]
+	}
 	return &GenerationService{
-		db: db, ai: ai, feishu: feishu, cases: cases, knowledge: knowledge,
+		db: db, ai: ai, feishu: feishu, figma: figmaHolder, cases: cases, knowledge: knowledge,
 	}
 }
 
@@ -108,16 +114,27 @@ func (s *GenerationService) feishuFetch() FeishuFetcher {
 	return s.feishu.Get()
 }
 
+// designFetch 取当前 Figma 快照拉取器（未配置返回 nil）。
+func (s *GenerationService) designFetch() figma.DesignFetcher {
+	if s.figma == nil {
+		return nil
+	}
+	return s.figma.Get()
+}
+
 // GenerationInput 发起生成的入参。
 type GenerationInput struct {
-	Source  PRDSource
-	Ref     string // feishu：链接/token（必填）；upload：文件名（可选）
-	Content string // text/upload：PRD 正文（必填）
+	Source    PRDSource
+	Ref       string // feishu：链接/token（必填）；upload：文件名（可选）
+	Content   string // text/upload：PRD 正文（必填）
+	ModelID   int64  // 0=默认模型；非 0=显式选择的 registry 模型
+	DesignRef string // 可选 Figma design frame/component URL（含 node-id）
 }
 
 // GenerationDetail 会话详情（会话 + 计划行 + 草稿 + 采纳后回填的正式用例编号）。
 type GenerationDetail struct {
 	Session    store.AIGenerationSession
+	Design     *store.AIGenerationDesign
 	PlanItems  []store.AIPlanItem
 	CaseDrafts []store.AICaseDraft
 	// CaseNos 草稿 ID → 采纳后创建的正式用例编号（仅已采纳草稿有条目）
@@ -168,23 +185,25 @@ func (s *GenerationService) loadSessionForAuth(id *Identity, sessionID int64, ac
 	return &sess, nil
 }
 
-// CreateGeneration 发起生成：解析 PRD 来源落快照 → 建会话（draft）→ 同步生成计划。
-// 会话创建成功即返回（计划生成失败时状态为 failed、error 落库，可 regenerate 重试）；
-// PRD 获取失败（来源非法/超限/飞书不可达）不创建会话，直接返回错误。
+// CreateGeneration 发起生成：解析并固化 PRD/Figma 快照 → 同事务建会话与快照 → 同步生成计划。
+// 所有外部内容读取均在建会话前完成；读取失败不创建会话。AI 失败沿用 failed/retry 语义。
 func (s *GenerationService) CreateGeneration(ctx context.Context, id *Identity, projectID int64, in GenerationInput) (*GenerationDetail, error) {
 	if err := s.authorize(id, projectID, ScopeWrite); err != nil {
 		return nil, err
 	}
-	rt := s.aiRuntime()
-	if rt.Provider == nil {
-		return nil, fmt.Errorf("%w: AI Provider 未配置，无法发起生成（config.yaml 配置 ai 段后启用）", ErrInvalidArgument)
-	}
 
 	var (
-		ref     *string
-		content string
+		ref        *string
+		content    string
+		designRef  *figma.DesignRef
+		rawDesign  = strings.TrimSpace(in.DesignRef)
+		feishuText bool
 	)
 	switch in.Source {
+	case PRDSourceNone:
+		if rawDesign == "" {
+			return nil, fmt.Errorf("%w: source=none 时 design_ref 必填（PRD 与设计至少提供一种）", ErrInvalidArgument)
+		}
 	case PRDSourceText, PRDSourceUpload:
 		if strings.TrimSpace(in.Content) == "" {
 			return nil, fmt.Errorf("%w: source=%s 时 content 必填", ErrInvalidArgument, in.Source)
@@ -203,11 +222,37 @@ func (s *GenerationService) CreateGeneration(ctx context.Context, id *Identity, 
 		if strings.TrimSpace(in.Ref) == "" {
 			return nil, fmt.Errorf("%w: source=feishu 时 ref（文档链接或 token）必填", ErrInvalidArgument)
 		}
+		r := strings.TrimSpace(in.Ref)
+		ref = &r
+		feishuText = true
+	default:
+		return nil, fmt.Errorf("%w: source 取值非法（可选 feishu/upload/text/none）", ErrInvalidArgument)
+	}
+	if rawDesign != "" {
+		parsed, err := figma.ParseDesignURL(rawDesign)
+		if err != nil {
+			return nil, err
+		}
+		designRef = &parsed
+	}
+
+	selected, err := s.aiRuntime().Resolve(in.ModelID)
+	if err != nil {
+		return nil, err
+	}
+	if selected.Provider == nil {
+		return nil, fmt.Errorf("%w: AI Provider 未配置，无法发起生成（config.yaml 配置 ai 段后启用）", ErrInvalidArgument)
+	}
+	if designRef != nil && !selected.Vision {
+		return nil, fmt.Errorf("%w: 所选模型未启用视觉能力，不能使用 Figma 设计截图", ErrInvalidArgument)
+	}
+
+	if feishuText {
 		fetch := s.feishuFetch()
 		if fetch == nil {
 			return nil, fmt.Errorf("%w: %s", ErrInvalidArgument, feishu.ErrNotConfigured)
 		}
-		text, err := fetch(ctx, in.Ref)
+		text, err := fetch(ctx, *ref)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrFeishuFetch, err)
 		}
@@ -218,23 +263,54 @@ func (s *GenerationService) CreateGeneration(ctx context.Context, id *Identity, 
 			return nil, fmt.Errorf("%w: 飞书文档内容超过 %d KB 上限", ErrInvalidArgument, maxPRDContent>>10)
 		}
 		content = text
-		r := strings.TrimSpace(in.Ref)
-		ref = &r
-	default:
-		return nil, fmt.Errorf("%w: source 取值非法（可选 feishu/upload/text）", ErrInvalidArgument)
 	}
 
+	var design *store.AIGenerationDesign
+	if designRef != nil {
+		fetch := s.designFetch()
+		if fetch == nil {
+			return nil, fmt.Errorf("%w: 未配置 Figma MCP", figma.ErrMCPUnavailable)
+		}
+		snapshot, err := fetch.FetchSnapshot(ctx, *designRef)
+		if err != nil {
+			return nil, fmt.Errorf("读取 Figma 设计快照: %w", err)
+		}
+		if snapshot == nil || strings.TrimSpace(snapshot.Content) == "" || len(snapshot.Screenshot) == 0 || strings.TrimSpace(snapshot.ScreenshotMIME) == "" {
+			return nil, fmt.Errorf("%w: 设计上下文或截图内容为空", figma.ErrInvalidDesign)
+		}
+		design = &store.AIGenerationDesign{
+			DesignRef: designRef.URL, FileKey: designRef.FileKey, NodeID: designRef.NodeID,
+			Content: snapshot.Content, Screenshot: snapshot.Screenshot, ScreenshotMIME: snapshot.ScreenshotMIME,
+		}
+	}
+
+	var modelID *int64
+	if selected.ID != 0 {
+		value := selected.ID
+		modelID = &value
+	}
 	sess := store.AIGenerationSession{
 		ProjectID: projectID, CreatedBy: id.UserID,
 		PRDSource: string(in.Source), PRDRef: ref, PRDContent: content,
-		Status: GenStatusDraft, ProviderType: rt.Type, Model: rt.Model,
+		Status: GenStatusDraft, ProviderType: selected.Type, Model: selected.Model, ModelID: modelID,
 	}
-	if err := s.db.Create(&sess).Error; err != nil {
-		return nil, fmt.Errorf("创建生成会话: %w", err)
+	if err := s.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&sess).Error; err != nil {
+			return fmt.Errorf("创建生成会话: %w", err)
+		}
+		if design != nil {
+			design.SessionID = sess.ID
+			if err := tx.Create(design).Error; err != nil {
+				return fmt.Errorf("创建设计快照: %w", err)
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
-	// 发起即生成计划（同步执行，ctx 透传 Provider 控制超时）
-	_ = s.generatePlan(ctx, &sess)
+	// 发起即生成计划（同步执行，ctx 透传 Provider 控制超时）。
+	_ = s.generatePlan(ctx, &sess, design, selected)
 	return s.detail(&sess)
 }
 
@@ -287,13 +363,21 @@ func (s *GenerationService) GenerateCases(ctx context.Context, id *Identity, ses
 	if err != nil {
 		return nil, err
 	}
-	if s.aiRuntime().Provider == nil {
-		return nil, fmt.Errorf("%w: AI Provider 未配置，无法生成用例草稿（config.yaml 配置 ai 段后启用）", ErrInvalidArgument)
-	}
 	if sess.Status != GenStatusPlanReview {
 		return nil, fmt.Errorf("%w: 会话状态 %s 不能生成用例（需在计划审阅状态勾选计划行）", ErrConflict, sess.Status)
 	}
-	if err := s.generateCaseDrafts(ctx, sess); err != nil {
+	design, err := s.loadGenerationDesign(sess.ID)
+	if err != nil {
+		return nil, err
+	}
+	selected, err := s.resolveGenerationRuntime(sess, design)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.recordGenerationRuntime(sess, selected); err != nil {
+		return nil, err
+	}
+	if err := s.generateCaseDrafts(ctx, sess, design, selected); err != nil {
 		return nil, err
 	}
 	return s.detail(sess)
@@ -401,15 +485,23 @@ func (s *GenerationService) Regenerate(ctx context.Context, id *Identity, sessio
 	if err != nil {
 		return nil, err
 	}
-	if s.aiRuntime().Provider == nil {
-		return nil, fmt.Errorf("%w: AI Provider 未配置，无法重生成（config.yaml 配置 ai 段后启用）", ErrInvalidArgument)
-	}
 	switch target {
 	case RegenerateTargetPlan:
 		switch sess.Status {
 		case GenStatusPlanReview, GenStatusCasesReview, GenStatusFailed:
 		default:
 			return nil, fmt.Errorf("%w: 会话状态 %s 不能重生成计划", ErrConflict, sess.Status)
+		}
+		design, err := s.loadGenerationDesign(sess.ID)
+		if err != nil {
+			return nil, err
+		}
+		selected, err := s.resolveGenerationRuntime(sess, design)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.recordGenerationRuntime(sess, selected); err != nil {
+			return nil, err
 		}
 		// 先废弃旧产物并置 generating（AI 失败则留 failed，重试继续废弃式重建）
 		err = s.db.Transaction(func(tx *gorm.DB) error {
@@ -421,7 +513,7 @@ func (s *GenerationService) Regenerate(ctx context.Context, id *Identity, sessio
 		if err != nil {
 			return nil, err
 		}
-		_ = s.generatePlan(ctx, sess) // 成功置 plan_review，失败置 failed（error 落库）
+		_ = s.generatePlan(ctx, sess, design, selected) // 成功置 plan_review，失败置 failed（error 落库）
 		return s.detail(sess)
 	case RegenerateTargetCases:
 		switch sess.Status {
@@ -429,7 +521,18 @@ func (s *GenerationService) Regenerate(ctx context.Context, id *Identity, sessio
 		default:
 			return nil, fmt.Errorf("%w: 会话状态 %s 不能重生成用例（请在草稿审阅状态操作，或先勾选计划行生成）", ErrConflict, sess.Status)
 		}
-		if err := s.generateCaseDrafts(ctx, sess); err != nil {
+		design, err := s.loadGenerationDesign(sess.ID)
+		if err != nil {
+			return nil, err
+		}
+		selected, err := s.resolveGenerationRuntime(sess, design)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.recordGenerationRuntime(sess, selected); err != nil {
+			return nil, err
+		}
+		if err := s.generateCaseDrafts(ctx, sess, design, selected); err != nil {
 			return nil, err
 		}
 		return s.detail(sess)
@@ -448,6 +551,9 @@ func (s *GenerationService) DeleteGeneration(id *Identity, sessionID int64) erro
 		if err := discardSessionProducts(tx, sess.ID, true, true); err != nil {
 			return err
 		}
+		if err := tx.Where("session_id = ?", sess.ID).Delete(&store.AIGenerationDesign{}).Error; err != nil {
+			return fmt.Errorf("删除设计快照: %w", err)
+		}
 		res := tx.Delete(&store.AIGenerationSession{}, sess.ID)
 		if res.Error != nil {
 			return fmt.Errorf("删除生成会话: %w", res.Error)
@@ -459,19 +565,68 @@ func (s *GenerationService) DeleteGeneration(id *Identity, sessionID int64) erro
 	})
 }
 
-// generatePlan 生成测试计划：prompt（PRD 全文）→ Provider → 宽松解析 → 校验 →
+// loadGenerationDesign 只从数据库读取创建时固化的设计快照，不访问 MCP。
+func (s *GenerationService) loadGenerationDesign(sessionID int64) (*store.AIGenerationDesign, error) {
+	var design store.AIGenerationDesign
+	if err := s.db.Where("session_id = ?", sessionID).First(&design).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("查询设计快照: %w", err)
+	}
+	return &design, nil
+}
+
+// resolveGenerationRuntime 按会话固化的模型选择解析运行时；legacy NULL 才跟随当前默认。
+func (s *GenerationService) resolveGenerationRuntime(sess *store.AIGenerationSession, design *store.AIGenerationDesign) (AIModelRuntime, error) {
+	var modelID int64
+	if sess.ModelID != nil {
+		modelID = *sess.ModelID
+	}
+	selected, err := s.aiRuntime().Resolve(modelID)
+	if err != nil {
+		return AIModelRuntime{}, err
+	}
+	if selected.Provider == nil {
+		return AIModelRuntime{}, fmt.Errorf("%w: AI Provider 未配置，无法生成（config.yaml 配置 ai 段后启用）", ErrInvalidArgument)
+	}
+	if design != nil && !selected.Vision {
+		return AIModelRuntime{}, fmt.Errorf("%w: 会话包含 Figma 截图，但所选模型未启用视觉能力", ErrInvalidArgument)
+	}
+	return selected, nil
+}
+
+// recordGenerationRuntime 记录本次实际使用的 Provider/模型；legacy 会话的 model_id 保持 NULL。
+func (s *GenerationService) recordGenerationRuntime(sess *store.AIGenerationSession, selected AIModelRuntime) error {
+	if err := s.db.Model(&store.AIGenerationSession{}).Where("id = ?", sess.ID).
+		Updates(map[string]any{"provider_type": selected.Type, "model": selected.Model}).Error; err != nil {
+		return fmt.Errorf("更新会话模型记录: %w", err)
+	}
+	sess.ProviderType, sess.Model = selected.Type, selected.Model
+	return nil
+}
+
+func generationDesignPrompt(design *store.AIGenerationDesign) *prompts.DesignPrompt {
+	if design == nil {
+		return nil
+	}
+	return &prompts.DesignPrompt{
+		Text:  design.Content,
+		Image: ai.Image{MIMEType: design.ScreenshotMIME, Data: design.Screenshot},
+	}
+}
+
+// generatePlan 生成测试计划：prompt（可选 PRD + 设计快照）→ Provider → 宽松解析 → 校验 →
 // 事务落库（清旧计划行与草稿、插入新行、状态置 plan_review）。失败 → 会话 failed + error 落库。
-func (s *GenerationService) generatePlan(ctx context.Context, sess *store.AIGenerationSession) error {
-	messages, err := prompts.PlanMessages(sess.PRDContent)
+func (s *GenerationService) generatePlan(ctx context.Context, sess *store.AIGenerationSession, design *store.AIGenerationDesign, selected AIModelRuntime) error {
+	messages, err := prompts.PlanMessages(sess.PRDContent, generationDesignPrompt(design))
 	if err != nil {
 		return s.markFailed(sess, err)
 	}
-	provider := s.aiRuntime().Provider
-	if provider == nil {
-		// 入口已校验；此处防保存即时生效清空配置的并发窗口（fail-fast 出口同 mock 无响应）
+	if selected.Provider == nil {
 		return s.markFailed(sess, fmt.Errorf("AI Provider 未配置（发起后配置被清空）"))
 	}
-	raw, err := provider.ChatCompletion(ctx, messages)
+	raw, err := selected.Provider.ChatCompletion(ctx, messages)
 	if err != nil {
 		return s.markFailed(sess, fmt.Errorf("AI 生成计划失败: %w", err))
 	}
@@ -535,7 +690,7 @@ func buildPlanRows(sessionID int64, outputs []planItemOutput) ([]store.AIPlanIte
 // generateCaseDrafts 生成用例草稿：已采纳计划行 + 模块样本（最小 RAG）→ Provider →
 // 宽松解析 → 校验 → 事务落库（清旧草稿、插入新草稿、状态置 cases_review）。
 // 无已采纳计划行为调用方输入问题（400，不改状态）；AI/解析失败 → 会话 failed + error。
-func (s *GenerationService) generateCaseDrafts(ctx context.Context, sess *store.AIGenerationSession) error {
+func (s *GenerationService) generateCaseDrafts(ctx context.Context, sess *store.AIGenerationSession, design *store.AIGenerationDesign, selected AIModelRuntime) error {
 	var adopted []store.AIPlanItem
 	if err := s.db.Where("session_id = ? AND adopted = ?", sess.ID, true).
 		Order("id").Find(&adopted).Error; err != nil {
@@ -549,13 +704,16 @@ func (s *GenerationService) generateCaseDrafts(ctx context.Context, sess *store.
 	if err != nil {
 		return err
 	}
-	// RAG 注入（M5-1）：按 PRD 关键词检索项目知识库文档 top 3，命中即作为 prompt 上下文段
-	//（「## 项目知识库参考」）；检索为空/失败降级为空串（不阻断生成，见 RAGContext）
+	// RAG 注入（M5-1）：组合非空 PRD 与设计文本提取关键词；无命中仍跳过知识库段。
+	ragText := sess.PRDContent
+	if design != nil {
+		ragText = strings.TrimSpace(ragText + "\n" + design.Content)
+	}
 	knowledge := ""
 	if s.knowledge != nil {
-		knowledge = s.knowledge.RAGContext(sess.ProjectID, sess.PRDContent)
+		knowledge = s.knowledge.RAGContext(sess.ProjectID, ragText)
 	}
-	messages, err := prompts.CaseMessages(sess.PRDContent, items, knowledge)
+	messages, err := prompts.CaseMessages(sess.PRDContent, generationDesignPrompt(design), items, knowledge)
 	if err != nil {
 		return s.markFailed(sess, err)
 	}
@@ -566,12 +724,10 @@ func (s *GenerationService) generateCaseDrafts(ctx context.Context, sess *store.
 	}
 	sess.Status = GenStatusGenerating
 
-	provider := s.aiRuntime().Provider
-	if provider == nil {
-		// 入口已校验；此处防保存即时生效清空配置的并发窗口
+	if selected.Provider == nil {
 		return s.markFailed(sess, fmt.Errorf("AI Provider 未配置（生成中配置被清空）"))
 	}
-	raw, err := provider.ChatCompletion(ctx, messages)
+	raw, err := selected.Provider.ChatCompletion(ctx, messages)
 	if err != nil {
 		return s.markFailed(sess, fmt.Errorf("AI 生成用例失败: %w", err))
 	}
@@ -737,7 +893,11 @@ func (s *GenerationService) detail(sess *store.AIGenerationSession) (*Generation
 			caseNos[r.ID] = r.CaseNo
 		}
 	}
-	return &GenerationDetail{Session: *sess, PlanItems: planItems, CaseDrafts: drafts, CaseNos: caseNos}, nil
+	design, err := s.loadGenerationDesign(sess.ID)
+	if err != nil {
+		return nil, err
+	}
+	return &GenerationDetail{Session: *sess, Design: design, PlanItems: planItems, CaseDrafts: drafts, CaseNos: caseNos}, nil
 }
 
 // markFailed 会话置 failed 并落 error（按 rune 截断防超长；同时同步内存对象）。

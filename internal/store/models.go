@@ -357,6 +357,22 @@ func (g *AIGenerationSession) BeforeCreate(tx *gorm.DB) error {
 // a_i_generation_sessions 之类的错误表名（与迁移建的表名不一致）。
 func (AIGenerationSession) TableName() string { return "ai_generation_sessions" }
 
+// AIGenerationDesign 生成会话的 Figma 设计快照（表结构由 migrations/000024 建立）。
+// 文本与截图仅在创建会话时读取一次；计划、用例与重生成均消费此快照。
+type AIGenerationDesign struct {
+	SessionID      int64 `gorm:"primaryKey"`
+	DesignRef      string
+	FileKey        string
+	NodeID         string
+	Content        string
+	Screenshot     []byte
+	ScreenshotMIME string `gorm:"column:screenshot_mime"`
+	CreatedAt      time.Time
+}
+
+// TableName 显式指定表名（AI 前缀的默认命名会拆错）。
+func (AIGenerationDesign) TableName() string { return "ai_generation_designs" }
+
 // AIPlanItem AI 生成的测试计划行（表结构由 migrations/000006 建立）。
 // ModuleName 为 AI 建议文本（非绑定 modules.id，归属模块在采纳草稿时由用户指定）；
 // Adopted 三态：nil=未处理 / true=采纳 / false=拒绝，generate-cases 仅消费采纳行。

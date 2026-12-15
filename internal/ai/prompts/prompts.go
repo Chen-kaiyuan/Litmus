@@ -31,9 +31,22 @@ type PlanItemPrompt struct {
 	SamplesJSON string // 该行归属模块的已有用例样本（≤3 条的 JSON 数组文本；无样本为空串）
 }
 
+// DesignPrompt Figma 设计快照的文本与截图；截图随同一 user 消息发送。
+type DesignPrompt struct {
+	Text  string
+	Image ai.Image
+}
+
+// planPromptData plan_user.tmpl 的渲染参数。
+type planPromptData struct {
+	PRD    string
+	Design *DesignPrompt
+}
+
 // casePromptData cases_user.tmpl 的渲染参数。
 type casePromptData struct {
 	PRD        string
+	Design     *DesignPrompt
 	PlanItems  []PlanItemPrompt
 	HasSamples bool
 	// Knowledge RAG 注入的知识库上下文段（service 层按 PRD 关键词检索组装的
@@ -118,31 +131,31 @@ var (
 	codeReviewReduceTmpl = template.Must(template.ParseFS(files, "code_review_reduce_user.tmpl"))
 )
 
-// PlanMessages 构造计划生成的对话消息（system 角色设定 + user 任务与 PRD 全文）。
-func PlanMessages(prd string) ([]ai.Message, error) {
+// PlanMessages 构造计划生成的对话消息（system 角色设定 + user 任务、可选 PRD 与设计快照）。
+func PlanMessages(prd string, design *DesignPrompt) ([]ai.Message, error) {
 	sys, err := files.ReadFile("plan_system.txt")
 	if err != nil {
 		return nil, fmt.Errorf("读取计划 system 模板: %w", err)
 	}
 	var user strings.Builder
-	if err := planUserTmpl.Execute(&user, map[string]string{"PRD": prd}); err != nil {
+	if err := planUserTmpl.Execute(&user, planPromptData{PRD: prd, Design: design}); err != nil {
 		return nil, fmt.Errorf("渲染计划 user 模板: %w", err)
 	}
 	return []ai.Message{
 		{Role: "system", Content: string(sys)},
-		{Role: "user", Content: user.String()},
+		{Role: "user", Content: user.String(), Images: designImages(design)},
 	}, nil
 }
 
-// CaseMessages 构造用例生成的对话消息（system 角色设定 + user：PRD 全文、知识库 RAG
+// CaseMessages 构造用例生成的对话消息（system 角色设定 + user：可选 PRD/设计快照、知识库 RAG
 // 上下文（M5-1，命中时渲染「## 项目知识库参考」段）、已采纳计划行、每行归属模块的
 // 已有用例样本做风格对齐——即 M2 的"最小 RAG"）。knowledge 为空串时模板跳过知识库段。
-func CaseMessages(prd string, items []PlanItemPrompt, knowledge string) ([]ai.Message, error) {
+func CaseMessages(prd string, design *DesignPrompt, items []PlanItemPrompt, knowledge string) ([]ai.Message, error) {
 	sys, err := files.ReadFile("cases_system.txt")
 	if err != nil {
 		return nil, fmt.Errorf("读取用例 system 模板: %w", err)
 	}
-	data := casePromptData{PRD: prd, PlanItems: items, Knowledge: knowledge}
+	data := casePromptData{PRD: prd, Design: design, PlanItems: items, Knowledge: knowledge}
 	for _, it := range items {
 		if it.SamplesJSON != "" {
 			data.HasSamples = true
@@ -155,8 +168,15 @@ func CaseMessages(prd string, items []PlanItemPrompt, knowledge string) ([]ai.Me
 	}
 	return []ai.Message{
 		{Role: "system", Content: string(sys)},
-		{Role: "user", Content: user.String()},
+		{Role: "user", Content: user.String(), Images: designImages(design)},
 	}, nil
+}
+
+func designImages(design *DesignPrompt) []ai.Image {
+	if design == nil {
+		return nil
+	}
+	return []ai.Image{design.Image}
 }
 
 // DefectMessages 构造缺陷分析的对话消息（system 角色设定 + user：缺陷全文与关联用例当前内容）。

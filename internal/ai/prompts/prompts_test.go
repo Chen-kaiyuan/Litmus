@@ -3,11 +3,13 @@ package prompts
 import (
 	"strings"
 	"testing"
+
+	"github.com/Chen-kaiyuan/Litmus/internal/ai"
 )
 
 // TestPlanMessages 计划 prompt：system 角色设定 + user 含 PRD 全文与输出要求。
 func TestPlanMessages(t *testing.T) {
-	msgs, err := PlanMessages("登录模块 PRD 全文内容")
+	msgs, err := PlanMessages("登录模块 PRD 全文内容", nil)
 	if err != nil {
 		t.Fatalf("渲染计划 prompt 失败: %v", err)
 	}
@@ -32,7 +34,7 @@ func TestCaseMessages(t *testing.T) {
 			SamplesJSON: `[{"title":"样本用例A"}]`},
 		{Seq: 2, ModuleName: "支付", Scope: "支付范围", Priority: "P1", Notes: ""},
 	}
-	msgs, err := CaseMessages("PRD 全文", items, "")
+	msgs, err := CaseMessages("PRD 全文", nil, items, "")
 	if err != nil {
 		t.Fatalf("渲染用例 prompt 失败: %v", err)
 	}
@@ -47,7 +49,7 @@ func TestCaseMessages(t *testing.T) {
 	}
 
 	// 无任何样本：出现通用规范提示，且不渲染样本段
-	msgs, err = CaseMessages("PRD 全文", []PlanItemPrompt{{Seq: 1, ModuleName: "登录", Scope: "s", Priority: "P0", Notes: ""}}, "")
+	msgs, err = CaseMessages("PRD 全文", nil, []PlanItemPrompt{{Seq: 1, ModuleName: "登录", Scope: "s", Priority: "P0", Notes: ""}}, "")
 	if err != nil {
 		t.Fatalf("渲染无样本 prompt 失败: %v", err)
 	}
@@ -59,19 +61,81 @@ func TestCaseMessages(t *testing.T) {
 	}
 
 	// RAG 注入段（M5-1）：knowledge 非空 → 渲染「项目知识库参考」段与内容；空 → 整段跳过
-	msgs, err = CaseMessages("PRD 全文", items, "- 登录模块设计：…用户登录功能说明…")
+	msgs, err = CaseMessages("PRD 全文", nil, items, "- 登录模块设计：…用户登录功能说明…")
 	if err != nil {
 		t.Fatalf("渲染知识库注入 prompt 失败: %v", err)
 	}
 	if !strings.Contains(msgs[1].Content, "## 项目知识库参考") || !strings.Contains(msgs[1].Content, "登录模块设计") {
 		t.Fatalf("knowledge 非空时应渲染知识库参考段:\n%s", msgs[1].Content)
 	}
-	msgs, err = CaseMessages("PRD 全文", items, "")
+	msgs, err = CaseMessages("PRD 全文", nil, items, "")
 	if err != nil {
 		t.Fatalf("渲染空知识库 prompt 失败: %v", err)
 	}
 	if strings.Contains(msgs[1].Content, "项目知识库参考") {
 		t.Fatalf("knowledge 为空时不应渲染知识库参考段:\n%s", msgs[1].Content)
+	}
+}
+
+func TestPlanMessagesDesignSections(t *testing.T) {
+	design := &DesignPrompt{Text: "登录页包含账号输入框与主要按钮", Image: ai.Image{MIMEType: "image/png", Data: []byte{1, 2, 3}}}
+
+	msgs, err := PlanMessages("", design)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(msgs[1].Content, "## PRD 全文") {
+		t.Fatalf("design-only 不应渲染空 PRD 占位:\n%s", msgs[1].Content)
+	}
+	if !strings.Contains(msgs[1].Content, "## Figma 设计快照") || !strings.Contains(msgs[1].Content, design.Text) {
+		t.Fatalf("design-only 缺少设计文本:\n%s", msgs[1].Content)
+	}
+	if len(msgs[1].Images) != 1 || msgs[1].Images[0].MIMEType != "image/png" || string(msgs[1].Images[0].Data) != string(design.Image.Data) {
+		t.Fatalf("截图应与设计文本位于同一 user message: %+v", msgs[1])
+	}
+
+	msgs, err = PlanMessages("连续输错三次锁定", design)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"## PRD 全文", "连续输错三次锁定", "## Figma 设计快照", design.Text, "PRD 描述业务规则", "UI 与交互", "互不覆盖"} {
+		if !strings.Contains(msgs[1].Content, want) {
+			t.Fatalf("PRD+design prompt 缺少 %q:\n%s", want, msgs[1].Content)
+		}
+	}
+
+	msgs, err = PlanMessages("仅 PRD", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(msgs[1].Content, "## Figma 设计快照") || len(msgs[1].Images) != 0 {
+		t.Fatalf("PRD-only 不应渲染设计段或图片: %+v", msgs[1])
+	}
+}
+
+func TestCaseMessagesDesignSections(t *testing.T) {
+	items := []PlanItemPrompt{{Seq: 1, ModuleName: "登录", Scope: "登录交互", Priority: "P0"}}
+	design := &DesignPrompt{Text: "点击登录后按钮进入加载状态", Image: ai.Image{MIMEType: "image/webp", Data: []byte{4, 5}}}
+
+	msgs, err := CaseMessages("", design, items, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(msgs[1].Content, "## PRD 全文") {
+		t.Fatalf("design-only 用例 prompt 不应含空 PRD 段:\n%s", msgs[1].Content)
+	}
+	if !strings.Contains(msgs[1].Content, "## Figma 设计快照") || !strings.Contains(msgs[1].Content, design.Text) || len(msgs[1].Images) != 1 {
+		t.Fatalf("design-only 用例 prompt 缺少文本或截图: %+v", msgs[1])
+	}
+
+	msgs, err = CaseMessages("账号锁定规则", design, items, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"账号锁定规则", design.Text, "PRD 描述业务规则", "UI 与交互", "互不覆盖"} {
+		if !strings.Contains(msgs[1].Content, want) {
+			t.Fatalf("PRD+design 用例 prompt 缺少 %q:\n%s", want, msgs[1].Content)
+		}
 	}
 }
 
