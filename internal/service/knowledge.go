@@ -817,7 +817,42 @@ const ragMaxKeywords = 8
 //（「标题：snippet」逐行）。命中为空返回空串；检索失败降级为空串（WARN 不阻断生成）。
 // 内部系统行为（AI 生成链路调用），不经权限矩阵。
 func (s *KnowledgeService) RAGContext(projectID int64, prd string) string {
-	keywords := extractKeywords(prd)
+	return s.ragContext(projectID, extractKeywords(prd))
+}
+
+// ragContextForSources 分别提取各来源关键词后轮询去重合并，避免长文本挤占其他来源的预算。
+func (s *KnowledgeService) ragContextForSources(projectID int64, sources ...string) string {
+	keywordSets := make([][]string, len(sources))
+	for i, source := range sources {
+		keywordSets[i] = extractKeywords(source)
+	}
+	return s.ragContext(projectID, interleaveRAGKeywords(keywordSets))
+}
+
+// interleaveRAGKeywords 按来源轮询合并关键词，保持原有总上限；单来源为空时其他来源不受影响。
+func interleaveRAGKeywords(keywordSets [][]string) []string {
+	out := make([]string, 0, ragMaxKeywords)
+	seen := make(map[string]struct{}, ragMaxKeywords)
+	for i := 0; i < ragMaxKeywords && len(out) < ragMaxKeywords; i++ {
+		for _, keywords := range keywordSets {
+			if i >= len(keywords) {
+				continue
+			}
+			keyword := keywords[i]
+			if _, ok := seen[keyword]; ok {
+				continue
+			}
+			seen[keyword] = struct{}{}
+			out = append(out, keyword)
+			if len(out) == ragMaxKeywords {
+				return out
+			}
+		}
+	}
+	return out
+}
+
+func (s *KnowledgeService) ragContext(projectID int64, keywords []string) string {
 	if len(keywords) == 0 {
 		return ""
 	}

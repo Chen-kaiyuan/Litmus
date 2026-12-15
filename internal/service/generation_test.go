@@ -372,6 +372,164 @@ func TestCreateGenerationDesignRAGUsesSnapshotText(t *testing.T) {
 	}
 }
 
+func TestCreateGenerationDesignRAGLongPRDFairKeywords(t *testing.T) {
+	f := newGenerationWithDesignFakes(t)
+	longPRD := strings.Repeat("账号安全策略需要覆盖密码错误锁定和会话过期处理。", 20)
+	if len([]rune(longPRD)) <= ragKeywordScanRunes {
+		t.Fatalf("PRD 长度应超过关键词扫描窗口: %d", len([]rune(longPRD)))
+	}
+	// 文档只命中设计文本中的「琉璃按钮」，长 PRD 不含该词，且会把拼接文本的扫描窗口占满。
+	f.fetcher.snapshot.Content = "琉璃按钮位于紫黛交互面板，点击后呈现青瓷加载状态。"
+	doc := store.KnowledgeDoc{
+		ProjectID: f.project.ID, Title: "琉璃按钮规范",
+		ContentMd: "琉璃按钮点击后必须展示青瓷加载状态并防止重复提交。", CreatedBy: f.identity.UserID,
+	}
+	if err := f.db.Create(&doc).Error; err != nil {
+		t.Fatal(err)
+	}
+	detail, err := f.service.CreateGeneration(context.Background(), f.identity, f.project.ID, GenerationInput{
+		Source: PRDSourceText, Content: longPRD, DesignRef: testGenerationDesignURL, ModelID: 9,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.adoptFirstPlan(t, detail)
+	if _, err := f.service.GenerateCases(context.Background(), f.identity, detail.Session.ID); err != nil {
+		t.Fatal(err)
+	}
+	calls := f.provider.Calls()
+	if len(calls) != 2 {
+		t.Fatalf("Provider 调用次数 = %d, 期望 2", len(calls))
+	}
+	userPrompt := calls[1][1].Content
+	if !strings.Contains(userPrompt, "## 项目知识库参考") || !strings.Contains(userPrompt, "琉璃按钮规范") {
+		t.Fatalf("长 PRD 不应挤掉设计关键词对应的知识注入:\n%s", userPrompt)
+	}
+}
+
+func TestGenerationDesignQueryCounts(t *testing.T) {
+	callbackID := 0
+	countQueries := func(t *testing.T, f *generationDesignFixture, operation func()) int {
+		t.Helper()
+		count := 0
+		callbackID++
+		name := fmt.Sprintf("test:count_design_queries:%s:%d", strings.NewReplacer("/", "_", " ", "_").Replace(t.Name()), callbackID)
+		if err := f.db.Callback().Query().After("gorm:query").Register(name, func(tx *gorm.DB) {
+			if tx.Statement.Table == "ai_generation_designs" {
+				count++
+			}
+		}); err != nil {
+			t.Fatalf("注册查询计数器失败: %v", err)
+		}
+		operation()
+		return count
+	}
+	createDesignSession := func(t *testing.T, f *generationDesignFixture) *GenerationDetail {
+		t.Helper()
+		detail, err := f.service.CreateGeneration(context.Background(), f.identity, f.project.ID, GenerationInput{
+			Source: PRDSourceNone, DesignRef: testGenerationDesignURL, ModelID: 9,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return detail
+	}
+
+	t.Run("create reuses fetched snapshot", func(t *testing.T) {
+		f := newGenerationWithDesignFakes(t)
+		var detail *GenerationDetail
+		var err error
+		queries := countQueries(t, f, func() {
+			detail, err = f.service.CreateGeneration(context.Background(), f.identity, f.project.ID, GenerationInput{
+				Source: PRDSourceNone, DesignRef: testGenerationDesignURL, ModelID: 9,
+			})
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if detail.Design == nil {
+			t.Fatal("创建详情应包含设计快照")
+		}
+		if queries != 0 {
+			t.Errorf("CreateGeneration design 查询次数 = %d, 期望 0", queries)
+		}
+	})
+
+	t.Run("generate cases", func(t *testing.T) {
+		f := newGenerationWithDesignFakes(t)
+		detail := createDesignSession(t, f)
+		f.adoptFirstPlan(t, detail)
+		var err error
+		queries := countQueries(t, f, func() {
+			_, err = f.service.GenerateCases(context.Background(), f.identity, detail.Session.ID)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if queries != 1 {
+			t.Errorf("GenerateCases design 查询次数 = %d, 期望 1", queries)
+		}
+	})
+
+	t.Run("regenerate plan", func(t *testing.T) {
+		f := newGenerationWithDesignFakes(t)
+		detail := createDesignSession(t, f)
+		var err error
+		queries := countQueries(t, f, func() {
+			_, err = f.service.Regenerate(context.Background(), f.identity, detail.Session.ID, RegenerateTargetPlan)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if queries != 1 {
+			t.Errorf("Regenerate plan design 查询次数 = %d, 期望 1", queries)
+		}
+	})
+
+	t.Run("regenerate cases", func(t *testing.T) {
+		f := newGenerationWithDesignFakes(t)
+		detail := createDesignSession(t, f)
+		f.adoptFirstPlan(t, detail)
+		if _, err := f.service.GenerateCases(context.Background(), f.identity, detail.Session.ID); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		queries := countQueries(t, f, func() {
+			_, err = f.service.Regenerate(context.Background(), f.identity, detail.Session.ID, RegenerateTargetCases)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if queries != 1 {
+			t.Errorf("Regenerate cases design 查询次数 = %d, 期望 1", queries)
+		}
+	})
+
+	t.Run("get loads once and list does not load", func(t *testing.T) {
+		f := newGenerationWithDesignFakes(t)
+		detail := createDesignSession(t, f)
+		var err error
+		queries := countQueries(t, f, func() {
+			_, err = f.service.GetGeneration(f.identity, detail.Session.ID)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if queries != 1 {
+			t.Errorf("GetGeneration design 查询次数 = %d, 期望 1", queries)
+		}
+		queries = countQueries(t, f, func() {
+			_, err = f.service.ListGenerations(f.identity, f.project.ID)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if queries != 0 {
+			t.Errorf("ListGenerations design 查询次数 = %d, 期望 0", queries)
+		}
+	})
+}
+
 func TestCreateGenerationDesignDeleteCascade(t *testing.T) {
 	f := newGenerationWithDesignFakes(t)
 	detail, err := f.service.CreateGeneration(context.Background(), f.identity, f.project.ID, GenerationInput{

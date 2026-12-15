@@ -311,7 +311,7 @@ func (s *GenerationService) CreateGeneration(ctx context.Context, id *Identity, 
 
 	// 发起即生成计划（同步执行，ctx 透传 Provider 控制超时）。
 	_ = s.generatePlan(ctx, &sess, design, selected)
-	return s.detail(&sess)
+	return s.detailWithDesign(&sess, design)
 }
 
 // ListGenerations 项目内会话列表（读 = 任意项目成员；按创建时间倒序）。
@@ -380,7 +380,7 @@ func (s *GenerationService) GenerateCases(ctx context.Context, id *Identity, ses
 	if err := s.generateCaseDrafts(ctx, sess, design, selected); err != nil {
 		return nil, err
 	}
-	return s.detail(sess)
+	return s.detailWithDesign(sess, design)
 }
 
 // DraftDecision 草稿采纳决策。
@@ -514,7 +514,7 @@ func (s *GenerationService) Regenerate(ctx context.Context, id *Identity, sessio
 			return nil, err
 		}
 		_ = s.generatePlan(ctx, sess, design, selected) // 成功置 plan_review，失败置 failed（error 落库）
-		return s.detail(sess)
+		return s.detailWithDesign(sess, design)
 	case RegenerateTargetCases:
 		switch sess.Status {
 		case GenStatusCasesReview, GenStatusFailed:
@@ -535,7 +535,7 @@ func (s *GenerationService) Regenerate(ctx context.Context, id *Identity, sessio
 		if err := s.generateCaseDrafts(ctx, sess, design, selected); err != nil {
 			return nil, err
 		}
-		return s.detail(sess)
+		return s.detailWithDesign(sess, design)
 	default:
 		return nil, fmt.Errorf("%w: target 取值非法（可选 plan/cases）", ErrInvalidArgument)
 	}
@@ -704,14 +704,14 @@ func (s *GenerationService) generateCaseDrafts(ctx context.Context, sess *store.
 	if err != nil {
 		return err
 	}
-	// RAG 注入（M5-1）：组合非空 PRD 与设计文本提取关键词；无命中仍跳过知识库段。
-	ragText := sess.PRDContent
-	if design != nil {
-		ragText = strings.TrimSpace(ragText + "\n" + design.Content)
-	}
+	// RAG 注入（M5-1）：PRD 与设计文本分别提取关键词并公平合并；无命中仍跳过知识库段。
 	knowledge := ""
 	if s.knowledge != nil {
-		knowledge = s.knowledge.RAGContext(sess.ProjectID, ragText)
+		if design == nil {
+			knowledge = s.knowledge.RAGContext(sess.ProjectID, sess.PRDContent)
+		} else {
+			knowledge = s.knowledge.ragContextForSources(sess.ProjectID, sess.PRDContent, design.Content)
+		}
 	}
 	messages, err := prompts.CaseMessages(sess.PRDContent, generationDesignPrompt(design), items, knowledge)
 	if err != nil {
@@ -867,8 +867,17 @@ func (s *GenerationService) loadPlanItem(sessionID, itemID int64) (*store.AIPlan
 	return &item, nil
 }
 
-// detail 组装会话详情（计划行 + 草稿按创建顺序；已采纳草稿附带正式用例编号）。
+// detail 加载设计快照并组装会话详情。
 func (s *GenerationService) detail(sess *store.AIGenerationSession) (*GenerationDetail, error) {
+	design, err := s.loadGenerationDesign(sess.ID)
+	if err != nil {
+		return nil, err
+	}
+	return s.detailWithDesign(sess, design)
+}
+
+// detailWithDesign 复用已加载的设计快照组装详情（计划行 + 草稿按创建顺序；已采纳草稿附带正式用例编号）。
+func (s *GenerationService) detailWithDesign(sess *store.AIGenerationSession, design *store.AIGenerationDesign) (*GenerationDetail, error) {
 	var planItems []store.AIPlanItem
 	if err := s.db.Where("session_id = ?", sess.ID).Order("id").Find(&planItems).Error; err != nil {
 		return nil, fmt.Errorf("查询计划行: %w", err)
@@ -892,10 +901,6 @@ func (s *GenerationService) detail(sess *store.AIGenerationSession) (*Generation
 		for _, r := range rows {
 			caseNos[r.ID] = r.CaseNo
 		}
-	}
-	design, err := s.loadGenerationDesign(sess.ID)
-	if err != nil {
-		return nil, err
 	}
 	return &GenerationDetail{Session: *sess, Design: design, PlanItems: planItems, CaseDrafts: drafts, CaseNos: caseNos}, nil
 }
