@@ -1,0 +1,2 @@
+此目录由前端构建填充（make build / cd web && npm run build）。
+占位文件保证未构建前端时 go:embed 仍可编译。

@@ -1,0 +1,352 @@
+package service
+
+import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+
+	"gorm.io/gorm"
+
+	"github.com/Chen-kaiyuan/Litmus/internal/ai"
+	"github.com/Chen-kaiyuan/Litmus/internal/config"
+	"github.com/Chen-kaiyuan/Litmus/internal/store"
+)
+
+// testSettingsKey 测试用 AES-256 密钥（同 api 包 testEnvKeyB64 取值）。
+func testSettingsKey() config.SecurityConfig {
+	return config.SecurityConfig{EncryptionKey: base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))}
+}
+
+// newSettingsDB 建库 + 迁移 + 一个管理员用户（updated_by 引用用）。
+func newSettingsDB(t *testing.T) (*store.User, *gorm.DB) {
+	t.Helper()
+	db := newTestDB(t)
+	if err := EnsureAdmin(db, "admin", "pass-123456"); err != nil {
+		t.Fatalf("创建管理员失败: %v", err)
+	}
+	var admin store.User
+	if err := db.Where("username = ?", "admin").First(&admin).Error; err != nil {
+		t.Fatalf("查询管理员失败: %v", err)
+	}
+	return &admin, db
+}
+
+// settingsCfgWithAI 构造带 openai-compatible AI 段的 config（base_url 由调用方注入假端点）。
+func settingsCfgWithAI(baseURL string) *config.Config {
+	cfg := config.Default()
+	cfg.AI = config.AIConfig{Type: "openai-compatible", BaseURL: baseURL, APIKey: "sk-test-123456", Model: "test-model"}
+	return cfg
+}
+
+// TestSettingsEnsureSeedsAndIdempotent 首启种子：config 值全部落库（敏感项加密），
+// 重复执行不覆盖（DB 有值优先），修改 config 后再跑也不动库内值。
+func TestSettingsEnsureSeedsAndIdempotent(t *testing.T) {
+	admin, db := newSettingsDB(t)
+	cfg := settingsCfgWithAI("http://ai.example.com/v1")
+	cfg.Feishu = config.FeishuConfig{AppID: "cli_test", AppKey: "fs-secret-987654321"}
+	cfg.Gitlab = config.GitlabConfig{BaseURL: "http://gitlab.example.com", APIToken: "glpat-seed-token", WebhookSecret: "wh-sec"}
+
+	svc := NewSettingsService(db, testSettingsKey(), cfg, nil)
+	if err := svc.EnsureSettings(cfg); err != nil {
+		t.Fatalf("首启种子失败: %v", err)
+	}
+
+	// 明文项原样、敏感项密文落库（读回明文一致）
+	for key, want := range map[string]string{
+		SettingAIBaseURL:     "http://ai.example.com/v1",
+		SettingAIModel:       "test-model",
+		SettingFeishuAppID:   "cli_test",
+		SettingGitlabBaseURL: "http://gitlab.example.com",
+	} {
+		got, ok, err := svc.Get(key)
+		if err != nil || !ok || got != want {
+			t.Fatalf("Get(%s) = (%q, %v, %v), 期望 (%q, true, nil)", key, got, ok, err, want)
+		}
+	}
+	for key, want := range map[string]string{
+		SettingAIAPIKey:        "sk-test-123456",
+		SettingFeishuAppSecret: "fs-secret-987654321",
+		SettingGitlabAPIToken:  "glpat-seed-token",
+	} {
+		got, ok, err := svc.Get(key)
+		if err != nil || !ok || got != want {
+			t.Fatalf("Get(%s) 敏感项解密失败 = (%q, %v, %v), 期望 (%q, true, nil)", key, got, ok, err, want)
+		}
+		// 库内应为密文（不等于明文且 encrypted=1）
+		var row store.Setting
+		if err := db.Where("key = ?", key).First(&row).Error; err != nil {
+			t.Fatalf("查询种子行 %s 失败: %v", key, err)
+		}
+		if !row.Encrypted || row.Value == want {
+			t.Fatalf("敏感项 %s 库内应为密文（encrypted=%v, value 原文泄露?）", key, row.Encrypted)
+		}
+	}
+
+	// 幂等：改 config 值再跑 → 库内值不被覆盖
+	cfg.AI.Model = "changed-model"
+	cfg.Gitlab.APIToken = "glpat-other"
+	if err := svc.EnsureSettings(cfg); err != nil {
+		t.Fatalf("重复种子失败: %v", err)
+	}
+	if v, _, _ := svc.Get(SettingAIModel); v != "test-model" {
+		t.Fatalf("重复种子后 model = %q, 期望保持 %q", v, "test-model")
+	}
+	if v, _, _ := svc.Get(SettingGitlabAPIToken); v != "glpat-seed-token" {
+		t.Fatalf("重复种子后 token = %q, 期望保持种子值", v)
+	}
+	_ = admin
+}
+
+// TestSettingsSetAndGet Set 覆盖与加密回读：upsert 更新（updated_by 落值）、空串清空、
+// 未配置 key Get 返回 false。
+func TestSettingsSetAndGet(t *testing.T) {
+	admin, db := newSettingsDB(t)
+	svc := NewSettingsService(db, testSettingsKey(), config.Default(), nil)
+	actor := &Identity{UserID: admin.ID, Username: "admin", IsAdmin: true}
+
+	if err := svc.Set(actor, SettingAIModel, "m1", false); err != nil {
+		t.Fatalf("Set 明文失败: %v", err)
+	}
+	if err := svc.Set(actor, SettingAIAPIKey, "sk-plain-key-98765", true); err != nil {
+		t.Fatalf("Set 敏感失败: %v", err)
+	}
+	if v, ok, _ := svc.Get(SettingAIModel); !ok || v != "m1" {
+		t.Fatalf("Get model = (%q, %v)", v, ok)
+	}
+	if v, ok, _ := svc.Get(SettingAIAPIKey); !ok || v != "sk-plain-key-98765" {
+		t.Fatalf("Get api_key 解密 = (%q, %v)", v, ok)
+	}
+	var row store.Setting
+	db.Where("key = ?", SettingAIAPIKey).First(&row)
+	if row.UpdatedBy == nil || *row.UpdatedBy != admin.ID {
+		t.Fatalf("updated_by 应落操作者: %v", row.UpdatedBy)
+	}
+
+	// upsert 覆盖 + 清空（敏感空串 → 明文空值落库，读回空）
+	if err := svc.Set(actor, SettingAIAPIKey, "sk-new-key-123456", true); err != nil {
+		t.Fatalf("Set 覆盖失败: %v", err)
+	}
+	if v, _, _ := svc.Get(SettingAIAPIKey); v != "sk-new-key-123456" {
+		t.Fatalf("覆盖后 Get = %q", v)
+	}
+	if err := svc.Set(actor, SettingAIAPIKey, "", true); err != nil {
+		t.Fatalf("Set 清空失败: %v", err)
+	}
+	if v, ok, _ := svc.Get(SettingAIAPIKey); !ok || v != "" {
+		t.Fatalf("清空后 Get = (%q, %v), 期望 (\"\", true)", v, ok)
+	}
+
+	// 未配置 key
+	if _, ok, _ := svc.Get("not.exist"); ok {
+		t.Fatal("未配置 key Get 应返回 false")
+	}
+}
+
+// TestSettingsSensitiveSetWithoutKey 未配置加密密钥时写敏感值 → 明确错误（M3-3 语义）。
+func TestSettingsSensitiveSetWithoutKey(t *testing.T) {
+	_, db := newSettingsDB(t)
+	svc := NewSettingsService(db, config.SecurityConfig{}, config.Default(), nil)
+	err := svc.Set(nil, SettingAIAPIKey, "sk-anything", true)
+	if err == nil {
+		t.Fatal("无密钥写敏感值应报错")
+	}
+}
+
+// TestSettingsSnapshotFallback 回退语义：行不存在回退 config 值；行存在（含清空空值）
+// 用 settings 值不回弹。
+func TestSettingsSnapshotFallback(t *testing.T) {
+	_, db := newSettingsDB(t)
+	cfg := settingsCfgWithAI("http://fallback.example.com/v1")
+	svc := NewSettingsService(db, testSettingsKey(), cfg, nil)
+
+	// 无行 → 回退 config
+	snap, err := svc.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot 失败: %v", err)
+	}
+	if snap.AI.BaseURL != "http://fallback.example.com/v1" || !snap.AI.Enabled {
+		t.Fatalf("无行时应回退 config: %+v", snap.AI)
+	}
+
+	// 种入 + 清空 api_key → 行存在空值：不回弹 config，AI 禁用
+	if err := svc.EnsureSettings(cfg); err != nil {
+		t.Fatalf("种子失败: %v", err)
+	}
+	if err := svc.Set(nil, SettingAIAPIKey, "", true); err != nil {
+		t.Fatalf("清空失败: %v", err)
+	}
+	snap, err = svc.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot 失败: %v", err)
+	}
+	if snap.AI.APIKey != "" || snap.AI.Enabled {
+		t.Fatalf("清空后不应回弹 config 值: %+v", snap.AI)
+	}
+}
+
+// lastAIURL 假 AI 端点最近一次命中的服务标识（TestSettingsRebuildHotSwapsAIProvider 用）。
+var lastAIURL string
+
+// TestSettingsRebuildHotSwapsAIProvider 热重建：假 OpenAI 兼容端点记录命中——初建请求打
+// A 端点，Set 改 base_url 后 Rebuild，第二次请求打 B 端点（Holder 语义 + 装配验证）。
+func TestSettingsRebuildHotSwapsAIProvider(t *testing.T) {
+	_, db := newSettingsDB(t)
+	hit := func(name string) *httptest.Server { // 记录请求命中的假 OpenAI 兼容端点
+		var mu sync.Mutex
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			mu.Lock()
+			lastAIURL = name
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+		}))
+		return srv
+	}
+	srvA, srvB := hit("A"), hit("B")
+	t.Cleanup(srvA.Close)
+	t.Cleanup(srvB.Close)
+
+	cfg := settingsCfgWithAI(srvA.URL)
+	holders := NewIntegrationHolders()
+	svc := NewSettingsService(db, testSettingsKey(), cfg, holders)
+	if err := svc.EnsureSettings(cfg); err != nil {
+		t.Fatalf("种子失败: %v", err)
+	}
+
+	rt := holders.AI.Get()
+	if rt.Provider == nil || rt.Type != ai.TypeOpenAICompat || rt.Model != "test-model" {
+		t.Fatalf("初建运行时异常: %+v", rt)
+	}
+	if _, err := rt.Provider.ChatCompletion(context.Background(),
+		[]ai.Message{{Role: "user", Content: "ping"}}); err != nil {
+		t.Fatalf("首次调用失败: %v", err)
+	}
+	if lastAIURL != "A" {
+		t.Fatalf("首次请求应打 A 端点, got %q", lastAIURL)
+	}
+
+	// 热重建：改 base_url 后 Rebuild → 新请求打 B 端点
+	if err := svc.Set(nil, SettingAIBaseURL, srvB.URL, false); err != nil {
+		t.Fatalf("Set 失败: %v", err)
+	}
+	if err := svc.Rebuild(); err != nil {
+		t.Fatalf("Rebuild 失败: %v", err)
+	}
+	rt2 := holders.AI.Get()
+	if _, err := rt2.Provider.ChatCompletion(context.Background(),
+		[]ai.Message{{Role: "user", Content: "pong"}}); err != nil {
+		t.Fatalf("重建后调用失败: %v", err)
+	}
+	if lastAIURL != "B" {
+		t.Fatalf("重建后请求应打 B 端点, got %q", lastAIURL)
+	}
+}
+
+// TestSettingsRebuildFeishuAndGitlabHolders 飞书/GitLab Holder 热重建：配置完整 →
+// 客户端非 nil；清空 → nil。
+func TestSettingsRebuildFeishuAndGitlabHolders(t *testing.T) {
+	_, db := newSettingsDB(t)
+	cfg := config.Default()
+	cfg.Feishu = config.FeishuConfig{AppID: "cli_x", AppKey: "secret-y"}
+	cfg.Gitlab = config.GitlabConfig{BaseURL: "http://gitlab.example.com", APIToken: "glpat-x"}
+	holders := NewIntegrationHolders()
+	svc := NewSettingsService(db, testSettingsKey(), cfg, holders)
+	if err := svc.EnsureSettings(cfg); err != nil {
+		t.Fatalf("种子失败: %v", err)
+	}
+	if holders.FeishuClient.Get() == nil || holders.FeishuFetch.Get() == nil {
+		t.Fatal("飞书配置完整时 Holder 应有客户端/拉取函数")
+	}
+	if holders.Gitlab.Get() == nil {
+		t.Fatal("GitLab 配置完整时 Holder 应有客户端")
+	}
+
+	// 清空飞书与 GitLab 配置（整组）→ Rebuild 后均为 nil（禁用）
+	for k, v := range map[string]string{
+		SettingFeishuAppID:     "",
+		SettingFeishuAppSecret: "",
+		SettingGitlabBaseURL:   "",
+		SettingGitlabAPIToken:  "",
+	} {
+		if err := svc.Set(nil, k, v, false); err != nil {
+			t.Fatalf("清空 %s 失败: %v", k, err)
+		}
+	}
+	if err := svc.Rebuild(); err != nil {
+		t.Fatalf("Rebuild 失败: %v", err)
+	}
+	if holders.FeishuClient.Get() != nil || holders.FeishuFetch.Get() != nil || holders.Gitlab.Get() != nil {
+		t.Fatal("清空后 Holder 内容应为 nil（集成禁用）")
+	}
+}
+
+// TestSettingsLegacyGitlabMigration legacy 单项目映射迁移：首种时写入对应项目行；
+// 再次 EnsureSettings 不重复执行（不覆盖管理员后续清空）；已有项目级映射时不迁移。
+func TestSettingsLegacyGitlabMigration(t *testing.T) {
+	admin, db := newSettingsDB(t)
+
+	// 造两个项目（P01 为 legacy 映射目标）
+	db.Create(&store.Project{ID: 1001, Name: "P01", Code: "P01", CreatedBy: admin.ID})
+	db.Create(&store.Project{ID: 1002, Name: "P02", Code: "P02", CreatedBy: admin.ID})
+
+	cfg := config.Default()
+	cfg.Gitlab = config.GitlabConfig{
+		BaseURL: "http://gitlab.example.com", APIToken: "glpat-x",
+		LitmusProjectID: 1001, ProjectID: 42,
+	}
+	svc := NewSettingsService(db, testSettingsKey(), cfg, nil)
+	if err := svc.EnsureSettings(cfg); err != nil {
+		t.Fatalf("首启种子失败: %v", err)
+	}
+	var proj, proj2, proj3 store.Project
+	if err := db.First(&proj, 1001).Error; err != nil {
+		t.Fatalf("查询 P01 失败: %v", err)
+	}
+	if proj.GitlabProjectID == nil || *proj.GitlabProjectID != 42 {
+		t.Fatalf("legacy 迁移后 P01.gitlab_project_id = %v, 期望 42", proj.GitlabProjectID)
+	}
+	if err := db.First(&proj2, 1002).Error; err != nil {
+		t.Fatalf("查询 P02 失败: %v", err)
+	}
+	if proj2.GitlabProjectID != nil {
+		t.Fatalf("P02 不应被 legacy 迁移动到: %v", proj2.GitlabProjectID)
+	}
+
+	// 幂等：清掉 P01 映射再跑 → legacy 种子已存在（非首种）不重复迁移，保持管理员清空语义
+	db.Model(&store.Project{}).Where("id = ?", 1001).Update("gitlab_project_id", nil)
+	if err := svc.EnsureSettings(cfg); err != nil {
+		t.Fatalf("重复种子失败: %v", err)
+	}
+	if err := db.First(&proj3, 1001).Error; err != nil {
+		t.Fatalf("重复查询 P01 失败: %v", err)
+	}
+	if proj3.GitlabProjectID != nil {
+		t.Fatalf("重复启动不应重放 legacy 迁移: %v", proj3.GitlabProjectID)
+	}
+
+	// 已有项目级映射时（新库首次种子）不迁移：Q02 已映射 → Q01 保持空
+	db2 := newTestDB(t)
+	if err := EnsureAdmin(db2, "admin", "pass-123456"); err != nil {
+		t.Fatalf("建管理员失败: %v", err)
+	}
+	var admin2 store.User
+	db2.Where("username = ?", "admin").First(&admin2)
+	db2.Create(&store.Project{ID: 2001, Name: "Q01", Code: "Q01", CreatedBy: admin2.ID})
+	db2.Create(&store.Project{ID: 2002, Name: "Q02", Code: "Q02", CreatedBy: admin2.ID})
+	db2.Model(&store.Project{}).Where("id = ?", 2002).Update("gitlab_project_id", 99)
+	cfg2 := config.Default()
+	cfg2.Gitlab = config.GitlabConfig{LitmusProjectID: 2001, ProjectID: 42}
+	svc2 := NewSettingsService(db2, testSettingsKey(), cfg2, nil)
+	if err := svc2.EnsureSettings(cfg2); err != nil {
+		t.Fatalf("种子失败: %v", err)
+	}
+	var q1 store.Project
+	db2.First(&q1, 2001)
+	if q1.GitlabProjectID != nil {
+		t.Fatalf("已有项目级映射时 legacy 不应迁移覆盖: %v", q1.GitlabProjectID)
+	}
+}

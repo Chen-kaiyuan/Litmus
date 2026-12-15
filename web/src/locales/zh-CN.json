@@ -1,0 +1,1040 @@
+{
+  "app": {
+    "title": "Litmus · AI",
+    "logout": "退出登录"
+  },
+  "nav": {
+    "home": "首页",
+    "workbench": "工作台",
+    "testing": "测试管理",
+    "projectManagement": "项目管理",
+    "knowledge": "知识库",
+    "code": "AI 分析",
+    "system": "系统设置",
+    "projectList": "项目列表",
+    "envManage": "环境管理",
+    "pickProject": "选择项目",
+    "noProjectTip": "暂无可访问的项目",
+    "projectUnavailable": "项目不可用",
+    "users": "用户管理",
+    "jobRoles": "身份字典",
+    "sessions": "会话管理",
+    "integrations": "系统集成",
+    "settings": "个人设置",
+    "projectCases": "用例库",
+    "projectPlans": "测试计划",
+    "projectDefects": "缺陷",
+    "projectKnowledge": "知识库",
+    "projectDashboard": "看板",
+    "projectSettings": "项目设置",
+    "projectCodeAnalyses": "代码分析",
+    "projectCodeReports": "分析报告",
+    "projectCodeSettings": "页面设置",
+    "adminTag": "管理员"
+  },
+  "common": {
+    "confirm": "确定",
+    "cancel": "取消",
+    "save": "保存",
+    "close": "关闭",
+    "create": "创建",
+    "delete": "删除",
+    "error": {
+      "network": "网络异常，请稍后重试",
+      "requestFailed": "请求失败（HTTP {status}）",
+      "unauthorized": "登录已失效，请重新登录"
+    }
+  },
+  "home": {
+    "welcome": "欢迎，{name}",
+    "endpoint": "后端接口 /api/v1/health",
+    "ok": "正常",
+    "error": "异常",
+    "unknown": "检测中…",
+    "logout": "退出登录",
+    "stats": {
+      "projects": "项目",
+      "cases": "用例",
+      "defects": "缺陷",
+      "defectsOpen": "未关闭 {n}",
+      "plans": "测试计划",
+      "todo": "我的待办"
+    },
+    "todo": {
+      "cardTitle": "我的待办",
+      "total": "共 {n} 条",
+      "empty": "暂无指派给我的缺陷",
+      "severity": "严重级",
+      "status": "状态",
+      "project": "项目",
+      "title": "标题",
+      "updatedAt": "更新时间"
+    },
+    "quick": {
+      "title": "快捷入口",
+      "cases": "进入当前项目用例库",
+      "aiCases": "AI 生成用例",
+      "newDefect": "新建缺陷",
+      "newPlan": "新建测试计划",
+      "projects": "浏览全部项目"
+    },
+    "needProject": "先选择项目",
+    "recent": {
+      "title": "最近项目",
+      "empty": "暂无可访问的项目",
+      "enter": "进入"
+    }
+  },
+  "login": {
+    "title": "登录",
+    "username": "用户名",
+    "password": "密码",
+    "submit": "登录",
+    "or": "或",
+    "lark": "使用 Lark 登录",
+    "error": {
+      "invalid": "用户名或密码错误",
+      "network": "网络异常，请稍后重试",
+      "invalid_state": "Lark 登录链接已过期或已被使用，请重新登录",
+      "lark_failed": "Lark 登录失败，请稍后重试或使用密码登录",
+      "account_conflict": "该 Lark 账号已绑定其他平台用户，请联系管理员"
+    }
+  },
+  "projects": {
+    "title": "我的项目",
+    "subtitle": "点击项目卡片进入用例库",
+    "create": "新建项目",
+    "empty": "暂无项目，点击右上角「新建项目」开始",
+    "createSuccess": "项目创建成功",
+    "deleted": "项目已删除",
+    "deleteConfirm": "删除项目「{name}」？项目及其全部用例、测试计划、缺陷、知识库与 AI 记录将一并永久删除，不可恢复。",
+    "enter": "进入用例库",
+    "codeHint": "字母开头（大小写均可、区分大小写），仅含字母/数字，≤16 字符；留空自动生成",
+    "fields": {
+      "name": "项目名称",
+      "code": "项目短码",
+      "description": "项目描述"
+    },
+    "dialog": {
+      "createTitle": "新建项目",
+      "nameRequired": "请输入项目名称",
+      "codeInvalid": "短码须以字母开头，仅含字母/数字（区分大小写），≤16 字符",
+      "codePlaceholder": "留空自动生成"
+    }
+  },
+  "cases": {
+    "fields": {
+      "module_id": "所属模块",
+      "case_no": "编号",
+      "title": "标题",
+      "precondition": "前置条件",
+      "priority": "优先级",
+      "tags": "标签",
+      "requirement": "关联需求",
+      "steps": "步骤表",
+      "no": "序号",
+      "step": "操作步骤",
+      "expected": "预期结果",
+      "version": "版本",
+      "created_by": "保存人",
+      "created_at": "保存时间"
+    },
+    "tree": {
+      "title": "模块",
+      "allCases": "全部用例",
+      "createRoot": "新建根模块",
+      "createChild": "新建子模块",
+      "rename": "重命名",
+      "move": "移动",
+      "delete": "删除",
+      "nameLabel": "模块名称",
+      "nameRequired": "请输入模块名称",
+      "parentLabel": "目标父模块",
+      "parentPlaceholder": "选择新父模块或根级",
+      "parentRequired": "请选择目标父模块",
+      "rootOption": "根级",
+      "moveHint": "选择目标父模块，或选择「根级」把模块移回根级",
+      "createRootTitle": "新建根模块",
+      "createChildTitle": "在「{name}」下新建子模块",
+      "renameTitle": "重命名模块「{name}」",
+      "moveTitle": "移动模块「{name}」",
+      "moduleCreated": "模块已创建",
+      "moduleRenamed": "模块已重命名",
+      "moduleMoved": "模块已移动",
+      "moduleDeleted": "模块已删除",
+      "deleteConfirm": "确定删除模块「{name}」？非空模块（有子模块或直挂用例）会被拒绝。"
+    },
+    "list": {
+      "searchPlaceholder": "标题关键词",
+      "priorityPlaceholder": "优先级",
+      "create": "新建用例",
+      "empty": "暂无用例",
+      "actions": "操作",
+      "deleteConfirm": "删除用例「{title}」？其全部版本与缺陷关联将一并删除，计划执行快照保留。",
+      "deleted": "用例已删除"
+    },
+    "editor": {
+      "createTitle": "新建用例",
+      "editTitle": "编辑用例",
+      "history": "版本历史",
+      "noModule": "请先在左侧模块树中创建模块，再新建用例",
+      "saved": "已保存",
+      "caseNoHint": "项目内唯一，与其他用例撞号会被拒绝",
+      "tagsPlaceholder": "输入标签后回车添加",
+      "addStep": "添加步骤",
+      "updatedAt": "更新时间",
+      "validation": {
+        "titleRequired": "请输入用例标题",
+        "caseNoRequired": "请输入用例编号",
+        "stepsRequired": "至少保留一条步骤",
+        "stepIncomplete": "第 {index} 条步骤的操作与预期均不能为空"
+      }
+    },
+    "version": {
+      "title": "版本历史",
+      "listHint": "点击版本行查看该时刻的完整快照",
+      "current": "当前",
+      "snapshot": "版本快照",
+      "rollback": "回滚到此版本",
+      "rollbackConfirm": "确定回滚到 v{version}？将以该版本内容生成新版本，历史不会被破坏。",
+      "rollbackDone": "已回滚到 v{version}，当前版本号已更新",
+      "compare": "版本对比",
+      "compareBase": "基线版本",
+      "compareTarget": "目标版本",
+      "comparePick": "请先选择两个要对比的版本",
+      "compareRun": "对比",
+      "compareSame": "基线版本与目标版本不能相同",
+      "diffField": "字段",
+      "diffOld": "旧值（v{version}）",
+      "diffNew": "新值（v{version}）",
+      "diffEmpty": "两版本内容一致，无差异"
+    },
+    "conflict": {
+      "title": "保存冲突",
+      "currentVersion": "服务端当前版本",
+      "field": "字段",
+      "current": "服务端当前值",
+      "submitted": "你提交的值",
+      "noFieldDiff": "当前内容与提交/回滚目标一致，仅版本号已变化",
+      "reloadCurrent": "基于当前版本重新编辑",
+      "reloaded": "已加载服务端当前内容（expected_version 已更新），请基于最新版本调整后再保存"
+    }
+  },
+  "generations": {
+    "entry": {
+      "create": "AI 生成",
+      "history": "生成记录"
+    },
+    "source": {
+      "text": "粘贴文本",
+      "upload": "文件上传",
+      "feishu": "飞书文档"
+    },
+    "status": {
+      "draft": "草稿",
+      "plan_review": "计划审阅",
+      "generating": "生成中",
+      "cases_review": "草稿审阅",
+      "adopted": "已归档",
+      "failed": "失败"
+    },
+    "fields": {
+      "prdSource": "PRD 来源",
+      "prdRef": "PRD 引用",
+      "status": "状态",
+      "model": "模型",
+      "createdAt": "创建时间",
+      "createdBy": "创建人",
+      "moduleName": "模块名",
+      "scope": "测试范围",
+      "notes": "备注",
+      "title": "标题",
+      "precondition": "前置条件",
+      "tags": "标签"
+    },
+    "wizard": {
+      "title": "AI 生成测试用例",
+      "source": "PRD 来源",
+      "sourceText": "粘贴文本",
+      "sourceUpload": "上传文件",
+      "sourceFeishu": "飞书链接",
+      "contentLabel": "PRD 内容",
+      "contentPlaceholder": "粘贴 PRD 全文（快照上限 200KB）",
+      "contentRequired": "请输入 PRD 内容",
+      "pickFile": "选择文件",
+      "fileHint": "文件由前端读取为文本，填入下方内容框",
+      "readFailed": "读取文件失败",
+      "refLabel": "飞书文档链接",
+      "refPlaceholder": "粘贴飞书文档链接或 token",
+      "refRequired": "请输入飞书文档链接",
+      "feishuHint": "由服务端拉取文档正文；需已配置飞书应用凭据，未配置时将提示错误",
+      "submit": "生成测试计划",
+      "submitted": "已发起生成，正在进入审阅"
+    },
+    "list": {
+      "title": "AI 生成记录",
+      "empty": "暂无生成会话",
+      "view": "进入审阅",
+      "deleteConfirm": "确定删除该生成会话？其计划行与草稿将一并删除。",
+      "deleted": "生成会话已删除"
+    },
+    "review": {
+      "backToCases": "返回用例库",
+      "planTitle": "测试计划审阅",
+      "planHint": "采纳需要纳入用例生成范围的计划行（至少 1 条），随后生成用例草稿；已勾选行可改主意",
+      "undecided": "未处理",
+      "adopt": "采纳",
+      "reject": "拒绝",
+      "planAdopted": "已采纳",
+      "planRejected": "已拒绝",
+      "planAdoptedToast": "计划行已采纳",
+      "planRejectedToast": "计划行已拒绝",
+      "regeneratePlan": "重新生成计划",
+      "regeneratePlanConfirm": "确定重新生成计划？现有计划行与草稿将被废弃并重新生成测试计划。",
+      "generateCases": "生成用例草稿",
+      "generateCasesHint": "至少采纳 1 条计划行后可生成",
+      "casesGenerated": "用例草稿已生成",
+      "casesTitle": "用例草稿审阅",
+      "casesHint": "采纳草稿将创建正式用例（编号自动生成、版本 v1），决策不可逆；拒绝仅标记不建用例",
+      "modulePlaceholder": "选择归属模块",
+      "moduleMatched": "已按计划行模块名匹配，可调整",
+      "moduleRequired": "请选择草稿归属模块",
+      "draftAdopted": "已采纳",
+      "draftRejected": "已拒绝",
+      "adoptedCase": "已创建用例",
+      "draftAdoptedToast": "草稿已采纳，正式用例 {caseNo} 已创建",
+      "draftRejectedToast": "草稿已拒绝",
+      "regenerateCases": "重新生成草稿",
+      "regenerateCasesConfirm": "确定重新生成草稿？未决策的草稿将被废弃并按已采纳计划行重新生成；已采纳创建的用例不受影响。",
+      "regenerated": "已重新生成",
+      "failedTitle": "生成失败",
+      "retry": "重试",
+      "generatingTitle": "正在生成，请稍候",
+      "refresh": "刷新会话状态",
+      "doneTitle": "生成完成",
+      "doneSummary": "已采纳 {adopted} 条、拒绝 {rejected} 条用例草稿",
+      "goCases": "前往用例库查看新用例"
+    }
+  },
+  "plans": {
+    "entry": "测试计划",
+    "list": {
+      "backToCases": "返回用例库",
+      "create": "新建计划",
+      "empty": "暂无测试计划，点击右上角「新建计划」开始",
+      "execute": "执行",
+      "deleteConfirm": "确定删除计划「{name}」？其计划项与执行结果将一并删除。",
+      "deleted": "计划已删除"
+    },
+    "fields": {
+      "name": "名称",
+      "description": "描述",
+      "status": "状态",
+      "progress": "进度",
+      "createdBy": "创建人",
+      "updatedAt": "更新时间",
+      "result": "结果",
+      "executedBy": "执行人",
+      "executedAt": "执行时间"
+    },
+    "status": {
+      "draft": "草稿",
+      "in_progress": "执行中",
+      "completed": "已完成"
+    },
+    "result": {
+      "none": "未执行",
+      "passed": "通过",
+      "failed": "失败",
+      "blocked": "阻塞",
+      "skipped": "跳过"
+    },
+    "dialog": {
+      "createTitle": "新建测试计划",
+      "nameRequired": "请输入计划名称",
+      "pickCases": "勾选用例（创建时固化快照，之后用例修改不影响本计划）",
+      "searchPlaceholder": "标题关键词",
+      "selectedCount": "已选 {count} 条",
+      "casesRequired": "至少勾选 1 条用例",
+      "created": "计划创建成功"
+    },
+    "execute": {
+      "backToPlans": "返回计划列表",
+      "empty": "暂无计划项",
+      "openItem": "执行",
+      "markRequired": "第 {no} 步还未标记结果",
+      "actualPlaceholder": "实际结果（选填）",
+      "notePlaceholder": "备注说明（选填；重复提交时未填写将清空旧备注）",
+      "submit": "提交执行结果",
+      "resubmitHint": "重复提交将整体覆盖重算汇总结果",
+      "submitted": "执行结果已提交",
+      "attachmentTitle": "附件（失败/受阻项）",
+      "uploadHint": "拖拽或点击上传截图/日志等证据附件",
+      "download": "下载",
+      "draftTitle": "缺陷草稿（失败项）",
+      "generateDraft": "一键生成缺陷草稿",
+      "draftGenerated": "缺陷草稿已生成",
+      "draftPreviewTitle": "缺陷草稿预览",
+      "draftRepro": "复现步骤（由前置条件、步骤与实际结果自动拼装，可转正式缺陷）",
+      "draftAttachmentCount": "关联附件 {count} 个",
+      "draftCopy": "复制复现步骤",
+      "draftCopied": "已复制到剪贴板",
+      "draftCopyFailed": "复制失败，请手动选择文本复制"
+    }
+  },
+  "defects": {
+    "entry": "缺陷",
+    "fields": {
+      "title": "标题",
+      "severity": "严重级",
+      "priority": "优先级",
+      "status": "状态",
+      "impactEnds": "影响端",
+      "assignee": "指派人",
+      "milestone": "里程碑",
+      "tags": "标签",
+      "description": "描述",
+      "createdAt": "创建时间",
+      "updatedAt": "更新时间"
+    },
+    "status": {
+      "open": "打开",
+      "confirmed": "已确认",
+      "resolved": "已解决",
+      "verified": "已验证",
+      "rejected": "已拒绝",
+      "closed": "已关闭"
+    },
+    "list": {
+      "backToCases": "返回用例库",
+      "goDrafts": "缺陷草稿",
+      "create": "新建缺陷",
+      "searchPlaceholder": "标题关键词",
+      "statusPlaceholder": "状态",
+      "severityPlaceholder": "严重级",
+      "assigneePlaceholder": "指派人",
+      "view": "查看",
+      "empty": "暂无缺陷"
+    },
+    "detail": {
+      "backToList": "返回缺陷列表",
+      "edit": "编辑",
+      "unassigned": "未指派",
+      "statusActions": "状态流转",
+      "noStatusActions": "已关闭（终态）",
+      "reopen": "重新打开",
+      "transitionDone": "状态已流转为「{status}」",
+      "copyDescription": "复制",
+      "copied": "已复制到剪贴板",
+      "copyFailed": "复制失败，请手动选择文本复制",
+      "descriptionEmpty": "暂无描述",
+      "comments": "评论（{count}）",
+      "commentEmpty": "暂无评论",
+      "commentPlaceholder": "发表评论（≤2048 字符）",
+      "commentRequired": "请输入评论内容",
+      "commentSubmit": "发表",
+      "systemAuthor": "系统",
+      "caseLinks": "关联用例",
+      "addLink": "添加关联",
+      "removeLink": "移除",
+      "linkRemoved": "关联已移除",
+      "linkEmpty": "暂无关联",
+      "aiAnalysis": "AI 分析",
+      "aiEmpty": "暂无 AI 分析（未生成过或转正式时未自动生成）",
+      "aiAnalyzed": "AI 分析已生成",
+      "reanalyze": "重新分析",
+      "aiHistory": "历史",
+      "aiHistoryTitle": "AI 分析历史"
+    },
+    "commentSource": {
+      "web": "平台",
+      "gitlab": "GitLab",
+      "system": "系统"
+    },
+    "link": {
+      "addTitle": "添加关联用例",
+      "caseRequired": "请选择要关联的用例",
+      "linked": "关联已建立",
+      "searchPlaceholder": "标题关键词",
+      "type": {
+        "discovered": "发现自",
+        "regression": "衍生回归"
+      }
+    },
+    "edit": {
+      "title": "编辑缺陷",
+      "titleRequired": "请输入缺陷标题",
+      "impactEndInvalid": "影响端取值须在项目枚举内",
+      "saved": "缺陷已保存",
+      "descriptionPlaceholder": "缺陷描述（Markdown，可含复现步骤与附件引用）",
+      "impactEndsPlaceholder": "选择影响端（项目枚举）",
+      "milestonePlaceholder": "如 v1.2.0（可选）"
+    },
+    "create": {
+      "dialogTitle": "新建缺陷",
+      "titleRequired": "请输入缺陷标题",
+      "descriptionPlaceholder": "缺陷描述（Markdown，可含复现步骤）",
+      "impactEndsPlaceholder": "选择影响端（项目枚举）",
+      "impactEndInvalid": "影响端取值须在项目枚举内",
+      "done": "缺陷已创建"
+    },
+    "convert": {
+      "title": "转为正式缺陷",
+      "impactEndInvalid": "影响端取值须在项目枚举内",
+      "impactEndsPlaceholder": "选择影响端（项目枚举）",
+      "done": "已转为正式缺陷",
+      "hint": "标题/描述/附件与「发现自」关联将从草稿带入；AI Provider 已配置时会自动预生成分析"
+    },
+    "drafts": {
+      "backToDefects": "返回缺陷列表",
+      "empty": "暂无缺陷草稿（在测试计划执行抽屉中对失败项一键生成）",
+      "status": {
+        "open": "待转正式",
+        "converted": "已转正式"
+      },
+      "target": "已转缺陷",
+      "viewTarget": "查看缺陷",
+      "preview": "查看",
+      "convert": "转为正式缺陷"
+    }
+  },
+  "attachments": {
+    "hint": "单个 ≤10MB；支持 png/jpg/jpeg/webp/gif/txt/log/json",
+    "extInvalid": "文件类型须为 png/jpg/jpeg/webp/gif/txt/log/json",
+    "sizeInvalid": "文件大小不能超过 10MB",
+    "uploaded": "附件已上传"
+  },
+  "envs": {
+    "list": {
+      "title": "测试环境",
+      "subtitle": "环境为全局资源，可关联多个项目共享；变量键值供执行时引用，敏感值加密存储",
+      "create": "新建环境",
+      "empty": "暂无环境，点击右上角「新建环境」开始",
+      "deleteConfirm": "确定删除环境「{name}」？其变量与项目关联将一并删除。",
+      "deleted": "环境已删除",
+      "enabled": "环境已启用",
+      "disabled": "环境已停用"
+    },
+    "fields": {
+      "name": "名称",
+      "description": "描述",
+      "status": "状态",
+      "projectCount": "关联项目",
+      "varCount": "变量数",
+      "updatedAt": "更新时间"
+    },
+    "status": {
+      "enabled": "启用",
+      "disabled": "停用"
+    },
+    "dialog": {
+      "createTitle": "新建环境",
+      "nameRequired": "请输入环境名称",
+      "nameHint": "环境名全局唯一，与其他环境撞名会被拒绝",
+      "created": "环境创建成功"
+    },
+    "edit": {
+      "title": "编辑环境",
+      "saved": "环境已保存"
+    },
+    "detail": {
+      "title": "环境详情",
+      "info": "基本信息",
+      "edit": "编辑",
+      "vars": "环境变量",
+      "projects": "关联项目"
+    },
+    "var": {
+      "add": "添加变量",
+      "edit": "编辑",
+      "addTitle": "添加变量",
+      "editTitle": "编辑变量「{key}」",
+      "key": "变量名",
+      "value": "变量值",
+      "keyRequired": "请输入变量名",
+      "valueRequired": "请输入变量值",
+      "isSensitive": "敏感值",
+      "sensitive": "敏感",
+      "remark": "备注",
+      "empty": "暂无变量",
+      "hint": "敏感值加密存储且列表恒显示 ****，不提供明文回读；修改变量为删旧建新，编辑时须重新输入值",
+      "sensitiveHint": "敏感值由服务端加密存储，接口恒返回 ****",
+      "valueEditPlaceholder": "无明文回读，请重新输入新值",
+      "created": "变量已添加",
+      "updated": "变量已更新（删旧建新）",
+      "deleted": "变量已删除",
+      "deleteConfirm": "确定删除变量「{key}」？"
+    },
+    "projects": {
+      "link": "关联",
+      "linkPlaceholder": "选择要关联的项目",
+      "linked": "项目已关联",
+      "unlink": "解除",
+      "unlinked": "已解除关联",
+      "unlinkConfirm": "确定解除与项目「{name}」的关联？",
+      "linkedAt": "关联时间",
+      "empty": "暂无关联项目"
+    }
+  },
+  "knowledge": {
+    "entry": "知识库",
+    "title": "知识库",
+    "tree": {
+      "title": "知识目录",
+      "allDocs": "全部文档",
+      "createRoot": "新建根目录",
+      "createChild": "新建子目录",
+      "rename": "重命名",
+      "move": "移动",
+      "delete": "删除",
+      "nameLabel": "目录名称",
+      "nameRequired": "请输入目录名称",
+      "parentLabel": "目标父目录",
+      "parentPlaceholder": "选择新父目录或根级",
+      "parentRequired": "请选择目标父目录",
+      "rootOption": "根级",
+      "moveHint": "选择目标父目录，或选择「根级」把目录移回根级",
+      "createRootTitle": "新建根目录",
+      "createChildTitle": "在「{name}」下新建子目录",
+      "renameTitle": "重命名目录「{name}」",
+      "moveTitle": "移动目录「{name}」",
+      "nodeCreated": "目录已创建",
+      "nodeRenamed": "目录已重命名",
+      "nodeMoved": "目录已移动",
+      "nodeDeleted": "目录已删除",
+      "deleteConfirm": "确定删除目录「{name}」？非空目录（有子目录或直挂文档）会被拒绝。"
+    },
+    "list": {
+      "searchPlaceholder": "搜索文档 / 缺陷 / 用例",
+      "create": "新建文档",
+      "empty": "暂无文档",
+      "unclassified": "未归类",
+      "backToDocs": "返回文档列表",
+      "backToCases": "返回用例库",
+      "searchEmpty": "未命中任何文档 / 缺陷 / 用例",
+      "actions": "操作",
+      "deleteConfirm": "删除文档「{title}」？其全部版本历史将一并删除，不可恢复。",
+      "deleted": "文档已删除"
+    },
+    "fields": {
+      "title": "标题",
+      "category": "分类",
+      "updatedAt": "更新时间"
+    },
+    "search": {
+      "doc": "文档",
+      "defect": "缺陷",
+      "case": "用例"
+    },
+    "editor": {
+      "createTitle": "新建文档",
+      "editTitle": "编辑文档",
+      "titleRequired": "请输入文档标题",
+      "contentLabel": "MD 正文",
+      "contentPlaceholder": "Markdown 源文本（≤200KB）",
+      "contentEmpty": "（空文档）",
+      "modeEdit": "编辑",
+      "modePreview": "预览",
+      "saved": "文档已保存"
+    },
+    "versions": {
+      "button": "版本历史",
+      "title": "版本历史",
+      "listHint": "点击版本行查看该次保存的内容快照；历史只增不改，恢复会以该版本内容生成新版本",
+      "fields": {
+        "version": "版本",
+        "savedBy": "保存人",
+        "savedAt": "保存时间"
+      },
+      "view": "版本快照",
+      "restore": "恢复此版本",
+      "restoreConfirm": "将把版本 {version} 的内容保存为最新内容（生成新版本），历史版本不受影响。",
+      "restored": "已恢复版本 {version} 为最新内容"
+    }
+  },
+  "dashboard": {
+    "entry": "看板",
+    "title": "度量看板",
+    "subtitle": "模块用例分布 · 计划通过率 · 缺陷分布",
+    "backToCases": "返回用例库",
+    "modules": {
+      "title": "模块用例数",
+      "empty": "暂无模块",
+      "path": "模块路径",
+      "count": "用例数",
+      "share": "占比"
+    },
+    "plans": {
+      "title": "计划通过率",
+      "empty": "暂无测试计划",
+      "name": "计划",
+      "status": "状态",
+      "total": "总项数",
+      "passed": "通过",
+      "failed": "失败",
+      "blocked": "阻塞",
+      "skipped": "跳过",
+      "rate": "通过率",
+      "rateNone": "—"
+    },
+    "defects": {
+      "title": "缺陷分布",
+      "total": "共 {count} 个",
+      "empty": "暂无缺陷",
+      "byStatus": "按状态",
+      "bySeverity": "按严重级",
+      "byImpactEnd": "按影响端",
+      "noImpactEnd": "暂无影响端数据"
+    }
+  },
+  "codeAnalysis": {
+    "safetyAlert": "代码 diff 将发送至外部 AI 服务，请确认代码不含敏感信息",
+    "start": {
+      "title": "发起分析",
+      "mrRefLabel": "MR / 分支引用",
+      "mrRefPlaceholder": "粘贴 GitLab MR 地址、分支地址或纯 IID",
+      "mrRefRequired": "请输入 MR 地址、分支地址或 IID",
+      "baseBranchLabel": "基线分支",
+      "baseBranchHint": "仅分支地址生效；缺省对比仓库默认分支",
+      "baseBranchPlaceholder": "可选，如 version/1.1.8（版本线仓库与默认分支无共同历史时必填）",
+      "dimensionsLabel": "分析维度",
+      "dimensionsHint": "可选；各维度可再选枚举值缩小审查范围",
+      "dimensionsUnavailable": "维度字典暂时不可用，可不选维度直接发起",
+      "submit": "开始分析",
+      "submitted": "已发起分析，正在执行"
+    },
+    "status": {
+      "pending": "排队中",
+      "running": "分析中",
+      "done": "已完成",
+      "failed": "失败"
+    },
+    "fields": {
+      "mrTitle": "MR 标题",
+      "mrAuthor": "作者",
+      "branches": "分支",
+      "dimensions": "维度",
+      "status": "状态",
+      "findings": "问题",
+      "createdBy": "发起人",
+      "createdAt": "发起时间"
+    },
+    "list": {
+      "searchPlaceholder": "MR 标题关键词",
+      "statusPlaceholder": "状态",
+      "empty": "暂无分析记录",
+      "actions": "操作",
+      "viewPendingHint": "分析完成后可查看报告"
+    },
+    "actions": {
+      "viewReport": "查看报告",
+      "export": "导出",
+      "reanalyze": "重新分析",
+      "delete": "删除"
+    },
+    "delete": {
+      "confirm": "确定删除该分析记录？其报告与问题清单将一并删除，不可恢复。",
+      "done": "分析记录已删除"
+    },
+    "reanalyze": {
+      "confirm": "确定重新分析？将按原 MR 与维度新建一条分析记录（历史保留）。",
+      "done": "已发起新的分析"
+    },
+    "reports": {
+      "empty": "暂无已完成的分析",
+      "open": "打开报告",
+      "counts": "级别统计"
+    },
+    "report": {
+      "back": "返回分析报告",
+      "tabHtml": "HTML 报告",
+      "tabFindings": "问题清单",
+      "download": "下载报告",
+      "iframeTitle": "AI 代码分析报告",
+      "findingsEmpty": "本次分析未发现问题",
+      "summary": "总体评估",
+      "meta": {
+        "provider": "Provider",
+        "diff": "diff 规模",
+        "truncated": "diff 已截断"
+      },
+      "finding": {
+        "description": "问题描述",
+        "suggestion": "修复建议"
+      },
+      "toDefect": "转缺陷",
+      "toDefectDone": "已创建缺陷草稿"
+    },
+    "settings": {
+      "title": "页面设置",
+      "subtitle": "AI 代码分析的维度字典（仅全局管理员）；发起分析页的维度下拉取自本字典，分析记录存维度快照，字典改动不影响历史报告",
+      "create": "新增维度",
+      "empty": "暂无维度，点击右上角「新增维度」开始",
+      "fields": {
+        "label": "展示名",
+        "key": "标识 key",
+        "sort": "排序",
+        "options": "枚举值"
+      },
+      "actions": {
+        "edit": "编辑",
+        "moveUp": "上移",
+        "moveDown": "下移"
+      },
+      "dialog": {
+        "createTitle": "新增维度",
+        "editTitle": "编辑维度「{label}」",
+        "keyRequired": "请输入维度 key",
+        "keyHint": "小写字母开头，仅小写字母/数字/下划线，≤32 字符；全局唯一，撞名会被拒绝",
+        "labelRequired": "请输入展示名",
+        "optionsRequired": "至少保留 1 个枚举值",
+        "optionRequired": "枚举值不能为空且不超过 64 字符",
+        "optionDuplicated": "枚举值「{value}」已存在",
+        "optionPlaceholder": "输入枚举值后回车添加",
+        "created": "维度已创建",
+        "updated": "维度已更新"
+      },
+      "delete": {
+        "confirm": "确定删除维度「{label}」？历史分析记录存维度快照不受影响，但发起页下拉将不再出现该维度。",
+        "done": "维度已删除"
+      },
+      "optionDeleteConfirm": "确定删除枚举值「{value}」？已发起的分析不受影响（存维度快照）。",
+      "optionDeleted": "枚举值已删除",
+      "optionAdded": "枚举值已添加",
+      "sortSaved": "排序已保存"
+    }
+  },
+  "users": {
+    "title": "用户管理",
+    "subtitle": "平台用户账号管理（仅全局管理员可见）",
+    "create": "新建用户",
+    "empty": "暂无用户",
+    "adminTag": "管理员",
+    "fields": {
+      "username": "用户名",
+      "displayName": "显示名",
+      "jobRole": "身份",
+      "isAdmin": "管理员"
+    },
+    "dialog": {
+      "createTitle": "新建用户",
+      "usernameRequired": "请输入用户名",
+      "usernameHint": "用户名全局唯一，已存在会被拒绝",
+      "passwordRequired": "请输入初始密码",
+      "initialPassword": "初始密码",
+      "newPassword": "新密码",
+      "displayNameHint": "留空时默认取用户名",
+      "jobRoleHint": "从身份字典选择，可不选（可在系统设置-身份字典维护）",
+      "created": "用户创建成功"
+    },
+    "actions": {
+      "resetPassword": "重置密码",
+      "rename": "改显示名",
+      "jobRole": "改身份"
+    },
+    "reset": {
+      "title": "重置密码「{name}」",
+      "passwordRequired": "请输入新密码",
+      "done": "密码已重置"
+    },
+    "rename": {
+      "title": "修改显示名「{name}」",
+      "nameRequired": "请输入新显示名",
+      "done": "显示名已更新"
+    },
+    "jobRole": {
+      "title": "修改身份「{name}」",
+      "hint": "从身份字典选择（可在系统设置-身份字典维护），留空即清除",
+      "done": "身份已更新"
+    },
+    "delete": {
+      "confirm": "删除用户「{name}」？其会话将被注销，审计日志保留；仍被数据引用（创建的用例/计划等）时删除会被拒绝。",
+      "done": "用户已删除"
+    }
+  },
+  "jobRoles": {
+    "title": "身份字典",
+    "subtitle": "用户身份的合法取值集（仅全局管理员可见）；用户创建/修改身份时须命中本字典，改名会同步引用用户",
+    "create": "新增身份",
+    "empty": "暂无身份，点击右上角「新增身份」开始",
+    "fields": {
+      "name": "名称",
+      "permissions": "权限",
+      "userCount": "引用人数",
+      "createdAt": "创建时间"
+    },
+    "actions": {
+      "rename": "改名",
+      "permissions": "权限"
+    },
+    "dialog": {
+      "createTitle": "新增身份",
+      "nameRequired": "请输入身份名称",
+      "nameHint": "身份名全局唯一，与其他身份撞名会被拒绝",
+      "created": "身份创建成功"
+    },
+    "rename": {
+      "title": "身份改名「{name}」",
+      "hint": "改名后引用该身份的用户会一并更新",
+      "done": "身份已改名"
+    },
+    "permissions": {
+      "title": "身份权限「{name}」",
+      "hint": "未勾选任何权限=不限制，按项目角色正常行权；勾选后仅放行勾选的资源与动作（管理员不受限）",
+      "unrestricted": "不限制",
+      "count": "{n} 项",
+      "saved": "权限已保存",
+      "resourceColumn": "资源（全选本行）",
+      "actions": {
+        "read": "查看",
+        "write": "编辑",
+        "delete": "删除"
+      },
+      "resources": {
+        "projects": "项目",
+        "cases": "用例",
+        "plans": "测试计划",
+        "executions": "执行与附件",
+        "defects": "缺陷",
+        "knowledge": "知识库",
+        "generations": "AI 生成",
+        "envs": "环境",
+        "codes": "代码分析"
+      }
+    },
+    "delete": {
+      "confirm": "确定删除身份「{name}」？仍被用户引用时删除会被拒绝。",
+      "done": "身份已删除"
+    }
+  },
+  "sessions": {
+    "title": "会话管理",
+    "subtitle": "全部在线登录会话（仅全局管理员可见）；踢下线后该登录态立即失效，需重新登录",
+    "refresh": "刷新",
+    "empty": "暂无在线会话",
+    "fields": {
+      "username": "用户名",
+      "displayName": "显示名",
+      "createdAt": "登录时间",
+      "expiresAt": "过期时间",
+      "current": "当前会话"
+    },
+    "currentTag": "当前",
+    "remainingDays": "剩余 {n} 天",
+    "kick": "踢下线",
+    "kickConfirm": "强制下线该会话？其登录态立即失效。",
+    "kicked": "已踢下线"
+  },
+  "projectSettings": {
+    "title": "项目设置",
+    "subtitle": "项目信息、影响端枚举与飞书群通知（仅全局管理员可修改）",
+    "basic": {
+      "title": "基本信息",
+      "nameRequired": "请输入项目名称",
+      "codeInvalid": "短码须以字母开头，仅含字母/数字（区分大小写），≤16 字符",
+      "saved": "基本信息已保存"
+    },
+    "impactEnds": {
+      "title": "影响端枚举",
+      "hint": "缺陷的影响端取值必须在本枚举内；至少保留一端，每端 ≤64 字符，最多 32 端",
+      "addPlaceholder": "输入新影响端后回车添加",
+      "saved": "影响端枚举已保存",
+      "invalid": "影响端不能为空且不超过 64 字符",
+      "lastOne": "至少保留一端"
+    },
+    "feishu": {
+      "title": "飞书群通知",
+      "chatId": "群 chat_id",
+      "chatIdPlaceholder": "如 oc_abcdef123456（留空关闭通知）",
+      "chatIdInvalid": "chat_id 须以 oc_ 开头且 ≤64 字符",
+      "hint": "配置后缺陷创建/状态变更、计划完成等关键事件将通知该群；留空保存即关闭通知。chat_id 须以 oc_ 开头且 ≤64 字符。",
+      "saved": "飞书群通知配置已保存"
+    },
+    "gitlab": {
+      "title": "GitLab 项目映射",
+      "projectId": "GitLab 项目 ID",
+      "hint": "配置后该项目的缺陷创建/评论/状态变更将同步到对应 GitLab 仓库（出向），GitLab issue 事件回流到本项目（入向）；留空保存即解除映射（双向同步均跳过本项目）。",
+      "saved": "GitLab 项目映射已保存"
+    }
+  },
+  "integrations": {
+    "title": "系统集成",
+    "subtitle": "AI Provider、飞书与 GitLab 连接参数（仅全局管理员；保存即时生效，无需重启）",
+    "ai": {
+      "title": "AI Provider",
+      "baseUrl": "Base URL",
+      "baseUrlPlaceholder": "如 https://api.deepseek.com/v1",
+      "model": "模型",
+      "modelPlaceholder": "如 deepseek-chat",
+      "apiKey": "API Key",
+      "saved": "AI Provider 配置已保存"
+    },
+    "feishu": {
+      "title": "飞书",
+      "appId": "App ID",
+      "appIdPlaceholder": "如 cli_a1b2c3d4",
+      "appSecret": "App Secret",
+      "saved": "飞书配置已保存"
+    },
+    "gitlab": {
+      "title": "GitLab",
+      "baseUrl": "Base URL",
+      "baseUrlPlaceholder": "如 https://gitlab.example.com",
+      "apiToken": "API Token",
+      "webhookHint": "入向 webhook 需在 config.yaml 配置 gitlab.webhook_secret 并在 GitLab 仓库添加 Webhook（勾选 issue/note 事件、开启 local network），此处仅管理出向连接参数。",
+      "saved": "GitLab 配置已保存"
+    },
+    "common": {
+      "secretHint": "留空表示不修改当前密钥；清空并保存（传 null）将禁用该集成",
+      "enabled": "已启用",
+      "disabled": "未启用"
+    }
+  },
+  "settings": {
+    "title": "个人设置",
+    "subtitle": "管理个人访问令牌与登录密码",
+    "docs": {
+      "cardTitle": "API 文档",
+      "subtitle": "REST API 参考、请求示例与 MCP 配置指南，供脚本 / Agent 接入平台时查阅",
+      "open": "打开 API 文档"
+    },
+    "pat": {
+      "cardTitle": "个人访问令牌",
+      "subtitle": "个人访问令牌（PAT）供脚本 / Agent 以令牌调用平台 API；令牌明文仅在创建时显示一次",
+      "create": "新建令牌",
+      "empty": "暂无令牌",
+      "createTitle": "新建访问令牌",
+      "nameRequired": "请输入令牌名称",
+      "namePlaceholder": "如 本地 agent",
+      "scopeHint": "不指定权限范围时默认拥有全部权限",
+      "created": "令牌已创建",
+      "tokenWarning": "令牌明文仅此一次展示，关闭后将无法再次查看，请立即复制并妥善保管。",
+      "copy": "复制",
+      "copied": "已复制到剪贴板",
+      "copyFailed": "复制失败，请手动选择文本复制",
+      "revoke": "吊销",
+      "revokeConfirm": "确定吊销令牌「{name}」？吊销后不可再用于鉴权。",
+      "revoked": "令牌已吊销",
+      "neverUsed": "从未使用",
+      "active": "有效",
+      "fields": {
+        "name": "名称",
+        "createdAt": "创建时间",
+        "lastUsedAt": "最后使用",
+        "status": "状态"
+      }
+    },
+    "password": {
+      "title": "修改密码",
+      "oldPassword": "旧密码",
+      "newPassword": "新密码",
+      "confirmPassword": "确认新密码",
+      "oldRequired": "请输入旧密码",
+      "newRequired": "请输入新密码",
+      "confirmRequired": "请再次输入新密码",
+      "tooLong": "新密码长度不能超过 128 字符",
+      "mismatch": "两次输入的新密码不一致",
+      "success": "密码已修改"
+    }
+  }
+}

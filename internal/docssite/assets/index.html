@@ -1,0 +1,591 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Litmus AI 开发者文档</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #ffffff;
+    --ink: #1e293b; --ink-soft: #64748b; --ink-faint: #94a3b8;
+    --line: #e5e8ef; --subtle: #f7f8fa; --subtle2: #fbfbfc;
+    --accent: #4f46e5; --accent-soft: #eef2ff; --accent-ink: #4f46e5;
+    --code-bg: #f7f8fa; --code-ink: #24292e;
+    --ok: #16a34a; --warn: #d97706; --danger: #dc2626;
+    --c-get: #16a34a; --c-post: #4f46e5; --c-put: #0284c7; --c-patch: #9333ea; --c-del: #dc2626;
+    --shadow: 0 1px 2px rgba(16,24,40,.05);
+    --topbar-bg: rgba(255,255,255,.86);
+  }
+  [data-theme="dark"] {
+    --bg: #0d1017; --card: #141926;
+    --ink: #e2e8f0; --ink-soft: #8b95a9; --ink-faint: #5b6577;
+    --line: #232a3a; --subtle: #1a2030; --subtle2: #171c29;
+    --accent: #818cf8; --accent-soft: rgba(99,102,241,.16); --accent-ink: #a5b4fc;
+    --code-bg: #1a2030; --code-ink: #d7dce5;
+    --ok: #4ade80; --warn: #fbbf24; --danger: #f87171;
+    --c-get: #4ade80; --c-post: #a5b4fc; --c-put: #7dd3fc; --c-patch: #d8b4fe; --c-del: #f87171;
+    --shadow: 0 1px 2px rgba(0,0,0,.4);
+    --topbar-bg: rgba(13,16,23,.86);
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-size: 15px; line-height: 1.7;
+  }
+
+  /* ===== 顶栏（logo / 搜索 / 语言·主题） ===== */
+  header.topbar {
+    position: sticky; top: 0; z-index: 30;
+    background: var(--topbar-bg); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--line);
+    display: flex; align-items: center; gap: 16px; padding: 0 20px; height: 58px;
+  }
+  .brand { display: flex; align-items: center; gap: 8px; min-width: 150px; }
+  .brand .logo {
+    width: 26px; height: 26px; border-radius: 7px; background: var(--accent); color: #fff;
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 13px; font-weight: 700; letter-spacing: .5px;
+  }
+  .brand b { font-size: 16px; letter-spacing: .3px; }
+  .brand span { color: var(--ink-soft); font-size: 13px; }
+  .tb-search { flex: 1; max-width: 520px; margin: 0 auto; position: relative; }
+  .tb-search svg { position: absolute; left: 11px; top: 50%; transform: translateY(-50%); width: 14px; height: 14px; stroke: var(--ink-faint); }
+  .tb-search input {
+    width: 100%; padding: 7px 34px 7px 32px; border: 1px solid var(--line); border-radius: 9px;
+    background: var(--subtle); color: var(--ink); font-size: 13.5px; outline: none; font-family: inherit;
+  }
+  .tb-search input:focus { border-color: var(--accent); background: var(--card); }
+  .tb-search kbd {
+    position: absolute; right: 9px; top: 50%; transform: translateY(-50%);
+    font-size: 11px; color: var(--ink-faint); border: 1px solid var(--line); border-radius: 5px; padding: 0 5px;
+    font-family: inherit; background: var(--card);
+  }
+  .tb-right { display: flex; align-items: center; gap: 8px; min-width: 150px; justify-content: flex-end; }
+  .tb-btn {
+    display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px;
+    border: 1px solid var(--line); border-radius: 9px; background: var(--card); color: var(--ink);
+    font-size: 13px; cursor: pointer; font-family: inherit;
+  }
+  .tb-btn:hover { background: var(--subtle); }
+  .tb-btn.icon { padding: 6px 9px; }
+  .tb-btn svg { width: 15px; height: 15px; }
+
+  /* ===== Tab 行（左：内容 tab；右：更新日志） ===== */
+  nav.tabbar {
+    position: sticky; top: 58px; z-index: 29;
+    background: var(--topbar-bg); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--line);
+    display: flex; align-items: stretch; justify-content: space-between; padding: 0 20px;
+  }
+  .tb-group { display: flex; gap: 2px; }
+  .tb-group button {
+    border: none; background: none; padding: 0 16px; font-size: 14px; cursor: pointer;
+    color: var(--ink-soft); font-family: inherit; position: relative; height: 44px;
+  }
+  .tb-group button:hover { color: var(--ink); }
+  .tb-group button.active { color: var(--accent); font-weight: 600; }
+  .tb-group button.active::after {
+    content: ""; position: absolute; left: 12px; right: 12px; bottom: 0; height: 2px;
+    background: var(--accent); border-radius: 2px 2px 0 0;
+  }
+
+  main { width: 100%; padding: 22px 24px 0; }
+  .narrow { max-width: 980px; margin: 0 auto; }
+  section.tab { display: none; }
+  section.tab.active { display: block; }
+  h2 { font-size: 20px; margin: 30px 0 12px; }
+  h2:first-child { margin-top: 4px; }
+  h3 { font-size: 16px; margin: 22px 0 8px; }
+  p { margin: 8px 0; }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+    padding: 16px 20px; margin: 14px 0; box-shadow: var(--shadow);
+  }
+  .steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+  .step b { color: var(--accent-ink); }
+  .step .no {
+    display: inline-flex; width: 22px; height: 22px; border-radius: 50%;
+    background: var(--accent); color: #fff; align-items: center; justify-content: center;
+    font-size: 13px; margin-right: 8px;
+  }
+  table { border-collapse: collapse; width: 100%; background: var(--card); font-size: 14px; }
+  th, td { border: 1px solid var(--line); padding: 8px 12px; text-align: left; vertical-align: top; }
+  th { background: var(--subtle); font-weight: 600; }
+  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  code.inline { background: var(--accent-soft); color: var(--accent-ink); padding: 1px 6px; border-radius: 5px; font-size: 13px; }
+  pre {
+    background: var(--code-bg); color: var(--code-ink);
+    border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; overflow-x: auto;
+    font-size: 13px; line-height: 1.6; margin: 10px 0;
+  }
+  pre .c { color: var(--ink-faint); }
+  pre .k { color: var(--accent-ink); }
+  .tip {
+    border-left: 3px solid var(--accent); background: var(--accent-soft);
+    border-radius: 0 8px 8px 0; padding: 10px 14px; margin: 12px 0; font-size: 14px;
+  }
+  .tip.warn { border-left-color: var(--warn); background: color-mix(in srgb, var(--warn) 10%, var(--card)); }
+  .tag { display: inline-block; font-size: 12px; padding: 1px 8px; border-radius: 999px; margin-right: 4px; font-weight: 500;
+    color: var(--c-get); background: color-mix(in srgb, var(--c-get) 10%, transparent); }
+  .tag.write { color: var(--c-post); background: color-mix(in srgb, var(--c-post) 10%, transparent); }
+
+  /* ===== REST API 文档（两列，服务端渲染） ===== */
+  .api-toolbar { display: flex; justify-content: flex-end; margin-bottom: 10px; }
+  #nav-toggle span { font-size: 13px; }
+  .api-wrap.nav-hidden { grid-template-columns: 1fr; }
+  .api-wrap.nav-hidden .api-nav { display: none; }
+  .api-wrap { display: grid; grid-template-columns: 264px minmax(0, 1fr); gap: 20px; align-items: start; }
+  .api-nav { position: sticky; top: 122px; max-height: calc(100vh - 140px); overflow-y: auto;
+    background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 10px; box-shadow: var(--shadow); }
+  .toc-gtitle { display: flex; align-items: center; justify-content: space-between; font-size: 12px; font-weight: 600;
+    color: var(--ink-faint); text-transform: uppercase; letter-spacing: .4px; padding: 10px 8px 4px; cursor: pointer; user-select: none; }
+  .toc-gtitle:hover { color: var(--ink-soft); }
+  .toc-arrow { width: 12px; height: 12px; transition: transform .15s; }
+  .toc-group.collapsed .toc-arrow { transform: rotate(-90deg); }
+  .toc-group.collapsed .toc-items { display: none; }
+  .toc-item { display: flex; align-items: center; gap: 7px; padding: 5px 8px; border-radius: 7px;
+    color: var(--ink-soft); text-decoration: none; font-size: 13px; line-height: 1.45; }
+  .toc-item:hover { background: var(--subtle); color: var(--ink); }
+  .toc-item.active { background: var(--accent-soft); color: var(--accent-ink); box-shadow: inset 2px 0 0 var(--accent); }
+  .toc-item .m-badge { flex-shrink: 0; font-size: 10px; padding: 1px 6px; }
+  .api-main { min-width: 0; }
+  h2.api-tag { font-size: 21px; margin: 30px 0 2px; border-top: 1px solid var(--line); padding-top: 24px; }
+  h2.api-tag:first-child { border-top: none; margin-top: 0; padding-top: 0; }
+  .api-tagdesc { color: var(--ink-soft); font-size: 14px; margin: 2px 0 6px; }
+  .ep { background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+    padding: 18px 22px; margin: 16px 0 24px; scroll-margin-top: 132px; box-shadow: var(--shadow); }
+  .ep h3 { font-size: 18px; margin: 0 0 2px; }
+  .ep-desc { color: var(--ink-soft); font-size: 14px; margin: 8px 0; }
+  .m-badge { display: inline-block; font-size: 11px; font-weight: 600; padding: 2px 8px;
+    border-radius: 6px; line-height: 1.7; border: 1px solid transparent; }
+  .m-get { color: var(--c-get); background: color-mix(in srgb, var(--c-get) 10%, transparent); border-color: color-mix(in srgb, var(--c-get) 26%, transparent); }
+  .m-post { color: var(--c-post); background: color-mix(in srgb, var(--c-post) 10%, transparent); border-color: color-mix(in srgb, var(--c-post) 26%, transparent); }
+  .m-put { color: var(--c-put); background: color-mix(in srgb, var(--c-put) 10%, transparent); border-color: color-mix(in srgb, var(--c-put) 26%, transparent); }
+  .m-patch { color: var(--c-patch); background: color-mix(in srgb, var(--c-patch) 10%, transparent); border-color: color-mix(in srgb, var(--c-patch) 26%, transparent); }
+  .m-delete { color: var(--c-del); background: color-mix(in srgb, var(--c-del) 10%, transparent); border-color: color-mix(in srgb, var(--c-del) 26%, transparent); }
+  .ep-cardwrap { background: var(--subtle); border-radius: 14px; padding: 4px; margin: 12px 0; }
+  .ep-card { background: var(--card); border: 1px solid var(--line); border-radius: 11px; padding: 12px 16px; }
+  .ep-card-main { display: flex; align-items: center; gap: 10px; }
+  .ep-url { font-size: 13px; font-weight: 600; color: var(--ink); }
+  .ep-base { margin-top: 6px; font-size: 12px; color: var(--ink-faint); font-family: ui-monospace, Menlo, monospace; }
+  /* 端点内左右双栏：左文档流 / 右 sticky cURL 窗体 */
+  .ep-cols { display: grid; grid-template-columns: minmax(0, 1fr) 390px; gap: 20px; align-items: start; }
+  .ep-right { position: sticky; top: 132px; max-height: calc(100vh - 148px); overflow-y: auto; }
+  @media (max-width: 900px) { .ep-cols { grid-template-columns: 1fr; }
+    .ep-right { position: static; max-height: none; } }
+  /* 字段卡片（名称/类型/必须 + 说明 + 示例 chip + 嵌套缩进子卡片） */
+  .fields { display: grid; gap: 8px; }
+  .field { border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; background: var(--card); }
+  .f-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .f-name { font-size: 13px; font-weight: 600; color: var(--accent-ink);
+    font-family: ui-monospace, Menlo, monospace; }
+  .f-type { font-size: 12px; color: var(--ink-soft); font-family: ui-monospace, Menlo, monospace; }
+  .f-req { font-size: 11px; font-weight: 500; color: var(--danger);
+    background: color-mix(in srgb, var(--danger) 10%, transparent); border-radius: 999px; padding: 1px 8px; }
+  .f-opt { font-size: 11px; color: var(--ink-faint);
+    background: var(--subtle); border-radius: 999px; padding: 1px 8px; }
+  .f-desc { margin-top: 5px; font-size: 13px; color: var(--ink-soft); }
+  .f-example { margin-top: 6px; font-size: 12px; color: var(--ink-soft); }
+  .f-example code { font-family: ui-monospace, Menlo, monospace; font-size: 12px;
+    background: var(--subtle); border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; color: var(--ink); }
+  .f-children { margin-top: 10px; margin-left: 6px; padding-left: 12px;
+    border-left: 2px solid var(--line); display: grid; gap: 8px; }
+  .sec-title { font-size: 14px; font-weight: 600; margin: 16px 0 8px; }
+  .ct-tag { font-size: 12px; font-weight: 400; color: var(--ink-soft); font-family: ui-monospace, Menlo, monospace; margin-left: 6px; }
+  .req-tag { font-size: 11px; color: var(--danger); background: color-mix(in srgb, var(--danger) 10%, transparent);
+    border-radius: 999px; padding: 1px 8px; margin-left: 6px; font-weight: 500; }
+  .ptable { width: 100%; border-collapse: collapse; font-size: 13px; background: var(--card); border: 1px solid var(--line); }
+  .ptable th { text-align: left; font-weight: 500; color: var(--ink-soft); background: var(--subtle);
+    padding: 7px 12px; border-bottom: 1px solid var(--line); }
+  .ptable td { padding: 7px 12px; border-bottom: 1px solid var(--subtle); vertical-align: top; }
+  .ptable tr:last-child td { border-bottom: none; }
+  .pname { font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; background: var(--subtle);
+    border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; white-space: nowrap; color: var(--ink); }
+  .ptype { color: var(--accent-ink); font-size: 12px; }
+  .rq { color: var(--danger); font-weight: 500; }
+  .opt { color: var(--ink-faint); }
+  .pdesc { color: var(--ink-soft); }
+  .resp { display: flex; align-items: baseline; gap: 8px; margin: 12px 0 6px; }
+  .rbadge { display: inline-block; font-size: 12px; font-weight: 600; border-radius: 999px; padding: 2px 10px; border: 1px solid transparent; }
+  .r2xx { color: var(--c-get); background: color-mix(in srgb, var(--c-get) 10%, transparent); border-color: color-mix(in srgb, var(--c-get) 26%, transparent); }
+  .r4xx { color: var(--warn); background: color-mix(in srgb, var(--warn) 10%, transparent); border-color: color-mix(in srgb, var(--warn) 26%, transparent); }
+  .r5xx { color: var(--c-del); background: color-mix(in srgb, var(--c-del) 10%, transparent); border-color: color-mix(in srgb, var(--c-del) 26%, transparent); }
+  .resp-desc { font-size: 13px; color: var(--ink-soft); }
+  .codeblock { background: var(--code-bg); border: 1px solid var(--line); border-radius: 10px;
+    padding: 12px 14px; font-size: 12px; line-height: 1.6; color: var(--code-ink);
+    overflow-x: auto; margin: 6px 0 4px; white-space: pre; }
+  /* cURL 请求窗体（标题栏 + 深色代码区 + 示例响应子块） */
+  .cw { border: 1px solid var(--line); border-radius: 12px; overflow: hidden; margin: 14px 0; box-shadow: var(--shadow); }
+  .cw-head { display: flex; align-items: center; gap: 10px; padding: 9px 14px;
+    background: var(--subtle); border-bottom: 1px solid var(--line); }
+  .cw-url { flex: 1; font-size: 12.5px; font-weight: 600; color: var(--ink); overflow-x: auto; white-space: nowrap; }
+  .cw-chip { flex-shrink: 0; font-size: 11px; padding: 3px 9px; border: 1px solid var(--line);
+    border-radius: 6px; color: var(--ink-soft); background: var(--card); }
+  .cw-copy { cursor: pointer; font-family: inherit; }
+  .cw-copy:hover { color: var(--accent-ink); border-color: var(--accent); }
+  .cw-code { margin: 0; border-radius: 0; border: none; background: #12151f; color: #d7dce5;
+    padding: 13px 16px; font-size: 12px; line-height: 1.65; white-space: pre; overflow-x: auto; }
+  [data-theme="dark"] .cw-code { background: #0b0e15; }
+  .cw-resp-head { display: flex; align-items: center; gap: 8px; padding: 8px 14px;
+    border-top: 1px solid var(--line); background: var(--subtle); }
+  .cw-resp-head .cw-chip { margin-left: auto; }
+
+  /* ===== 更新日志 ===== */
+  .cl-item { display: grid; grid-template-columns: 110px 90px 1fr; gap: 14px; padding: 18px 4px; border-bottom: 1px solid var(--line); }
+  .cl-item:last-child { border-bottom: none; }
+  .cl-ver { font-family: ui-monospace, Menlo, monospace; font-weight: 700; color: var(--accent-ink); font-size: 15px; }
+  .cl-date { color: var(--ink-faint); font-size: 13px; }
+  .cl-body ul { margin: 4px 0 0; padding-left: 18px; }
+  .cl-body li { margin: 3px 0; font-size: 14px; color: var(--ink-soft); }
+  .cl-body li b { color: var(--ink); font-weight: 600; }
+
+  footer { color: var(--ink-faint); font-size: 13px; text-align: center; padding: 26px 0 40px; }
+  @media (max-width: 820px) {
+    .steps { grid-template-columns: 1fr; }
+    main { padding: 16px; }
+    .api-wrap { grid-template-columns: 1fr; }
+    .api-nav { position: static; max-height: 300px; }
+    .tb-search kbd { display: none; }
+    .brand span { display: none; }
+    .cl-item { grid-template-columns: 90px 1fr; }
+    .cl-date { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand"><span class="logo">L</span><b>Litmus</b><span>AI 测试平台</span></div>
+  <div class="tb-search">
+    <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+    <input id="global-search" type="text" placeholder="搜索 REST API 接口…" autocomplete="off">
+    <kbd>/</kbd>
+  </div>
+  <div class="tb-right">
+    <button class="tb-btn" title="当前语言">中文</button>
+    <button class="tb-btn icon" id="theme-btn" title="切换深色 / 浅色" aria-label="切换主题"></button>
+  </div>
+</header>
+
+<nav class="tabbar">
+  <div class="tb-group">
+    <button id="btn-guide" class="active">MCP 配置指南</button>
+    <button id="btn-api">REST API 文档</button>
+  </div>
+  <div class="tb-group">
+    <button id="btn-changelog">更新日志</button>
+  </div>
+</nav>
+
+<main>
+
+<!-- ============ Tab 1: MCP 配置指南 ============ -->
+<section class="tab active" id="tab-guide">
+<div class="narrow">
+
+  <h2>三步接入</h2>
+  <div class="card steps">
+    <div class="step"><span class="no">1</span><b>创建个人令牌（PAT）</b><br>
+      网页登录后进入 <code class="inline">/settings</code>，创建 PAT（形如 <code class="inline">litmus_&lt;32位随机&gt;</code>）。
+      明文仅创建时返回一次；scope 不配置默认全开，按需可只授予工具所需的最小 scope。</div>
+    <div class="step"><span class="no">2</span><b>配置客户端</b><br>
+      在 AI 客户端中以 HTTP 方式接入下方 MCP 端点，请求头携带
+      <code class="inline">Authorization: Bearer &lt;你的PAT&gt;</code>。</div>
+    <div class="step"><span class="no">3</span><b>验证连通</b><br>
+      先发 <code class="inline">initialize</code> 握手，再 <code class="inline">tools/list</code>
+      拉取工具清单，最后 <code class="inline">tools/call</code> 调一个读工具（如 <code class="inline">list_projects</code>）。</div>
+  </div>
+
+  <h2>端点与鉴权</h2>
+  <table>
+    <tr><th style="width:160px">端点</th><td><code class="inline">POST https://litmus.example.com/api/v1/mcp</code>（自建实例替换为自己的地址）</td></tr>
+    <tr><th>鉴权</th><td>仅支持 PAT：<code class="inline">Authorization: Bearer litmus_xxx</code>。
+      网页会话（cookie）访问一律 <code class="inline">401</code>，响应体为
+      <code class="inline">{"message":"MCP 端点仅支持 PAT 鉴权（Authorization: Bearer &lt;token&gt;）"}</code></td></tr>
+    <tr><th>scope</th><td>PAT 未配置 scope 时默认全开；配置后每个工具按 <code class="inline">资源:动作</code> 校验
+      （见下方工具表），不足时工具返回 <code class="inline">isError=true</code> 与文案
+      「令牌权限不足：工具 X 需要 res:action 权限」</td></tr>
+    <tr><th>内容类型</th><td><code class="inline">Content-Type: application/json</code>，JSON-RPC 2.0 信封</td></tr>
+  </table>
+
+  <h2>协议要点（无状态 JSON-RPC 2.0）</h2>
+  <div class="card">
+    <p>· 每次 <code class="inline">POST</code> 为独立请求/响应，<b>无会话、无 SSE</b>；HTTP 状态码恒为 200，协议层错误在响应体的 <code class="inline">error</code> 字段表达。</p>
+    <p>· 支持 3 个 method：<code class="inline">initialize</code>（握手，返回协议版本 <code class="inline">2024-11-05</code> 与 serverInfo
+      <code class="inline">litmus/1.0.0</code>）、<code class="inline">tools/list</code>（工具清单 + inputSchema）、
+      <code class="inline">tools/call</code>（调用工具，params 为 <code class="inline">{name, arguments}</code>）。</p>
+    <p>· 工具返回值序列化为 JSON 后放进 <code class="inline">result.content[0].text</code>（纯文本）；
+      ID 全部为十进制字符串（防 JS Number 精度丢失），字段命名与 REST 响应同构。</p>
+  </div>
+  <table>
+    <tr><th>错误码</th><th>含义</th></tr>
+    <tr><td><code class="inline">-32700</code></td><td>JSON 解析失败</td></tr>
+    <tr><td><code class="inline">-32601</code></td><td>未知 method（可用：initialize / tools/list / tools/call）</td></tr>
+    <tr><td><code class="inline">-32602</code></td><td>未知工具 / tools/call 参数结构非法</td></tr>
+    <tr><td><code class="inline">-32603</code></td><td>工具执行内部错误（非业务失败）</td></tr>
+    <tr><td><code class="inline">result.isError=true</code></td><td><b>业务失败</b>（scope 拒绝、参数非法 400、无权 403、不存在 404、冲突 409 等）——错误文案在 content 中，供 agent 读取并决定下一步</td></tr>
+  </table>
+
+  <h2>curl 快速验证</h2>
+<pre><span class="c"># 1) 握手</span>
+curl -s https://litmus.example.com/api/v1/mcp \
+  -H <span class="k">"Authorization: Bearer litmus_xxx"</span> \
+  -H <span class="k">"Content-Type: application/json"</span> \
+  -d <span class="k">'{"jsonrpc":"2.0","id":1,"method":"initialize"}'</span>
+
+<span class="c"># 2) 拉取工具清单</span>
+curl -s https://litmus.example.com/api/v1/mcp \
+  -H <span class="k">"Authorization: Bearer litmus_xxx"</span> \
+  -H <span class="k">"Content-Type: application/json"</span> \
+  -d <span class="k">'{"jsonrpc":"2.0","id":2,"method":"tools/list"}'</span>
+
+<span class="c"># 3) 调用工具（读：项目列表）</span>
+curl -s https://litmus.example.com/api/v1/mcp \
+  -H <span class="k">"Authorization: Bearer litmus_xxx"</span> \
+  -H <span class="k">"Content-Type: application/json"</span> \
+  -d <span class="k">'{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_projects","arguments":{}}}'</span></pre>
+
+  <h2>工具清单（15 个）</h2>
+  <table>
+    <tr><th style="width:190px">工具名</th><th>说明</th><th style="width:200px">所需 scope</th><th style="width:90px">类型</th></tr>
+    <tr><td><code class="inline">list_projects</code></td><td>列出全部项目</td><td>projects:read</td><td><span class="tag">读</span></td></tr>
+    <tr><td><code class="inline">get_project</code></td><td>查询项目详情（名称/短码/描述/影响端枚举）</td><td>projects:read</td><td><span class="tag">读</span></td></tr>
+    <tr><td><code class="inline">list_modules</code></td><td>项目内模块树平铺列表（含 parent_id 与物化路径）</td><td>cases:read</td><td><span class="tag">读</span></td></tr>
+    <tr><td><code class="inline">list_cases</code></td><td>用例列表（关键字/优先级/模块过滤 + 分页）</td><td>cases:read</td><td><span class="tag">读</span></td></tr>
+    <tr><td><code class="inline">get_case</code></td><td>用例详情（全量字段 + 版本链摘要）</td><td>cases:read</td><td><span class="tag">读</span></td></tr>
+    <tr><td><code class="inline">create_case</code></td><td>创建用例（编号自动生成，进入版本链 v1）</td><td>cases:write</td><td><span class="tag write">写</span></td></tr>
+    <tr><td><code class="inline">list_plans</code></td><td>计划列表（含执行进度统计）</td><td>plans:read</td><td><span class="tag">读</span></td></tr>
+    <tr><td><code class="inline">get_plan</code></td><td>计划详情（计划项快照 + 结果汇总 + 逐步骤结果）</td><td>plans:read</td><td><span class="tag">读</span></td></tr>
+    <tr><td><code class="inline">list_defects</code></td><td>缺陷列表（状态/严重级/关键字/指派人过滤 + 分页）</td><td>defects:read</td><td><span class="tag">读</span></td></tr>
+    <tr><td><code class="inline">get_defect</code></td><td>缺陷详情（用例关联 + 评论 + 最新 AI 分析）</td><td>defects:read</td><td><span class="tag">读</span></td></tr>
+    <tr><td><code class="inline">create_defect</code></td><td>创建缺陷（初始 open，可带影响端与发现自用例）</td><td>defects:write</td><td><span class="tag write">写</span></td></tr>
+    <tr><td><code class="inline">convert_defect_draft</code></td><td>缺陷草稿转正式缺陷（discovered 关联自动建立）</td><td>defects:write</td><td><span class="tag write">写</span></td></tr>
+    <tr><td><code class="inline">search_knowledge</code></td><td>知识检索（文档/缺陷/用例三源各 top 5）</td><td>knowledge:read</td><td><span class="tag">读</span></td></tr>
+    <tr><td><code class="inline">list_envs</code></td><td>环境列表（变量值脱敏不返回）</td><td>envs:read</td><td><span class="tag">读</span></td></tr>
+    <tr><td><code class="inline">get_dashboard</code></td><td>项目度量看板（模块×用例 / 计划通过率 / 缺陷分布）</td><td>projects:read</td><td><span class="tag">读</span></td></tr>
+  </table>
+
+  <h2>客户端配置示例</h2>
+  <div class="card">
+    <p><b>支持自定义请求头的 HTTP MCP 客户端</b>（如 Trae 等支持 <code class="inline">url + headers</code> 形态的客户端）：</p>
+  </div>
+<pre>{
+  <span class="k">"mcpServers"</span>: {
+    <span class="k">"litmus"</span>: {
+      <span class="k">"url"</span>: <span class="k">"https://litmus.example.com/api/v1/mcp"</span>,
+      <span class="k">"headers"</span>: {
+        <span class="k">"Authorization"</span>: <span class="k">"Bearer litmus_xxx"</span>,
+        <span class="k">"Content-Type"</span>: <span class="k">"application/json"</span>
+      }
+    }
+  }
+}</pre>
+  <div class="tip warn"><b>兼容性提示：</b>Litmus MCP 为<b>无状态单端点</b>（每次 POST 独立 JSON-RPC，无 SSE / 会话保持）。
+    客户端需支持「HTTP 直连 + 自定义请求头」形态；仅支持 stdio 传输的客户端，可用任意
+    HTTP→stdio 的 MCP 代理桥接后再接入。</div>
+
+</div>
+</section>
+
+<!-- ============ Tab 2: REST API 文档 ============ -->
+<section class="tab" id="tab-api">
+  <div class="api-toolbar">
+    <button id="nav-toggle" class="tb-btn" title="展开 / 收起目录">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h10M4 18h16"/></svg><span>目录</span>
+    </button>
+  </div>
+  <!--__API_DOCS__-->
+</section>
+
+<!-- ============ Tab 3: 更新日志 ============ -->
+<section class="tab" id="tab-changelog">
+<div class="narrow">
+  <h2>V1.0.0 更新日志</h2>
+  <p>Litmus V1.0.0 是首个正式发布版本，提供从测试资产管理、AI 辅助生成到执行、缺陷跟踪与知识沉淀的一体化自托管平台。</p>
+  <div class="card" style="padding:6px 22px">
+    <div class="cl-item">
+      <div class="cl-ver">V1.0.0</div><div class="cl-date">2026-12-15</div>
+      <div class="cl-body">
+        <h3>测试管理</h3>
+        <ul>
+          <li>支持项目、模块树与测试用例管理，提供可编辑用例编号、版本对比、历史恢复和乐观锁冲突处理。</li>
+          <li>支持测试计划快照与步骤级执行结果、附件、通过率和项目度量看板。</li>
+          <li>支持多项目共享测试环境，敏感变量使用 AES-256-GCM 加密存储并在界面和接口中脱敏。</li>
+        </ul>
+        <h3>AI 辅助</h3>
+        <ul>
+          <li>支持从飞书文档、上传文件或粘贴文本生成测试计划与用例草稿，人工审阅后入库。</li>
+          <li>支持 Mock 与 OpenAI 兼容 Provider，便于本地验证和接入不同模型服务。</li>
+          <li>支持缺陷 AI 分析，以及基于 GitLab MR 或分支变更的异步代码分析、问题分级和 HTML 报告。</li>
+          <li>AI 生成用例时可检索项目知识库并注入相关上下文。</li>
+        </ul>
+        <h3>缺陷与协作</h3>
+        <ul>
+          <li>提供完整缺陷字段、状态流转、评论时间线、附件、用例双向关联和缺陷草稿转换。</li>
+          <li>支持 GitLab issue 与缺陷双向同步、多项目映射和 webhook 事件处理。</li>
+          <li>支持飞书 OAuth 登录，以及缺陷和测试计划事件的飞书群通知。</li>
+        </ul>
+        <h3>知识与权限</h3>
+        <ul>
+          <li>提供项目知识库目录、Markdown 文档、版本历史和文档／缺陷／用例联合检索。</li>
+          <li>提供全局管理员、身份权限矩阵、个人访问令牌（PAT）、会话管理和审计日志。</li>
+        </ul>
+        <h3>部署与开放接口</h3>
+        <ul>
+          <li>提供 Go 单二进制部署，内嵌 Vue 前端；默认使用 SQLite，也可切换 PostgreSQL。</li>
+          <li>提供 OpenAPI 契约、REST API、PAT 鉴权的 MCP endpoint，以及随服务内嵌的开发者文档站。</li>
+        </ul>
+        <h3>首发修复</h3>
+        <ul>
+          <li>限制 PAT 访问全局管理接口，并禁止通过 PAT 签发新令牌，避免越权提升权限。</li>
+          <li>未挂载附件上传与下载也强制执行 executions scope 校验。</li>
+          <li>飞书 OAuth state 绑定一次性 HttpOnly 浏览器 cookie，防止登录 CSRF。</li>
+          <li>修正集成设置与代码分析迁移中的布尔字段类型，确保 SQLite 与 PostgreSQL 均可写入。</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</div>
+</section>
+
+</main>
+
+<footer>Litmus AI · API-first：功能上线 = API 上线 · 本页由服务端内嵌直接提供，随版本发布更新</footer>
+
+<script>
+(function () {
+  var btns = {
+    guide: document.getElementById('btn-guide'),
+    api: document.getElementById('btn-api'),
+    changelog: document.getElementById('btn-changelog')
+  };
+  var tabs = {
+    guide: document.getElementById('tab-guide'),
+    api: document.getElementById('tab-api'),
+    changelog: document.getElementById('tab-changelog')
+  };
+  function show(name) {
+    for (var k in btns) {
+      btns[k].className = (k === name) ? 'active' : '';
+      tabs[k].className = (k === name) ? 'tab active' : 'tab';
+    }
+  }
+  btns.guide.addEventListener('click', function () { show('guide'); });
+  btns.api.addEventListener('click', function () { show('api'); });
+  btns.changelog.addEventListener('click', function () { show('changelog'); });
+  if (location.hash === '#api') show('api');
+
+  /* ===== 主题切换（localStorage 记忆，默认跟随系统） ===== */
+  var themeBtn = document.getElementById('theme-btn');
+  var SUN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/></svg>';
+  var MOON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>';
+  function applyTheme(t) {
+    document.documentElement.dataset.theme = t;
+    themeBtn.innerHTML = (t === 'dark') ? SUN : MOON;
+    try { localStorage.setItem('litmus-docs-theme', t); } catch (e) {}
+  }
+  var saved = null;
+  try { saved = localStorage.getItem('litmus-docs-theme'); } catch (e) {}
+  applyTheme(saved || (window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
+  themeBtn.addEventListener('click', function () {
+    applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+  });
+
+  /* ===== 顶栏搜索：过滤 API 目录与端点（输入即切到 API 文档 tab） ===== */
+  var search = document.getElementById('global-search');
+  search.addEventListener('input', function () {
+    var q = this.value.trim().toLowerCase();
+    if (q) show('api');
+    var noFilter = !q;
+    document.querySelectorAll('#tab-api .toc-item').forEach(function (a) {
+      a.style.display = (noFilter || a.dataset.ep.indexOf(q) >= 0) ? '' : 'none';
+    });
+    document.querySelectorAll('#tab-api .toc-group').forEach(function (g) {
+      var any = g.querySelectorAll('.toc-item:not([style*="none"])').length > 0;
+      g.style.display = any ? '' : 'none';
+    });
+    document.querySelectorAll('#tab-api .ep').forEach(function (s) {
+      s.style.display = (noFilter || s.dataset.ep.indexOf(q) >= 0) ? '' : 'none';
+    });
+    document.querySelectorAll('#tab-api h2.api-tag').forEach(function (h2) {
+      if (noFilter) { h2.style.display = ''; return; }
+      var any = false, el = h2.nextElementSibling;
+      while (el && !el.classList.contains('api-tag')) {
+        if (el.classList.contains('ep') && el.style.display !== 'none') { any = true; break; }
+        el = el.nextElementSibling;
+      }
+      h2.style.display = any ? '' : 'none';
+    });
+  });
+  document.addEventListener('keydown', function (e) {
+    if (e.key === '/' && document.activeElement !== search) { e.preventDefault(); search.focus(); }
+  });
+
+  /* ===== scrollspy：滚动时高亮左侧目录；点击立即高亮 ===== */
+  var spy = function () {
+    var eps = document.querySelectorAll('#tab-api .ep');
+    var items = document.querySelectorAll('#tab-api .toc-item');
+    var setActive = function (href) {
+      items.forEach(function (a) { a.classList.toggle('active', a.getAttribute('href') === href); });
+    };
+    items.forEach(function (a) {
+      a.addEventListener('click', function () { setActive(a.getAttribute('href')); });
+    });
+    if (!eps.length || !('IntersectionObserver' in window)) return;
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (en) {
+        if (en.isIntersecting) setActive('#' + en.target.id);
+      });
+    }, { rootMargin: '-132px 0px -70% 0px' });
+    eps.forEach(function (s) { io.observe(s); });
+  };
+
+  /* ===== 目录分组折叠（记忆各分组状态）+ cURL 窗体复制 ===== */
+  var toc = document.getElementById('api-toc');
+  if (toc) {
+    var collapsed = {};
+    try { collapsed = JSON.parse(localStorage.getItem('litmus-docs-toc') || '{}'); } catch (e) {}
+    toc.querySelectorAll('.toc-group').forEach(function (g) {
+      var name = g.dataset.gname;
+      if (collapsed[name]) g.classList.add('collapsed');
+      g.querySelector('.toc-gtitle').addEventListener('click', function () {
+        g.classList.toggle('collapsed');
+        collapsed[name] = g.classList.contains('collapsed');
+        try { localStorage.setItem('litmus-docs-toc', JSON.stringify(collapsed)); } catch (e) {}
+      });
+    });
+  }
+  document.addEventListener('click', function (e) {
+    var btn = e.target.closest ? e.target.closest('.cw-copy') : null;
+    if (!btn) return;
+    var code = btn.closest('.cw').querySelector('.cw-code');
+    if (!code || !navigator.clipboard) return;
+    navigator.clipboard.writeText(code.textContent).then(function () {
+      btn.textContent = '已复制';
+      setTimeout(function () { btn.textContent = '复制'; }, 1500);
+    });
+  });
+
+  /* ===== 目录收起 / 展开（记忆偏好） ===== */
+  var navToggle = document.getElementById('nav-toggle');
+  var apiWrap = document.querySelector('.api-wrap');
+  function applyNav(hidden) {
+    if (!apiWrap) return;
+    apiWrap.classList.toggle('nav-hidden', hidden);
+    try { localStorage.setItem('litmus-docs-nav', hidden ? 'hidden' : 'shown'); } catch (e) {}
+  }
+  if (navToggle && apiWrap) {
+    var navSaved = null;
+    try { navSaved = localStorage.getItem('litmus-docs-nav'); } catch (e) {}
+    if (navSaved === 'hidden') apiWrap.classList.add('nav-hidden');
+    navToggle.addEventListener('click', function () {
+      applyNav(!apiWrap.classList.contains('nav-hidden'));
+    });
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', spy); else spy();
+})();
+</script>
+</body>
+</html>
