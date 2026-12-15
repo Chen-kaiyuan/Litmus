@@ -6,13 +6,17 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
 	"github.com/Chen-kaiyuan/Litmus/internal/ai"
+	"github.com/Chen-kaiyuan/Litmus/internal/figma"
+	"github.com/Chen-kaiyuan/Litmus/internal/middleware"
 	"github.com/Chen-kaiyuan/Litmus/internal/service"
 	"github.com/Chen-kaiyuan/Litmus/internal/store"
 )
@@ -575,5 +579,289 @@ func TestGenerationTextSourceValidation(t *testing.T) {
 	_ = json.Unmarshal(w.Body.Bytes(), &d)
 	if d.PrdRef == nil || *d.PrdRef != "需求文档.md" {
 		t.Fatalf("upload ref 落库异常: %v", d.PrdRef)
+	}
+}
+
+// generationAPIDesignFetcherFake 是可编程的 Figma 设计抓取器，避免 REST 测试依赖外部 MCP。
+type generationAPIDesignFetcherFake struct {
+	snapshot *figma.Snapshot
+	err      error
+	refs     []figma.DesignRef
+}
+
+func (f *generationAPIDesignFetcherFake) Ping(context.Context) error { return f.err }
+
+func (f *generationAPIDesignFetcherFake) FetchSnapshot(_ context.Context, ref figma.DesignRef) (*figma.Snapshot, error) {
+	f.refs = append(f.refs, ref)
+	if f.err != nil {
+		return nil, f.err
+	}
+	if f.snapshot == nil {
+		return nil, fmt.Errorf("%w: 设计上下文为空", figma.ErrInvalidDesign)
+	}
+	snapshot := *f.snapshot
+	snapshot.Ref = ref
+	return &snapshot, nil
+}
+
+func newGenerationAPIDesignServer(t *testing.T, fetcher figma.DesignFetcher) (*gin.Engine, *ai.Mock, *http.Cookie, ProjectInfo) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	db := openTestDB(t)
+	for _, model := range []store.AIModel{
+		{ID: 9, APIFormat: "visual-mock", ModelID: "vision-model", BaseURL: "https://vision.example.com", VisionEnabled: true, Enabled: true},
+		{ID: 10, APIFormat: "text-mock", ModelID: "text-model", BaseURL: "https://text.example.com", Enabled: true},
+	} {
+		if err := db.Create(&model).Error; err != nil {
+			t.Fatalf("创建模型引用失败: %v", err)
+		}
+	}
+	provider := ai.NewMock([]string{testPlanFenced})
+	aiHolder := service.NewHolder(service.AIRuntime{
+		Provider: provider, Type: "visual-mock", Model: "default-vision", DefaultVision: true,
+		Models: map[int64]service.AIModelRuntime{
+			9:  {ID: 9, Provider: provider, Type: "visual-mock", Model: "vision-model", Vision: true, Enabled: true},
+			10: {ID: 10, Provider: provider, Type: "text-mock", Model: "text-model", Vision: false, Enabled: true},
+		},
+	})
+	auth := service.New(db)
+	generation := service.NewGenerationService(db, aiHolder, service.NewHolder[service.FeishuFetcher](nil),
+		service.NewCaseService(db), service.NewKnowledgeService(db), service.NewHolder[figma.DesignFetcher](fetcher))
+	engine := gin.New()
+	engine.Use(middleware.Audit(db), gin.Recovery())
+	RegisterHandlersWithOptions(engine, &Server{
+		Auth: auth, Users: service.NewUserService(db), Projects: service.NewProjectService(db), Generations: generation,
+	}, GinServerOptions{Middlewares: []MiddlewareFunc{MiddlewareFunc(middleware.Auth(auth))}})
+	admin := loginAdmin(t, engine)
+	project := createProjectAs(t, engine, admin, "设计生成项目")
+	return engine, provider, admin, project
+}
+
+func postGenerationAPI(t *testing.T, engine *gin.Engine, admin *http.Cookie, project ProjectInfo, body map[string]any) *httptest.ResponseRecorder {
+	t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("编码请求失败: %v", err)
+	}
+	return doJSON(t, engine, http.MethodPost, "/api/v1/projects/"+project.Id.String()+"/generations", string(raw), cookieHeader(admin))
+}
+
+func generationAPIDesignSnapshot() *figma.Snapshot {
+	return &figma.Snapshot{
+		Content:        "# Login screen\nPrimary button submits the form",
+		Screenshot:     []byte{0, 1, 2, 255},
+		ScreenshotMIME: "image/png",
+	}
+}
+
+func assertGenerationNoScreenshot(t *testing.T, value any) {
+	t.Helper()
+	switch value := value.(type) {
+	case map[string]any:
+		for key, child := range value {
+			lower := strings.ToLower(key)
+			if strings.Contains(lower, "screenshot") || strings.Contains(lower, "base64") {
+				t.Fatalf("响应不得包含截图或 base64 字段 %q: %#v", key, value)
+			}
+			assertGenerationNoScreenshot(t, child)
+		}
+	case []any:
+		for _, child := range value {
+			assertGenerationNoScreenshot(t, child)
+		}
+	}
+}
+
+func generationAPIDesignObject(t *testing.T, detail map[string]any) map[string]any {
+	t.Helper()
+	design, ok := detail["design"].(map[string]any)
+	if !ok {
+		t.Fatalf("design 缺失或类型错误: %#v", detail["design"])
+	}
+	return design
+}
+
+func TestGenerationAPIDesignOnlyAndDetail(t *testing.T) {
+	fetcher := &generationAPIDesignFetcherFake{snapshot: generationAPIDesignSnapshot()}
+	engine, provider, admin, project := newGenerationAPIDesignServer(t, fetcher)
+	designURL := "https://www.figma.com/design/abc/Login?node-id=1-2"
+	w := postGenerationAPI(t, engine, admin, project, map[string]any{
+		"source": "none", "design_ref": designURL, "model_id": 9,
+		"ref": "ignored-prd-ref", "content": "ignored-prd-content",
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	var detail map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("解析响应失败: %v", err)
+	}
+	if detail["prd_source"] != "none" {
+		t.Fatalf("prd_source=%#v, want none", detail["prd_source"])
+	}
+	if content, exists := detail["content"]; exists && content != "" {
+		t.Fatalf("无 PRD 时 content 应为空或缺省: %#v", content)
+	}
+	if ref, exists := detail["prd_ref"]; exists && ref != nil && ref != "" {
+		t.Fatalf("source=none 不得保存 PRD ref: %#v", ref)
+	}
+	design := generationAPIDesignObject(t, detail)
+	if design["design_ref"] != designURL || design["file_key"] != "abc" || design["node_id"] != "1:2" {
+		t.Fatalf("设计元数据错误: %#v", design)
+	}
+	if design["content"] != fetcher.snapshot.Content || design["mime"] != "image/png" {
+		t.Fatalf("设计内容或 MIME 错误: %#v", design)
+	}
+	createdAt, ok := design["created_at"].(string)
+	if !ok || createdAt == "" {
+		t.Fatalf("created_at 缺失: %#v", design["created_at"])
+	} else if _, err := time.Parse(time.RFC3339, createdAt); err != nil {
+		t.Fatalf("created_at 格式错误: %q: %v", createdAt, err)
+	}
+	assertGenerationNoScreenshot(t, detail)
+	if strings.Contains(w.Body.String(), "AAEC/w==") {
+		t.Fatalf("响应泄露了 base64 截图: %s", w.Body.String())
+	}
+
+	calls := provider.Calls()
+	if len(calls) != 1 {
+		t.Fatalf("provider calls=%d, want 1", len(calls))
+	}
+	if detail["provider_type"] != "visual-mock" || detail["model"] != "vision-model" {
+		t.Fatalf("model_id 未选择指定视觉模型: provider=%#v model=%#v", detail["provider_type"], detail["model"])
+	}
+	messages := calls[0]
+	if !messagesContain(messages, fetcher.snapshot.Content) {
+		t.Fatalf("设计内容未进入生成消息: %#v", messages)
+	}
+	if messagesContain(messages, "ignored-prd") {
+		t.Fatalf("source=none 不得将 PRD 字段送入模型: %#v", messages)
+	}
+	last := messages[len(messages)-1]
+	if len(last.Images) != 1 || string(last.Images[0].Data) != string(fetcher.snapshot.Screenshot) || last.Images[0].MIMEType != "image/png" {
+		t.Fatalf("视觉模型未收到原始截图: %#v", last.Images)
+	}
+
+	sessionID, ok := detail["id"].(string)
+	if !ok {
+		t.Fatalf("会话 ID 类型错误: %#v", detail["id"])
+	}
+	w = doJSON(t, engine, http.MethodGet, "/api/v1/generations/"+sessionID, "", cookieHeader(admin))
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET status=%d body=%s", w.Code, w.Body.String())
+	}
+	var got map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("解析详情失败: %v", err)
+	}
+	if generationAPIDesignObject(t, got)["content"] != fetcher.snapshot.Content {
+		t.Fatalf("详情未复用设计快照: %#v", got["design"])
+	}
+	assertGenerationNoScreenshot(t, got)
+	if len(fetcher.refs) != 1 {
+		t.Fatalf("详情读取不得重复抓取 Figma: calls=%d", len(fetcher.refs))
+	}
+}
+
+func TestGenerationAPIDesignCombinedAndPRDOnly(t *testing.T) {
+	t.Run("PRD 与设计同时生成", func(t *testing.T) {
+		fetcher := &generationAPIDesignFetcherFake{snapshot: generationAPIDesignSnapshot()}
+		engine, provider, admin, project := newGenerationAPIDesignServer(t, fetcher)
+		w := postGenerationAPI(t, engine, admin, project, map[string]any{
+			"source": "text", "content": testPRD,
+			"design_ref": "https://www.figma.com/design/abc/Login?node-id=1-2", "model_id": 9,
+		})
+		if w.Code != http.StatusCreated {
+			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+		}
+		var detail map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &detail)
+		generationAPIDesignObject(t, detail)
+		assertGenerationNoScreenshot(t, detail)
+		calls := provider.Calls()
+		if len(calls) != 1 || !messagesContain(calls[0], testPRD) || !messagesContain(calls[0], fetcher.snapshot.Content) {
+			t.Fatalf("PRD 与设计内容未同时进入生成消息: %#v", calls)
+		}
+	})
+
+	t.Run("无设计时省略 design 且 model_id 可选", func(t *testing.T) {
+		fetcher := &generationAPIDesignFetcherFake{snapshot: generationAPIDesignSnapshot()}
+		engine, _, admin, project := newGenerationAPIDesignServer(t, fetcher)
+		w := postGenerationAPI(t, engine, admin, project, map[string]any{"source": "text", "content": testPRD})
+		if w.Code != http.StatusCreated {
+			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+		}
+		var detail map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &detail)
+		if _, exists := detail["design"]; exists {
+			t.Fatalf("无设计时 design 必须缺省: %#v", detail["design"])
+		}
+		assertGenerationNoScreenshot(t, detail)
+		if len(fetcher.refs) != 0 {
+			t.Fatalf("PRD-only 不得调用 Figma: %d", len(fetcher.refs))
+		}
+	})
+}
+
+func TestGenerationAPIFigmaErrorMapping(t *testing.T) {
+	validURL := "https://www.figma.com/design/abc/Login?node-id=1-2"
+	tests := []struct {
+		name        string
+		modelID     int64
+		designRef   string
+		fetchErr    error
+		nilFetcher  bool
+		wantStatus  int
+		wantMessage string
+	}{
+		{name: "非视觉模型", modelID: 10, designRef: validURL, wantStatus: 400, wantMessage: "视觉"},
+		{name: "设计 URL 非法", modelID: 9, designRef: "https://example.com/not-figma", wantStatus: 422, wantMessage: "Figma"},
+		{name: "MCP 上游失败", modelID: 9, designRef: validURL, fetchErr: fmt.Errorf("%w: 网络连接失败", figma.ErrMCPUnavailable), wantStatus: 502, wantMessage: "MCP 不可用"},
+		{name: "MCP 未配置", modelID: 9, designRef: validURL, nilFetcher: true, wantStatus: 502, wantMessage: "MCP 不可用"},
+		{name: "设计内容为空", modelID: 9, designRef: validURL, fetchErr: fmt.Errorf("%w: 设计上下文为空", figma.ErrInvalidDesign), wantStatus: 422, wantMessage: "设计上下文为空"},
+		{name: "模型不可用", modelID: 999, designRef: validURL, wantStatus: 400, wantMessage: "模型不可用"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var fetcher figma.DesignFetcher
+			if !tt.nilFetcher {
+				fetcher = &generationAPIDesignFetcherFake{snapshot: generationAPIDesignSnapshot(), err: tt.fetchErr}
+			}
+			engine, _, admin, project := newGenerationAPIDesignServer(t, fetcher)
+			w := postGenerationAPI(t, engine, admin, project, map[string]any{
+				"source": "none", "design_ref": tt.designRef, "model_id": tt.modelID,
+			})
+			if w.Code != tt.wantStatus || !strings.Contains(w.Body.String(), tt.wantMessage) {
+				t.Fatalf("status=%d body=%s, want status=%d message=%q", w.Code, w.Body.String(), tt.wantStatus, tt.wantMessage)
+			}
+			if strings.Contains(strings.ToLower(w.Body.String()), "token") || strings.Contains(strings.ToLower(w.Body.String()), "secret") {
+				t.Fatalf("错误响应泄露敏感信息: %s", w.Body.String())
+			}
+		})
+	}
+}
+
+func TestGenerationAPIDesignRuntimeValidation(t *testing.T) {
+	validURL := "https://www.figma.com/design/abc/Login?node-id=1-2"
+	tests := []struct {
+		name        string
+		body        map[string]any
+		wantMessage string
+	}{
+		{name: "none 至少要求设计", body: map[string]any{"source": "none", "model_id": 9}, wantMessage: "design_ref"},
+		{name: "model_id 必须大于零", body: map[string]any{"source": "none", "design_ref": validURL, "model_id": 0}, wantMessage: "model_id"},
+		{name: "text 仍要求 content", body: map[string]any{"source": "text", "design_ref": validURL, "model_id": 9}, wantMessage: "content"},
+		{name: "upload 仍要求 content", body: map[string]any{"source": "upload", "design_ref": validURL, "model_id": 9}, wantMessage: "content"},
+		{name: "feishu 仍要求 ref", body: map[string]any{"source": "feishu", "design_ref": validURL, "model_id": 9}, wantMessage: "ref"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fetcher := &generationAPIDesignFetcherFake{snapshot: generationAPIDesignSnapshot()}
+			engine, _, admin, project := newGenerationAPIDesignServer(t, fetcher)
+			w := postGenerationAPI(t, engine, admin, project, tt.body)
+			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), tt.wantMessage) {
+				t.Fatalf("status=%d body=%s, want 400 containing %q", w.Code, w.Body.String(), tt.wantMessage)
+			}
+		})
 	}
 }

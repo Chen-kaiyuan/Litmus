@@ -172,16 +172,20 @@ export interface RestoreCaseRequest {
 
 // ---- generations（AI 生成会话，M2）----
 
-export type GenerationSource = 'feishu' | 'upload' | 'text'
+export type GenerationSource = 'feishu' | 'upload' | 'text' | 'none'
 
 export type GenerationStatus = 'draft' | 'plan_review' | 'generating' | 'cases_review' | 'adopted' | 'failed'
 
 export interface CreateGenerationRequest {
   source: GenerationSource
-  /** feishu 必填（文档链接或 token）；upload 可选（文件名）；text 忽略 */
+  /** feishu 必填（文档链接或 token）；upload 可选（文件名）；text/none 忽略 */
   ref?: string
-  /** text/upload 必填（快照上限 200KB）；feishu 忽略（后端拉取） */
+  /** text/upload 必填（快照上限 200KB）；feishu 由后端拉取；none 忽略 */
   content?: string
+  /** 可选 Figma design URL；source=none 时必填，提供时需使用视觉模型 */
+  design_ref?: string
+  /** 可选 AI 模型注册表 ID（>=1）；缺省使用默认模型 */
+  model_id?: number
 }
 
 export interface PlanItemInfo {
@@ -226,7 +230,19 @@ export interface GenerationInfo {
   updated_at: string
 }
 
+export interface GenerationDesignInfo {
+  design_ref: string
+  file_key: string
+  node_id: string
+  content: string
+  /** 截图 MIME 元数据；响应不包含截图二进制或 base64 图片 */
+  mime: string
+  created_at: string
+}
+
 export interface GenerationDetail extends GenerationInfo {
+  /** 仅创建时提供 design_ref 的会话包含此快照 */
+  design?: GenerationDesignInfo
   plan_items: PlanItemInfo[]
   case_drafts: CaseDraftInfo[]
 }

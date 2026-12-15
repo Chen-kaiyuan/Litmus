@@ -6,6 +6,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/Chen-kaiyuan/Litmus/internal/figma"
 	"github.com/Chen-kaiyuan/Litmus/internal/middleware"
 	"github.com/Chen-kaiyuan/Litmus/internal/service"
 	"github.com/Chen-kaiyuan/Litmus/internal/store"
@@ -16,10 +17,15 @@ import (
 // 飞书来源的两类失败在 handler 特判：凭据未配置（service 包 ErrInvalidArgument）→ 400；
 // 拉取失败（ErrFeishuFetch）→ 502。
 
-// respondGenerationError 生成会话接口统一错误映射：飞书拉取失败 502，其余走业务错误骨架。
+// respondGenerationError 生成会话接口统一错误映射：上游拉取/MCP 失败 502，
+// Figma 设计输入或内容无效 422，其余走业务错误骨架（模型不可用/非视觉仍为 400）。
 func respondGenerationError(c *gin.Context, s *Server, err error) {
-	if errors.Is(err, service.ErrFeishuFetch) {
+	if errors.Is(err, service.ErrFeishuFetch) || errors.Is(err, figma.ErrMCPUnavailable) {
 		c.JSON(http.StatusBadGateway, Error{Message: err.Error()})
+		return
+	}
+	if errors.Is(err, figma.ErrInvalidDesign) {
+		c.JSON(http.StatusUnprocessableEntity, Error{Message: err.Error()})
 		return
 	}
 	if !respondServiceError(c, err) {
@@ -77,6 +83,12 @@ func generationDetailOf(d *service.GenerationDetail) GenerationDetail {
 		PlanItems:  make([]PlanItemInfo, 0, len(d.PlanItems)),
 		CaseDrafts: make([]CaseDraftInfo, 0, len(d.CaseDrafts)),
 	}
+	if d.Design != nil {
+		out.Design = &GenerationDesignInfo{
+			DesignRef: d.Design.DesignRef, FileKey: d.Design.FileKey, NodeId: d.Design.NodeID,
+			Content: d.Design.Content, Mime: d.Design.ScreenshotMIME, CreatedAt: d.Design.CreatedAt,
+		}
+	}
 	for i := range d.PlanItems {
 		out.PlanItems = append(out.PlanItems, planItemInfoOf(&d.PlanItems[i]))
 	}
@@ -112,17 +124,30 @@ func (s *Server) CreateGeneration(c *gin.Context, projectId string) {
 		c.JSON(http.StatusBadRequest, Error{Message: "请求体格式错误"})
 		return
 	}
-	source, err := service.ValidatePRDSource(string(req.Source))
-	if err != nil {
-		c.JSON(http.StatusBadRequest, Error{Message: err.Error()})
-		return
+	source := service.PRDSource(req.Source)
+	if source != service.PRDSourceNone {
+		source, err = service.ValidatePRDSource(string(req.Source))
+		if err != nil {
+			c.JSON(http.StatusBadRequest, Error{Message: err.Error()})
+			return
+		}
 	}
 	in := service.GenerationInput{Source: source}
+	if req.ModelId != nil {
+		if *req.ModelId < 1 {
+			c.JSON(http.StatusBadRequest, Error{Message: "model_id 必须大于等于 1；缺省表示使用默认模型"})
+			return
+		}
+		in.ModelID = *req.ModelId
+	}
 	if req.Ref != nil {
 		in.Ref = *req.Ref
 	}
 	if req.Content != nil {
 		in.Content = *req.Content
+	}
+	if req.DesignRef != nil {
+		in.DesignRef = *req.DesignRef
 	}
 	detail, err := s.Generations.CreateGeneration(c.Request.Context(), middleware.GetIdentity(c), projectID, in)
 	if err != nil {

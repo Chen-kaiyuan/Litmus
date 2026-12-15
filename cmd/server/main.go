@@ -97,7 +97,7 @@ func main() {
 		slog.Warn("AI Provider 未配置，生成功能与缺陷分析不可用（其余功能正常；系统设置-系统集成 配置后即时启用）")
 	}
 	genSvc := service.NewGenerationService(db, integrationHolders.AI, integrationHolders.FeishuFetch,
-		caseSvc, knowledgeSvc)
+		caseSvc, knowledgeSvc, integrationHolders.Figma)
 	// GitLab 双向同步（M4-3，M6 多项目映射）：出向客户端来自 settings 快照（base_url+api_token
 	// 配置即启用，项目级映射见 projects.gitlab_project_id）；入向 webhook secret 走 config
 	// gitlab 段（未配置 → webhook 一律 401，页面只读提示）——出向与入向独立启停
