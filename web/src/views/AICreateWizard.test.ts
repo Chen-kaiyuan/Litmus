@@ -247,7 +247,7 @@ describe('AI 生成向导的 PRD / Figma 组合输入', () => {
     mounted.length = 0
   })
 
-  it('PRD-only 保留文本来源并提交字符串 model_id，options 只加载一次', async () => {
+  it('PRD-only 保留文本来源并提交字符串 model_id，首次打开 options 加载一次', async () => {
     const container = await mountWizard()
     await input(container, 'prd-content', '# PRD\n结算规则')
     await click(container, 'submit-generation')
@@ -410,21 +410,85 @@ describe('AI 生成向导的 PRD / Figma 组合输入', () => {
     expect(createGeneration).not.toHaveBeenCalled()
   })
 
-  it('options 首次失败后可 inline 重试，成功后关闭重开不重复加载', async () => {
+  it('options 首次失败可重试，之后每次打开刷新并采用新默认/Figma 状态', async () => {
+    const refreshedRequest = deferred<GenerationOptions>()
     vi.mocked(getGenerationOptions)
       .mockRejectedValueOnce(new Error('temporary failure'))
-      .mockResolvedValue(generationOptions())
+      .mockResolvedValueOnce(generationOptions())
+      .mockReturnValueOnce(refreshedRequest.promise)
     const container = await mountWizard()
     expect(query(container, 'options-error').textContent).toContain('temporary failure')
 
     await click(container, 'retry-options')
     expect(getGenerationOptions).toHaveBeenCalledTimes(2)
-    expect(container.querySelector('[data-test="options-error"]')).toBeNull()
     expect(query<HTMLSelectElement>(container, 'model-selector').value).toBe('9')
+    await input(container, 'design-ref', designURL)
+    await setDialogVisible(container, false)
+    await setDialogVisible(container, true)
 
+    expect(getGenerationOptions).toHaveBeenCalledTimes(3)
+    expect(container.querySelector('[data-test="design-ref"]')).toBeNull()
+    expect(query<HTMLButtonElement>(container, 'submit-generation').disabled).toBe(true)
+    await click(container, 'submit-generation')
+    expect(createGeneration).not.toHaveBeenCalled()
+
+    refreshedRequest.resolve(generationOptions({
+      figma_mcp_enabled: false,
+      models: [{ id: '9007199254740995', model_id: 'new-model', display_name: 'New', is_default: true, vision_enabled: false }],
+    }))
+    await flush()
+    expect(container.querySelector('[data-test="design-ref"]')).toBeNull()
+    expect(query<HTMLSelectElement>(container, 'model-selector').value).toBe('9007199254740995')
+    await input(container, 'prd-content', '刷新后的 PRD')
+    await click(container, 'submit-generation')
+    expect(vi.mocked(createGeneration).mock.calls[0][1]).toMatchObject({
+      source: 'text', content: '刷新后的 PRD', model_id: '9007199254740995',
+    })
+  })
+
+  it('close/reopen 后旧 options 慢成功响应不得覆盖最新默认与 Figma 状态', async () => {
+    const oldRequest = deferred<GenerationOptions>()
+    const newRequest = deferred<GenerationOptions>()
+    vi.mocked(getGenerationOptions)
+      .mockReturnValueOnce(oldRequest.promise)
+      .mockReturnValueOnce(newRequest.promise)
+    const container = await mountWizard()
     await setDialogVisible(container, false)
     await setDialogVisible(container, true)
     expect(getGenerationOptions).toHaveBeenCalledTimes(2)
+
+    newRequest.resolve(generationOptions({
+      figma_mcp_enabled: false,
+      models: [{ id: '11', model_id: 'new-model', display_name: 'New', is_default: true, vision_enabled: false }],
+    }))
+    await flush()
+    oldRequest.resolve(generationOptions())
+    await flush()
+
+    expect(container.querySelector('[data-test="options-error"]')).toBeNull()
+    expect(container.querySelector('[data-test="design-ref"]')).toBeNull()
+    expect(query<HTMLSelectElement>(container, 'model-selector').value).toBe('11')
+  })
+
+  it('close/reopen 后旧 options 慢失败响应不得破坏最新成功状态', async () => {
+    const oldRequest = deferred<GenerationOptions>()
+    const newRequest = deferred<GenerationOptions>()
+    vi.mocked(getGenerationOptions)
+      .mockReturnValueOnce(oldRequest.promise)
+      .mockReturnValueOnce(newRequest.promise)
+    const container = await mountWizard()
+    await setDialogVisible(container, false)
+    await setDialogVisible(container, true)
+    newRequest.resolve(generationOptions({
+      models: [{ id: '12', model_id: 'latest', display_name: 'Latest', is_default: true, vision_enabled: true }],
+    }))
+    await flush()
+    oldRequest.reject(new Error('stale failure'))
+    await flush()
+
+    expect(container.querySelector('[data-test="options-error"]')).toBeNull()
+    expect(query<HTMLSelectElement>(container, 'model-selector').value).toBe('12')
+    expect(query(container, 'design-ref')).toBeTruthy()
   })
 
   it('options 重试立即清旧错误并在 loading 期间防重复请求', async () => {

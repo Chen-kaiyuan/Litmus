@@ -41,6 +41,7 @@ const textEncoder = new TextEncoder()
 let fileReadVersion = 0
 let dialogEpoch = 0
 let requestEpoch = 0
+let optionsEpoch = 0
 
 const hasPRD = computed(() => form.source === 'feishu' ? Boolean(form.ref.trim()) : Boolean(form.content.trim()))
 const hasDesign = computed(() => Boolean(options.value?.figma_mcp_enabled && form.designRef.trim()))
@@ -61,33 +62,44 @@ function resetForm(): void {
   form.fileName = ''
   form.content = ''
   form.designRef = ''
-  form.modelId = defaultModelId()
+  form.modelId = ''
   validationError.value = ''
   fileError.value = ''
 }
 
-async function loadOptions(): Promise<void> {
-  if (optionsLoading.value || options.value) return
+async function loadOptions(force = false): Promise<void> {
+  if (optionsLoading.value && !force) return
+  const request = ++optionsEpoch
   optionsLoading.value = true
+  options.value = null
+  form.modelId = ''
   optionsError.value = ''
   try {
-    options.value = await getGenerationOptions()
+    const loaded = await getGenerationOptions()
+    if (request !== optionsEpoch) return
+    options.value = loaded
     form.modelId = defaultModelId()
   } catch (err) {
-    options.value = null
+    if (request !== optionsEpoch) return
     optionsError.value = `${t('generations.wizard.optionsLoadFailed')}：${errorMessage(err)}`
   } finally {
-    optionsLoading.value = false
+    if (request === optionsEpoch) optionsLoading.value = false
   }
 }
 
 watch(visible, (open) => {
   dialogEpoch += 1
   if (open) {
+    options.value = null
+    optionsError.value = ''
     resetForm()
-    void loadOptions()
+    void loadOptions(true)
     return
   }
+  optionsEpoch += 1
+  options.value = null
+  optionsLoading.value = false
+  optionsError.value = ''
   fileReadVersion += 1
   fileReading.value = false
   submitting.value = false
@@ -259,7 +271,7 @@ async function submit(): Promise<void> {
         size="small"
         :loading="optionsLoading"
         :disabled="optionsLoading"
-        @click="loadOptions"
+        @click="loadOptions()"
       >
         {{ t('generations.wizard.retryOptions') }}
       </el-button>

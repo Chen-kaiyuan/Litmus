@@ -93,6 +93,7 @@ function generationDetail(overrides: Partial<GenerationDetail> = {}): Generation
     status: 'plan_review',
     provider_type: 'openai-chat',
     model: 'qwen3-vl-plus',
+    model_id: null,
     error: null,
     created_at: '2026-12-15T01:00:00Z',
     updated_at: '2026-12-15T01:00:00Z',
