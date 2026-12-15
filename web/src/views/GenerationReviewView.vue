@@ -237,6 +237,28 @@ const retryTarget = computed<'plan' | 'cases'>(() => (planAdoptedCount.value > 0
       </template>
     </div>
 
+    <!-- Figma 设计快照：仅展示持久化文本与元数据，不读取或渲染截图 -->
+    <section v-if="detail?.design" class="review-section design-section" data-test="generation-design">
+      <div class="section-bar">
+        <h2>{{ t('generations.review.designTitle') }}</h2>
+      </div>
+      <dl class="design-meta">
+        <div>
+          <dt>{{ t('generations.review.designRef') }}</dt>
+          <dd>
+            <a :href="detail.design.design_ref" target="_blank" rel="noopener noreferrer">
+              {{ detail.design.design_ref }}
+            </a>
+          </dd>
+        </div>
+        <div><dt>{{ t('generations.review.fileKey') }}</dt><dd>{{ detail.design.file_key }}</dd></div>
+        <div><dt>{{ t('generations.review.nodeId') }}</dt><dd>{{ detail.design.node_id }}</dd></div>
+        <div><dt>{{ t('generations.review.mime') }}</dt><dd>{{ detail.design.mime }}</dd></div>
+      </dl>
+      <h3 class="design-content-title">{{ t('generations.review.designContent') }}</h3>
+      <pre class="design-content" data-test="design-content">{{ detail.design.content }}</pre>
+    </section>
+
     <!-- 计划审阅 -->
     <section v-if="status === 'plan_review'" class="review-section">
       <div class="section-bar">
@@ -448,6 +470,52 @@ const retryTarget = computed<'plan' | 'cases'>(() => (planAdoptedCount.value > 0
   background: #fff;
   border: 1px solid #e5e6eb;
   border-radius: 6px;
+}
+
+.design-section {
+  margin-bottom: 16px;
+}
+
+.design-meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px 20px;
+  margin: 0;
+}
+
+.design-meta div {
+  min-width: 0;
+}
+
+.design-meta dt {
+  margin-bottom: 2px;
+  font-size: 12px;
+  color: #86909c;
+}
+
+.design-meta dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  color: #4e5969;
+}
+
+.design-content-title {
+  margin: 16px 0 8px;
+  font-size: 13px;
+}
+
+.design-content {
+  margin: 0;
+  padding: 12px;
+  border-radius: 4px;
+  background: #f7f8fa;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #1d2129;
 }
 
 .section-bar {

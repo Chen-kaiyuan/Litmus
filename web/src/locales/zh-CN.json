@@ -231,7 +231,8 @@
     "source": {
       "text": "粘贴文本",
       "upload": "文件上传",
-      "feishu": "飞书文档"
+      "feishu": "飞书文档",
+      "none": "无 PRD（仅设计稿）"
     },
     "status": {
       "draft": "草稿",
@@ -261,6 +262,16 @@
       "sourceText": "粘贴文本",
       "sourceUpload": "上传文件",
       "sourceFeishu": "飞书链接",
+      "modelLabel": "AI 模型",
+      "modelPlaceholder": "选择启用模型，缺省使用默认模型",
+      "modelRequired": "使用设计稿时请选择支持视觉能力的模型",
+      "noVisionModel": "没有已启用且支持视觉能力的模型，无法使用 Figma 设计稿",
+      "optionsLoadFailed": "生成选项加载失败",
+      "inputRequired": "请至少填写 PRD 内容、飞书文档链接或 Figma 设计稿链接",
+      "designLabel": "Figma 设计稿（可选）",
+      "designPlaceholder": "粘贴完整 Figma design 画框或组件链接",
+      "designHint": "仅支持 Figma design 画框/组件链接，URL 必须包含有效 node-id",
+      "designInvalid": "请输入包含有效 node-id 的完整 Figma design 画框或组件链接",
       "contentLabel": "PRD 内容",
       "contentPlaceholder": "粘贴 PRD 全文（快照上限 200KB）",
       "contentRequired": "请输入 PRD 内容",
@@ -283,6 +294,12 @@
     },
     "review": {
       "backToCases": "返回用例库",
+      "designTitle": "Figma 设计稿",
+      "designRef": "设计链接",
+      "fileKey": "File Key",
+      "nodeId": "Node ID",
+      "mime": "MIME 类型",
+      "designContent": "设计上下文",
       "planTitle": "测试计划审阅",
       "planHint": "采纳需要纳入用例生成范围的计划行（至少 1 条），随后生成用例草稿；已勾选行可改主意",
       "undecided": "未处理",
