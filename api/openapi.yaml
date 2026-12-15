@@ -7531,6 +7531,7 @@ components:
           type: string
         base_url:
           type: string
+          description: 必须是带 Host 的绝对 http/https URL（允许路径）；创建、更新及连接测试前校验
         api_key:
           type: string
         temperature:
@@ -7552,6 +7553,7 @@ components:
           type: string
         base_url:
           type: string
+          description: 必须是带 Host 的绝对 http/https URL（允许路径）；创建、更新及连接测试前校验
         api_key:
           type: string
         temperature:
@@ -7573,6 +7575,7 @@ components:
           type: string
         base_url:
           type: string
+          description: 必须是带 Host 的绝对 http/https URL（允许路径）；连接测试发起上游请求前校验
         api_key:
           type: string
           description: 候选测试必填；已保存模型测试可留空复用原密钥
@@ -7760,7 +7763,7 @@ components:
             url:
               type: string
               maxLength: 512
-              description: 新 Figma MCP URL（传空串清空；缺省不改）
+              description: 新 Figma MCP URL（trim 后必须是带 Host 的绝对 http/https URL；传空串清空，缺省不改，非法值 400 且不落库）
             access_token:
               type: string
               nullable: true

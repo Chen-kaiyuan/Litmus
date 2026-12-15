@@ -514,6 +514,64 @@ func TestFigmaSettingsEncryptMaskAndRebuild(t *testing.T) {
 	}
 }
 
+func TestFigmaSettingsRejectInvalidURLWithoutChanges(t *testing.T) {
+	admin, db := newSettingsDB(t)
+	actor := &Identity{UserID: admin.ID, IsAdmin: true}
+	holders := NewIntegrationHolders()
+	s := NewSettingsService(db, testSettingsKey(), config.Default(), holders)
+	const originalURL = "http://figma.example.com/mcp"
+	const originalToken = "figma-secret-token"
+	var initial IntegrationsPatch
+	initial.Figma.URL = ptr(originalURL)
+	initial.Figma.AccessToken = ptr(originalToken)
+	if _, err := s.UpdateIntegrations(actor, initial); err != nil {
+		t.Fatal(err)
+	}
+	originalHolder := holders.Figma.Get()
+
+	for _, invalidURL := range []string{"://bad", "figma.example.com/mcp", "ftp://figma.example.com/mcp", "http:///missing-host"} {
+		var patch IntegrationsPatch
+		patch.Figma.URL = ptr(invalidURL)
+		patch.Figma.AccessToken = ptr("replacement-must-not-be-saved")
+		if _, err := s.UpdateIntegrations(actor, patch); !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("URL %q err=%v, want ErrInvalidArgument", invalidURL, err)
+		}
+		snap, err := s.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap.Figma.URL != originalURL || snap.Figma.AccessToken != originalToken || holders.Figma.Get() != originalHolder {
+			t.Fatalf("URL %q 非法更新改变了配置或 Holder: %+v", invalidURL, snap.Figma)
+		}
+	}
+
+	// 合法绝对 URL 先 trim 再落库。
+	var trimmed IntegrationsPatch
+	trimmed.Figma.URL = ptr("  https://figma.example.com/new/mcp  ")
+	if _, err := s.UpdateIntegrations(actor, trimmed); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := s.Snapshot()
+	if err != nil || snap.Figma.URL != "https://figma.example.com/new/mcp" || !snap.Figma.Enabled {
+		t.Fatalf("合法 URL 未 trim 或启用: %+v err=%v", snap.Figma, err)
+	}
+
+	// 历史直写配置可能非法，Snapshot/Rebuild 必须将其视为禁用。
+	if err := s.Set(actor, SettingFigmaMCPURL, "ftp://figma.example.com/mcp", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Rebuild(); err != nil {
+		t.Fatal(err)
+	}
+	snap, err = s.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Figma.Enabled || holders.Figma.Get() != nil {
+		t.Fatalf("历史非法 URL 不应启用或创建 Holder: %+v", snap.Figma)
+	}
+}
+
 func TestGenerationOptionsOnlyExposeEnabledSafeModels(t *testing.T) {
 	holders := NewIntegrationHolders()
 	holders.AI.Set(AIRuntime{

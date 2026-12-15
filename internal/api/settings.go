@@ -77,11 +77,10 @@ func (s *Server) UpdateIntegrations(c *gin.Context) {
 		return
 	}
 	patch := integrationsPatchOf(&req)
-	figmaTokenProvided := req.FigmaMcp != nil && req.FigmaMcp.AccessToken.IsSpecified()
 	if patch.AI.BaseURL == nil && patch.AI.Model == nil && patch.AI.APIKey == nil &&
 		patch.Feishu.AppID == nil && patch.Feishu.AppSecret == nil &&
 		patch.Gitlab.BaseURL == nil && patch.Gitlab.APIToken == nil &&
-		patch.Figma.URL == nil && patch.Figma.AccessToken == nil && !figmaTokenProvided {
+		patch.Figma.URL == nil && patch.Figma.AccessToken == nil {
 		c.JSON(http.StatusBadRequest, Error{Message: "至少提供 ai / feishu / gitlab / figma_mcp 之一的配置字段"})
 		return
 	}

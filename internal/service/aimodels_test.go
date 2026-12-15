@@ -232,6 +232,8 @@ func TestAIModelInputValidation(t *testing.T) {
 		{name: "协议", mutate: func(in *AIModelInput) { in.APIFormat = "unknown" }},
 		{name: "模型 ID", mutate: func(in *AIModelInput) { in.ModelID = " " }},
 		{name: "Base URL", mutate: func(in *AIModelInput) { in.BaseURL = "" }},
+		{name: "Base URL 畸形", mutate: func(in *AIModelInput) { in.BaseURL = "://bad" }},
+		{name: "Base URL 非 HTTP", mutate: func(in *AIModelInput) { in.BaseURL = "ftp://ai.example.com/v1" }},
 		{name: "初始 API Key", mutate: func(in *AIModelInput) { in.APIKey = "" }},
 		{name: "温度过小", mutate: func(in *AIModelInput) { in.Temperature = -0.1 }},
 		{name: "温度过高", mutate: func(in *AIModelInput) { in.Temperature = 2.1 }},

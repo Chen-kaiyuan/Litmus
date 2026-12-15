@@ -120,6 +120,42 @@ func TestAIModelAPICRDAndMaskedSecrets(t *testing.T) {
 	}
 }
 
+func TestAIModelAPIRejectsInvalidBaseURLsWithoutPersistence(t *testing.T) {
+	engine, _, admin, _ := aiModelsAPIFixture(t)
+	upstream := newAIModelUpstream(t, "sk-model-secret", http.StatusOK)
+	defer upstream.Close()
+	created := createAIModelAs(t, engine, admin, upstream, "原模型", true)
+	id := created["id"].(string)
+
+	for _, invalidURL := range []string{"://bad", "ftp://ai.example.com/v1"} {
+		createBody := fmt.Sprintf(`{"api_format":"openai-chat","model_id":"invalid","display_name":"不应创建","base_url":%q,"api_key":"sk-model-secret","temperature":0.2,"vision_enabled":false,"enabled":true}`, invalidURL)
+		if w := doJSON(t, engine, http.MethodPost, "/api/v1/ai-models", createBody, cookieHeader(admin)); w.Code != http.StatusBadRequest {
+			t.Fatalf("Create URL %q 状态=%d body=%s", invalidURL, w.Code, w.Body.String())
+		}
+		updateBody := fmt.Sprintf(`{"display_name":"不应更新","base_url":%q}`, invalidURL)
+		if w := doJSON(t, engine, http.MethodPatch, "/api/v1/ai-models/"+id, updateBody, cookieHeader(admin)); w.Code != http.StatusBadRequest {
+			t.Fatalf("Update URL %q 状态=%d body=%s", invalidURL, w.Code, w.Body.String())
+		}
+		candidateBody := fmt.Sprintf(`{"api_format":"openai-chat","model_id":"candidate","base_url":%q,"api_key":"sk-model-secret","temperature":0.2}`, invalidURL)
+		if w := doJSON(t, engine, http.MethodPost, "/api/v1/ai-models/test", candidateBody, cookieHeader(admin)); w.Code != http.StatusBadRequest {
+			t.Fatalf("候选 Test URL %q 状态=%d body=%s", invalidURL, w.Code, w.Body.String())
+		}
+		savedBody := fmt.Sprintf(`{"api_format":"openai-chat","model_id":"原模型-id","base_url":%q,"api_key":"","temperature":0.2}`, invalidURL)
+		if w := doJSON(t, engine, http.MethodPost, "/api/v1/ai-models/"+id+"/test", savedBody, cookieHeader(admin)); w.Code != http.StatusBadRequest {
+			t.Fatalf("已保存 Test URL %q 状态=%d body=%s", invalidURL, w.Code, w.Body.String())
+		}
+
+		w := doJSON(t, engine, http.MethodGet, "/api/v1/ai-models", "", cookieHeader(admin))
+		var models []AIModelInfo
+		if err := json.Unmarshal(w.Body.Bytes(), &models); err != nil {
+			t.Fatal(err)
+		}
+		if len(models) != 1 || models[0].DisplayName != "原模型" || models[0].BaseUrl != upstream.URL+"/v1" {
+			t.Fatalf("URL %q 失败后模型表发生变化: %+v", invalidURL, models)
+		}
+	}
+}
+
 func TestAIModelAPIConnectionTests(t *testing.T) {
 	engine, _, admin, normal := aiModelsAPIFixture(t)
 	upstream := newAIModelUpstream(t, "sk-model-secret", http.StatusOK)
@@ -256,8 +292,15 @@ func TestFigmaSettingsAndConnectionAPI(t *testing.T) {
 		t.Fatalf("Figma PATCH 脱敏异常: %s", w.Body.String())
 	}
 	w = patchIntegrationsAs(t, engine, admin, `{"figma_mcp":{"access_token":""}}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("仅空 Token 应视为空 patch: status=%d body=%s", w.Code, w.Body.String())
+	}
+	if got := getIntegrationsAs(t, engine, admin); !strings.Contains(got.Body.String(), "figm****oken") {
+		t.Fatalf("空 Token patch 不应清空原 Token: %s", got.Body.String())
+	}
+	w = patchIntegrationsAs(t, engine, admin, fmt.Sprintf(`{"figma_mcp":{"url":%q,"access_token":""}}`, savedServer.URL+"/updated"))
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "figm****oken") {
-		t.Fatalf("空 Token 不应清空: %s", w.Body.String())
+		t.Fatalf("有效 URL 更新时空 Token 应保留: status=%d body=%s", w.Code, w.Body.String())
 	}
 
 	if w := doJSON(t, engine, http.MethodPost, "/api/v1/integrations/figma_mcp/test", `{}`, cookieHeader(normal)); w.Code != http.StatusForbidden {

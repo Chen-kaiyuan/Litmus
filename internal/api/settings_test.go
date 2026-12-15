@@ -198,6 +198,26 @@ func TestUpdateIntegrationsGuard(t *testing.T) {
 	}
 }
 
+func TestFigmaIntegrationRejectsInvalidURLWithoutChanges(t *testing.T) {
+	engine, holders, admin, _ := integrationsAPIFixture(t)
+	const originalURL = "http://figma.example.com/mcp"
+	w := patchIntegrationsAs(t, engine, admin, `{"figma_mcp":{"url":"`+originalURL+`","access_token":"figma-secret-token"}}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("初始化 Figma 状态=%d body=%s", w.Code, w.Body.String())
+	}
+	before := getIntegrationsAs(t, engine, admin).Body.String()
+	originalHolder := holders.Figma.Get()
+
+	w = patchIntegrationsAs(t, engine, admin, `{"figma_mcp":{"url":"ftp://figma.example.com/mcp","access_token":"replacement-must-not-be-saved"}}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("非法 Figma URL 状态=%d body=%s", w.Code, w.Body.String())
+	}
+	after := getIntegrationsAs(t, engine, admin).Body.String()
+	if after != before || holders.Figma.Get() != originalHolder {
+		t.Fatalf("非法 PATCH 改变配置或 Holder:\nbefore=%s\nafter=%s", before, after)
+	}
+}
+
 func TestFigmaIntegrationDefaults(t *testing.T) {
 	engine, holders, admin, _ := integrationsAPIFixture(t)
 	w := getIntegrationsAs(t, engine, admin)

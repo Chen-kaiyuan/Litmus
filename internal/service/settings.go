@@ -465,8 +465,25 @@ func (s *SettingsService) Snapshot() (IntegrationsSnapshot, error) {
 	snap.AI.Enabled = aiConfigComplete(s.cfg.AI.Type, snap.AI.BaseURL, snap.AI.APIKey, snap.AI.Model)
 	snap.Feishu.Enabled = snap.Feishu.AppID != "" && snap.Feishu.AppKey != ""
 	snap.Gitlab.Enabled = snap.Gitlab.BaseURL != "" && snap.Gitlab.APIToken != ""
-	snap.Figma.Enabled = strings.TrimSpace(snap.Figma.URL) != ""
+	figmaURL, figmaURLErr := normalizeFigmaMCPURL(snap.Figma.URL)
+	snap.Figma.Enabled = figmaURLErr == nil && figmaURL != ""
+	if figmaURLErr == nil {
+		snap.Figma.URL = figmaURL
+	}
 	return snap, nil
+}
+
+// normalizeFigmaMCPURL 统一保存、连接测试与可用性判断的绝对 HTTP(S) URL 规则。
+func normalizeFigmaMCPURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || !parsed.IsAbs() || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return "", fmt.Errorf("%w: Figma MCP URL 必须是带 Host 的绝对 http/https URL", ErrInvalidArgument)
+	}
+	return raw, nil
 }
 
 // aiConfigComplete AI 集成可用性判定：type=mock 即可用（连接参数仅落库展示）；
@@ -552,9 +569,9 @@ func (s *SettingsService) TestFigmaMCP(actor *Identity, candidateURL, candidateT
 	if strings.TrimSpace(candidateURL) == "" {
 		return fmt.Errorf("%w: Figma MCP URL 不能为空", ErrInvalidArgument)
 	}
-	parsedURL, parseErr := url.Parse(candidateURL)
-	if parseErr != nil || parsedURL.Host == "" || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
-		return fmt.Errorf("%w: Figma MCP URL 非法", ErrInvalidArgument)
+	candidateURL, err = normalizeFigmaMCPURL(candidateURL)
+	if err != nil {
+		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -649,7 +666,11 @@ func (s *SettingsService) UpdateIntegrations(id *Identity, patch IntegrationsPat
 	}
 	figmaURL, figmaToken := snap.Figma.URL, snap.Figma.AccessToken
 	if patch.Figma.URL != nil {
-		figmaURL = *patch.Figma.URL
+		var err error
+		figmaURL, err = normalizeFigmaMCPURL(*patch.Figma.URL)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if patch.Figma.AccessToken != nil {
 		figmaToken = *patch.Figma.AccessToken
