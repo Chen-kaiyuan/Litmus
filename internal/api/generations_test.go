@@ -1,0 +1,579 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+
+	"github.com/Chen-kaiyuan/Litmus/internal/ai"
+	"github.com/Chen-kaiyuan/Litmus/internal/service"
+	"github.com/Chen-kaiyuan/Litmus/internal/store"
+)
+
+// M2-3 接口级测试（Mock Provider 全链路，验收核心）：
+//   - 发起 → 计划行落库（prompt 断言含 PRD 文本，围栏 JSON 宽松解析）
+//   - 勾选计划行 → generate-cases → 草稿落库（prompt 断言含计划行与模块样本用例——最小 RAG）
+//   - 采纳草稿 → 正式用例创建（编号 TC-00x + v1 版本快照）→ adopted_case_id 回填
+//   - 全部草稿决策完毕 → 会话 adopted；regenerate plan 废弃旧产物重新生成
+//   - Provider 错误注入 → 会话 failed + error 落库（regenerate 重试恢复）
+//   - 权限矩阵：developer 发起 403 / 非成员 404 / 缺 scope PAT 403 / viewer 读 200
+//   - 飞书来源：未配置凭据 400 / 拉取失败 502 / 拉取成功落快照
+
+// 测试用 Mock 响应（计划带 ```json 围栏 + 前后杂散文本，覆盖宽松解析；用例为纯净 JSON）。
+const (
+	testPlanFenced = "好的，以下是测试计划：\n```json\n" +
+		`[{"module_name":"登录","scope":"覆盖登录表单校验与账号锁定","priority":"P0","notes":"锁定阈值对齐安全策略"},` +
+		`{"module_name":"支付","scope":"覆盖支付下单与退款","priority":"P1","notes":"关注金额边界"}]` +
+		"\n```\n请查收。"
+	testCasesJSON = `[{"plan_item_id":1,"title":"输错密码三次后账号锁定","precondition":"已注册账号且未锁定","priority":"P0",` +
+		`"steps":[{"no":1,"step":"连续三次输入错误密码","expected":"账号锁定 15 分钟并提示"}],"tags":["登录","安全"]},` +
+		`{"plan_item_id":1,"title":"正确密码登录成功","precondition":"已注册账号","priority":"P1",` +
+		`"steps":[{"step":"输入正确用户名密码","expected":"登录成功跳转首页"}],"tags":["登录"]}]`
+	testPRD = "Litmus 测试 PRD：一、登录模块支持账号密码登录，连续输错三次锁定 15 分钟。二、支付模块支持下单与退款。"
+)
+
+// genFixture 生成链路测试夹具：注入 Mock 响应/错误与飞书拉取桩的项目环境。
+func genFixture(t *testing.T, responses []string, errs []error, fetch service.FeishuFetcher) (
+	engine *gin.Engine, db *gorm.DB, mock *ai.Mock, pm, tster, dev, viewer,
+	outsider *http.Cookie, project ProjectInfo) {
+	t.Helper()
+	engine, db, mock = newGenerationServer(t, responses, errs, fetch)
+	admin := loginAdmin(t, engine)
+	createUserAs(t, engine, admin, "gpm", "生成项目经理")
+	createUserAs(t, engine, admin, "gtst", "生成测试工程师")
+	createUserAs(t, engine, admin, "gdev", "生成开发")
+	createUserAs(t, engine, admin, "gvw", "生成只读")
+	createUserAs(t, engine, admin, "gout", "生成局外人")
+
+	pm = login(t, engine, "gpm", userPassword)
+	tster = login(t, engine, "gtst", userPassword)
+	dev = login(t, engine, "gdev", userPassword)
+	viewer = login(t, engine, "gvw", userPassword)
+	outsider = login(t, engine, "gout", userPassword)
+
+	project = createProjectAs(t, engine, admin, "生成会话项目")
+	return
+}
+
+// startGeneration 发起 text 来源的生成会话并断言 201。
+func startGeneration(t *testing.T, engine *gin.Engine, who *http.Cookie, projectID store.ID, prd string) GenerationDetail {
+	t.Helper()
+	w := doJSON(t, engine, http.MethodPost, "/api/v1/projects/"+projectID.String()+"/generations",
+		fmt.Sprintf(`{"source":"text","content":%q}`, prd), cookieHeader(who))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("发起生成状态码 = %d, 期望 201, 响应 %s", w.Code, w.Body.String())
+	}
+	var d GenerationDetail
+	if err := json.Unmarshal(w.Body.Bytes(), &d); err != nil {
+		t.Fatalf("解析生成会话响应失败: %v, 响应 %s", err, w.Body.String())
+	}
+	return d
+}
+
+// patchPlanItem 勾选计划行并断言 200。
+func patchPlanItem(t *testing.T, engine *gin.Engine, who *http.Cookie, sessionID store.ID, itemID store.ID, adopted bool) PlanItemInfo {
+	t.Helper()
+	w := doJSON(t, engine, http.MethodPatch,
+		"/api/v1/generations/"+sessionID.String()+"/plan-items/"+itemID.String(),
+		fmt.Sprintf(`{"adopted":%t}`, adopted), cookieHeader(who))
+	if w.Code != http.StatusOK {
+		t.Fatalf("勾选计划行状态码 = %d, 期望 200, 响应 %s", w.Code, w.Body.String())
+	}
+	var item PlanItemInfo
+	if err := json.Unmarshal(w.Body.Bytes(), &item); err != nil {
+		t.Fatalf("解析计划行响应失败: %v, 响应 %s", err, w.Body.String())
+	}
+	return item
+}
+
+// getGenerationDetail 拉取会话详情并断言 200。
+func getGenerationDetail(t *testing.T, engine *gin.Engine, who *http.Cookie, sessionID store.ID) GenerationDetail {
+	t.Helper()
+	w := doJSON(t, engine, http.MethodGet, "/api/v1/generations/"+sessionID.String(), "", cookieHeader(who))
+	if w.Code != http.StatusOK {
+		t.Fatalf("会话详情状态码 = %d, 期望 200, 响应 %s", w.Code, w.Body.String())
+	}
+	var d GenerationDetail
+	if err := json.Unmarshal(w.Body.Bytes(), &d); err != nil {
+		t.Fatalf("解析会话详情失败: %v, 响应 %s", err, w.Body.String())
+	}
+	return d
+}
+
+// TestGenerationFullFlow Mock 全链路（验收核心）：发起 → 计划围栏 JSON 宽松解析落库 →
+// prompt 断言（PRD 文本 / 计划行 / 模块样本用例）→ 勾选 → 草稿 → 采纳建正式用例
+// （P01-TC-002 + v1 快照 + adopted_case_id 回填）→ 拒绝 → 会话 adopted →
+// regenerate plan 废弃旧产物重新生成 → 决策不可逆 409 → 状态守卫 409。
+func TestGenerationFullFlow(t *testing.T) {
+	engine, db, mock, _, tster, _, viewer, _, project := genFixture(t,
+		[]string{testPlanFenced, testCasesJSON}, nil, nil)
+
+	// 风格对齐样本：登录模块下 tester 建 1 条既有用例（编号 P01-TC-001）
+	loginMod := createModuleAs(t, engine, tster, project.Id, "登录", nil)
+	sample := createCaseAs(t, engine, tster, project.Id, loginMod.Id, "样本-密码错误提示")
+	if sample.CaseNo != "P01-TC-001" {
+		t.Fatalf("样本用例编号 = %q, 期望 P01-TC-001", sample.CaseNo)
+	}
+
+	// 1. 发起生成（text 来源）→ plan_review + 计划行落库（围栏 JSON 宽松解析）
+	detail := startGeneration(t, engine, tster, project.Id, testPRD)
+	if detail.Status != GenerationStatusPlanReview {
+		t.Fatalf("发起后状态 = %q, 期望 plan_review, error %v", detail.Status, detail.Error)
+	}
+	if detail.ProviderType != "mock" || detail.Model != "mock" {
+		t.Fatalf("provider_type/model = %q/%q, 期望 mock/mock", detail.ProviderType, detail.Model)
+	}
+	if len(detail.PlanItems) != 2 {
+		t.Fatalf("计划行数量 = %d, 期望 2（宽松解析应剥围栏）, 响应字段: %+v", len(detail.PlanItems), detail.PlanItems)
+	}
+	if detail.PlanItems[0].ModuleName != "登录" || detail.PlanItems[0].Priority != CasePriorityP0 ||
+		detail.PlanItems[0].Adopted != nil {
+		t.Fatalf("计划行字段异常: %+v", detail.PlanItems[0])
+	}
+	assertIDString(t, mustBody(t, engine, tster, http.MethodGet,
+		"/api/v1/generations/"+detail.Id.String(), ""), "id")
+	assertIDString(t, mustBody(t, engine, tster, http.MethodGet,
+		"/api/v1/generations/"+detail.Id.String(), ""), "project_id")
+
+	// prompt 断言：发给 Provider 的消息包含 PRD 全文
+	calls := mock.Calls()
+	if len(calls) != 1 {
+		t.Fatalf("Provider 调用次数 = %d, 期望 1", len(calls))
+	}
+	if !messagesContain(calls[0], testPRD) {
+		t.Fatalf("计划 prompt 未包含 PRD 文本: %+v", calls[0])
+	}
+
+	// 2. 未勾选时 generate-cases → 400（没有已采纳的计划行）
+	w := doJSON(t, engine, http.MethodPost, "/api/v1/generations/"+detail.Id.String()+"/generate-cases", "", cookieHeader(tster))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("未勾选生成用例状态码 = %d, 期望 400, 响应 %s", w.Code, w.Body.String())
+	}
+
+	// 3. 部分采纳计划行：item1 采纳、item2 拒绝
+	item1 := patchPlanItem(t, engine, tster, detail.Id, detail.PlanItems[0].Id, true)
+	if item1.Adopted == nil || !*item1.Adopted {
+		t.Fatalf("勾选后 adopted 异常: %+v", item1)
+	}
+	patchPlanItem(t, engine, tster, detail.Id, detail.PlanItems[1].Id, false)
+
+	// 4. generate-cases → 草稿落库（prompt 断言：计划行 + 模块样本用例）
+	w = doJSON(t, engine, http.MethodPost, "/api/v1/generations/"+detail.Id.String()+"/generate-cases", "", cookieHeader(tster))
+	if w.Code != http.StatusOK {
+		t.Fatalf("生成用例状态码 = %d, 期望 200, 响应 %s", w.Code, w.Body.String())
+	}
+	var genDetail GenerationDetail
+	if err := json.Unmarshal(w.Body.Bytes(), &genDetail); err != nil {
+		t.Fatalf("解析生成用例响应失败: %v, 响应 %s", err, w.Body.String())
+	}
+	if genDetail.Status != GenerationStatusCasesReview {
+		t.Fatalf("生成用例后状态 = %q, 期望 cases_review, error %v", genDetail.Status, genDetail.Error)
+	}
+	if len(genDetail.CaseDrafts) != 2 {
+		t.Fatalf("草稿数量 = %d, 期望 2", len(genDetail.CaseDrafts))
+	}
+	if genDetail.CaseDrafts[0].PlanItemId != detail.PlanItems[0].Id {
+		t.Fatalf("草稿关联计划行异常: 期望 %s, 实际 %s", detail.PlanItems[0].Id, genDetail.CaseDrafts[0].PlanItemId)
+	}
+	if genDetail.CaseDrafts[0].Title != "输错密码三次后账号锁定" || len(genDetail.CaseDrafts[0].Steps) != 1 {
+		t.Fatalf("草稿字段异常: %+v", genDetail.CaseDrafts[0])
+	}
+	calls = mock.Calls()
+	if len(calls) != 2 {
+		t.Fatalf("Provider 调用次数 = %d, 期望 2", len(calls))
+	}
+	if !messagesContain(calls[1], "登录") || !messagesContain(calls[1], "覆盖登录表单校验与账号锁定") {
+		t.Fatalf("用例 prompt 未包含计划行内容: %+v", calls[1])
+	}
+	if !messagesContain(calls[1], "样本-密码错误提示") {
+		t.Fatalf("用例 prompt 未包含模块样本用例（风格对齐）: %+v", calls[1])
+	}
+
+	// 采纳缺 module_id → 400
+	w = doJSON(t, engine, http.MethodPatch,
+		"/api/v1/generations/"+detail.Id.String()+"/case-drafts/"+genDetail.CaseDrafts[0].Id.String(),
+		`{"adopted":true}`, cookieHeader(tster))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("采纳缺 module_id 状态码 = %d, 期望 400, 响应 %s", w.Code, w.Body.String())
+	}
+
+	// 5. 采纳草稿 → 正式用例创建（P01-TC-002 + v1 快照）→ adopted_case_id 回填
+	w = doJSON(t, engine, http.MethodPatch,
+		"/api/v1/generations/"+detail.Id.String()+"/case-drafts/"+genDetail.CaseDrafts[0].Id.String(),
+		fmt.Sprintf(`{"adopted":true,"module_id":"%s"}`, loginMod.Id), cookieHeader(tster))
+	if w.Code != http.StatusOK {
+		t.Fatalf("采纳草稿状态码 = %d, 期望 200, 响应 %s", w.Code, w.Body.String())
+	}
+	var adopted CaseDraftInfo
+	if err := json.Unmarshal(w.Body.Bytes(), &adopted); err != nil {
+		t.Fatalf("解析采纳草稿响应失败: %v, 响应 %s", err, w.Body.String())
+	}
+	if adopted.Adopted == nil || !*adopted.Adopted || adopted.AdoptedCaseId == nil || adopted.CaseNo == nil {
+		t.Fatalf("采纳草稿回填异常: %+v", adopted)
+	}
+	if *adopted.CaseNo != "P01-TC-002" {
+		t.Fatalf("采纳创建的用例编号 = %q, 期望 P01-TC-002", *adopted.CaseNo)
+	}
+
+	// 用例库确认新用例（编号 + version=1 + v1 版本快照存在）
+	w = doJSON(t, engine, http.MethodGet, "/api/v1/cases/"+adopted.AdoptedCaseId.String(), "", cookieHeader(tster))
+	if w.Code != http.StatusOK {
+		t.Fatalf("查询采纳创建的用例状态码 = %d, 期望 200, 响应 %s", w.Code, w.Body.String())
+	}
+	var tc CaseInfo
+	if err := json.Unmarshal(w.Body.Bytes(), &tc); err != nil {
+		t.Fatalf("解析用例详情失败: %v, 响应 %s", err, w.Body.String())
+	}
+	if tc.CaseNo != "P01-TC-002" || tc.Version != 1 || tc.ModuleId != loginMod.Id ||
+		tc.Title != "输错密码三次后账号锁定" || len(tc.Steps) != 1 {
+		t.Fatalf("采纳创建的用例字段异常: %+v", tc)
+	}
+	w = doJSON(t, engine, http.MethodGet, "/api/v1/cases/"+adopted.AdoptedCaseId.String()+"/versions", "", cookieHeader(tster))
+	if w.Code != http.StatusOK {
+		t.Fatalf("版本列表状态码 = %d, 期望 200, 响应 %s", w.Code, w.Body.String())
+	}
+	var versions []CaseVersionInfo
+	if err := json.Unmarshal(w.Body.Bytes(), &versions); err != nil {
+		t.Fatalf("解析版本列表失败: %v", err)
+	}
+	if len(versions) != 1 || versions[0].Version != 1 {
+		t.Fatalf("版本链异常（期望存在 v1 快照）: %+v", versions)
+	}
+
+	// 6. 决策不可逆：重复处理已采纳草稿 → 409
+	w = doJSON(t, engine, http.MethodPatch,
+		"/api/v1/generations/"+detail.Id.String()+"/case-drafts/"+genDetail.CaseDrafts[0].Id.String(),
+		`{"adopted":false}`, cookieHeader(tster))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("重复处理草稿状态码 = %d, 期望 409, 响应 %s", w.Code, w.Body.String())
+	}
+	// cases_review 下再次 generate-cases → 409（状态守卫）
+	w = doJSON(t, engine, http.MethodPost, "/api/v1/generations/"+detail.Id.String()+"/generate-cases", "", cookieHeader(tster))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("cases_review 重复生成用例状态码 = %d, 期望 409, 响应 %s", w.Code, w.Body.String())
+	}
+
+	// 7. regenerate plan → 旧计划行与草稿废弃、新计划行生成（status 回 plan_review）
+	w = doJSON(t, engine, http.MethodPost, "/api/v1/generations/"+detail.Id.String()+"/regenerate",
+		`{"target":"plan"}`, cookieHeader(tster))
+	if w.Code != http.StatusOK {
+		t.Fatalf("重生成计划状态码 = %d, 期望 200, 响应 %s", w.Code, w.Body.String())
+	}
+	var regen GenerationDetail
+	if err := json.Unmarshal(w.Body.Bytes(), &regen); err != nil {
+		t.Fatalf("解析重生成响应失败: %v, 响应 %s", err, w.Body.String())
+	}
+	if regen.Status != GenerationStatusPlanReview {
+		t.Fatalf("重生成计划后状态 = %q, 期望 plan_review, error %v", regen.Status, regen.Error)
+	}
+	if len(regen.PlanItems) != 2 || len(regen.CaseDrafts) != 0 {
+		t.Fatalf("重生成计划后计划行/草稿数量异常: %d/%d", len(regen.PlanItems), len(regen.CaseDrafts))
+	}
+	for _, old := range detail.PlanItems {
+		for _, fresh := range regen.PlanItems {
+			if old.Id == fresh.Id {
+				t.Fatalf("旧计划行 %s 未被废弃清除", old.Id)
+			}
+		}
+	}
+
+	// 8. 全部草稿决策完毕 → 会话 adopted
+	patchPlanItem(t, engine, tster, detail.Id, regen.PlanItems[0].Id, true)
+	w = doJSON(t, engine, http.MethodPost, "/api/v1/generations/"+detail.Id.String()+"/generate-cases", "", cookieHeader(tster))
+	if w.Code != http.StatusOK {
+		t.Fatalf("二次生成用例状态码 = %d, 期望 200, 响应 %s", w.Code, w.Body.String())
+	}
+	var second GenerationDetail
+	_ = json.Unmarshal(w.Body.Bytes(), &second)
+	w = doJSON(t, engine, http.MethodPatch,
+		"/api/v1/generations/"+detail.Id.String()+"/case-drafts/"+second.CaseDrafts[0].Id.String(),
+		fmt.Sprintf(`{"adopted":true,"module_id":"%s"}`, loginMod.Id), cookieHeader(tster))
+	if w.Code != http.StatusOK {
+		t.Fatalf("二次采纳状态码 = %d, 期望 200, 响应 %s", w.Code, w.Body.String())
+	}
+	w = doJSON(t, engine, http.MethodPatch,
+		"/api/v1/generations/"+detail.Id.String()+"/case-drafts/"+second.CaseDrafts[1].Id.String(),
+		`{"adopted":false}`, cookieHeader(tster))
+	if w.Code != http.StatusOK {
+		t.Fatalf("二次拒绝状态码 = %d, 期望 200, 响应 %s", w.Code, w.Body.String())
+	}
+	final := getGenerationDetail(t, engine, tster, detail.Id)
+	if final.Status != GenerationStatusAdopted {
+		t.Fatalf("全部决策后状态 = %q, 期望 adopted", final.Status)
+	}
+
+	// adopted 归档后：regenerate / 勾选 / 处理草稿均 409
+	w = doJSON(t, engine, http.MethodPost, "/api/v1/generations/"+detail.Id.String()+"/regenerate",
+		`{"target":"plan"}`, cookieHeader(tster))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("归档后重生成状态码 = %d, 期望 409, 响应 %s", w.Code, w.Body.String())
+	}
+	w = doJSON(t, engine, http.MethodPatch,
+		"/api/v1/generations/"+detail.Id.String()+"/plan-items/"+final.PlanItems[0].Id.String(),
+		`{"adopted":true}`, cookieHeader(tster))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("归档后勾选计划行状态码 = %d, 期望 409, 响应 %s", w.Code, w.Body.String())
+	}
+
+	// 审计留痕：生成会话关键动作均入 audit_logs
+	for _, action := range []string{"generation.create", "plan_item.update", "cases.generate", "draft.adopt", "draft.reject", "generation.regenerate_plan"} {
+		var count int64
+		db.Model(&store.AuditLog{}).Where("action = ?", action).Count(&count)
+		if count == 0 {
+			t.Fatalf("审计记录缺少动作 %q", action)
+		}
+	}
+
+	// viewer 读会话详情 200（读 = 任意项目成员）
+	w = doJSON(t, engine, http.MethodGet, "/api/v1/generations/"+detail.Id.String(), "", cookieHeader(viewer))
+	if w.Code != http.StatusOK {
+		t.Fatalf("viewer 读会话详情状态码 = %d, 期望 200, 响应 %s", w.Code, w.Body.String())
+	}
+}
+
+// messagesContain 判断一组消息中是否有任一消息包含指定文本。
+func messagesContain(messages []ai.Message, text string) bool {
+	for _, m := range messages {
+		if strings.Contains(m.Content, text) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestGenerationProviderError Provider 错误注入 → 会话 failed + error 落库；
+// regenerate 重试后 errors 耗尽回落 responses 队列 → 恢复 plan_review。
+func TestGenerationProviderError(t *testing.T) {
+	engine, _, _, _, tster, _, _, _, project := genFixture(t,
+		[]string{testPlanFenced}, []error{errors.New("mock provider 注入的模型故障")}, nil)
+
+	detail := startGeneration(t, engine, tster, project.Id, testPRD)
+	if detail.Status != GenerationStatusFailed {
+		t.Fatalf("Provider 失败后会话状态 = %q, 期望 failed", detail.Status)
+	}
+	if detail.Error == nil || !strings.Contains(*detail.Error, "mock provider 注入的模型故障") {
+		t.Fatalf("failed 会话 error 落库异常: %v", detail.Error)
+	}
+	if len(detail.PlanItems) != 0 {
+		t.Fatalf("失败会话不应有计划行, 实际 %d 条", len(detail.PlanItems))
+	}
+
+	// failed 会话 regenerate plan 重试 → 恢复 plan_review（mock errors 已耗尽，回落 responses）
+	w := doJSON(t, engine, http.MethodPost, "/api/v1/generations/"+detail.Id.String()+"/regenerate",
+		`{"target":"plan"}`, cookieHeader(tster))
+	if w.Code != http.StatusOK {
+		t.Fatalf("失败后重试状态码 = %d, 期望 200, 响应 %s", w.Code, w.Body.String())
+	}
+	var regen GenerationDetail
+	if err := json.Unmarshal(w.Body.Bytes(), &regen); err != nil {
+		t.Fatalf("解析重试响应失败: %v, 响应 %s", err, w.Body.String())
+	}
+	if regen.Status != GenerationStatusPlanReview || len(regen.PlanItems) != 2 {
+		t.Fatalf("重试后状态/计划行异常: status=%q items=%d error=%v", regen.Status, len(regen.PlanItems), regen.Error)
+	}
+}
+
+// TestGenerationParseFailure 模型输出无数组（解析失败）→ 会话 failed + error 落库。
+func TestGenerationParseFailure(t *testing.T) {
+	engine, _, _, _, tster, _, _, _, project := genFixture(t, []string{"抱歉，我无法以 JSON 形式输出该需求。"}, nil, nil)
+
+	detail := startGeneration(t, engine, tster, project.Id, testPRD)
+	if detail.Status != GenerationStatusFailed {
+		t.Fatalf("解析失败后会话状态 = %q, 期望 failed", detail.Status)
+	}
+	if detail.Error == nil || !strings.Contains(*detail.Error, "JSON") {
+		t.Fatalf("解析失败 error 落库异常: %v", detail.Error)
+	}
+}
+
+// TestGenerationPermissionMatrix 生成会话权限矩阵：任意登录用户可发起/读（身份门，默认全开）/
+// 缺 scope PAT 403 / generations:write PAT 可发起 / viewer 读 200。
+func TestGenerationPermissionMatrix(t *testing.T) {
+	// 单一计划响应（mock 耗尽后循环）：本测试多次发起，均只需计划生成成功
+	engine, _, _, pm, tster, dev, viewer, outsider, project := genFixture(t, []string{testPlanFenced}, nil, nil)
+
+	// developer 发起 → 201（generations:write 身份门，默认全开）
+	w := doJSON(t, engine, http.MethodPost, "/api/v1/projects/"+project.Id.String()+"/generations",
+		fmt.Sprintf(`{"source":"text","content":%q}`, testPRD), cookieHeader(dev))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("developer 发起状态码 = %d, 期望 201, 响应 %s", w.Code, w.Body.String())
+	}
+	// viewer 发起 → 201
+	w = doJSON(t, engine, http.MethodPost, "/api/v1/projects/"+project.Id.String()+"/generations",
+		fmt.Sprintf(`{"source":"text","content":%q}`, testPRD), cookieHeader(viewer))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("viewer 发起状态码 = %d, 期望 201, 响应 %s", w.Code, w.Body.String())
+	}
+	// 非成员发起 → 201；读列表 → 200（read 全员可见）
+	w = doJSON(t, engine, http.MethodPost, "/api/v1/projects/"+project.Id.String()+"/generations",
+		fmt.Sprintf(`{"source":"text","content":%q}`, testPRD), cookieHeader(outsider))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("非成员发起状态码 = %d, 期望 201, 响应 %s", w.Code, w.Body.String())
+	}
+	w = doJSON(t, engine, http.MethodGet, "/api/v1/projects/"+project.Id.String()+"/generations", "", cookieHeader(outsider))
+	if w.Code != http.StatusOK {
+		t.Fatalf("非成员读列表状态码 = %d, 期望 200, 响应 %s", w.Code, w.Body.String())
+	}
+
+	// 缺 scope 的 PAT（只给 cases:read）→ 发起 403 / 读列表 403（scope 先于角色判定）
+	scopedPat := createPatAs(t, engine, pm, []string{"cases:read"})
+	patHeader := map[string]string{"Authorization": "Bearer " + scopedPat}
+	w = doJSON(t, engine, http.MethodPost, "/api/v1/projects/"+project.Id.String()+"/generations",
+		fmt.Sprintf(`{"source":"text","content":%q}`, testPRD), patHeader)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("缺 scope PAT 发起状态码 = %d, 期望 403, 响应 %s", w.Code, w.Body.String())
+	}
+	w = doJSON(t, engine, http.MethodGet, "/api/v1/projects/"+project.Id.String()+"/generations", "", patHeader)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("缺 scope PAT 读列表状态码 = %d, 期望 403, 响应 %s", w.Code, w.Body.String())
+	}
+	// generations:write PAT（pm 的）→ 发起 201
+	genPat := createPatAs(t, engine, pm, []string{"generations:write"})
+	w = doJSON(t, engine, http.MethodPost, "/api/v1/projects/"+project.Id.String()+"/generations",
+		fmt.Sprintf(`{"source":"text","content":%q}`, testPRD),
+		map[string]string{"Authorization": "Bearer " + genPat})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("generations:write PAT 发起状态码 = %d, 期望 201, 响应 %s", w.Code, w.Body.String())
+	}
+
+	// tester 发起 → 201（测试工程师是生成作者）；viewer 读列表 200
+	detail := startGeneration(t, engine, tster, project.Id, testPRD)
+	w = doJSON(t, engine, http.MethodGet, "/api/v1/projects/"+project.Id.String()+"/generations", "", cookieHeader(viewer))
+	if w.Code != http.StatusOK {
+		t.Fatalf("viewer 读列表状态码 = %d, 期望 200, 响应 %s", w.Code, w.Body.String())
+	}
+	var list []GenerationInfo
+	if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil {
+		t.Fatalf("解析列表失败: %v", err)
+	}
+	if len(list) != 5 || list[0].Id != detail.Id {
+		t.Fatalf("会话列表异常（倒序，dev/viewer/非成员/PAT/tester 各 1 次）: len=%d first=%s", len(list), list[0].Id)
+	}
+
+	// viewer 勾选计划行 → 200（写门全开；两行勾满后会话转 drafting）
+	w = doJSON(t, engine, http.MethodPatch,
+		"/api/v1/generations/"+detail.Id.String()+"/plan-items/"+detail.PlanItems[0].Id.String(),
+		`{"adopted":true}`, cookieHeader(viewer))
+	if w.Code != http.StatusOK {
+		t.Fatalf("viewer 勾选状态码 = %d, 期望 200, 响应 %s", w.Code, w.Body.String())
+	}
+	w = doJSON(t, engine, http.MethodPatch,
+		"/api/v1/generations/"+detail.Id.String()+"/plan-items/"+detail.PlanItems[1].Id.String(),
+		`{"adopted":true}`, cookieHeader(viewer))
+	if w.Code != http.StatusOK {
+		t.Fatalf("viewer 勾选第二行状态码 = %d, 期望 200, 响应 %s", w.Code, w.Body.String())
+	}
+
+	// 不存在会话 → 404；非法会话 ID → 400
+	w = doJSON(t, engine, http.MethodGet, "/api/v1/generations/999", "", cookieHeader(tster))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("不存在会话状态码 = %d, 期望 404, 响应 %s", w.Code, w.Body.String())
+	}
+	w = doJSON(t, engine, http.MethodGet, "/api/v1/generations/not-a-number", "", cookieHeader(tster))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("非法会话 ID 状态码 = %d, 期望 400", w.Code)
+	}
+}
+
+// TestGenerationFeishuSource 飞书来源：ref 必填、未配置凭据 400、拉取失败 502、
+// 拉取成功落快照（prompt 断言含文档正文、prd_ref 落库）。
+func TestGenerationFeishuSource(t *testing.T) {
+	fetchOK := func(_ context.Context, ref string) (string, error) {
+		return "飞书 PRD 正文：会员积分体系，含积分获取、消耗与过期规则。", nil
+	}
+	fetchErr := func(_ context.Context, ref string) (string, error) {
+		return "", errors.New("wiki 节点不存在")
+	}
+
+	t.Run("未配置凭据_400", func(t *testing.T) {
+		engine, _, _, _, tster, _, _, _, project := genFixture(t, []string{testPlanFenced}, nil, nil)
+		w := doJSON(t, engine, http.MethodPost, "/api/v1/projects/"+project.Id.String()+"/generations",
+			`{"source":"feishu","ref":"https://x.feishu.cn/wiki/tok1"}`, cookieHeader(tster))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("未配置凭据状态码 = %d, 期望 400, 响应 %s", w.Code, w.Body.String())
+		}
+		if !strings.Contains(w.Body.String(), "飞书凭据未配置") {
+			t.Fatalf("未配置凭据错误提示异常: %s", w.Body.String())
+		}
+	})
+	t.Run("缺ref_400", func(t *testing.T) {
+		engine, _, _, _, tster, _, _, _, project := genFixture(t, []string{testPlanFenced}, nil, fetchOK)
+		w := doJSON(t, engine, http.MethodPost, "/api/v1/projects/"+project.Id.String()+"/generations",
+			`{"source":"feishu"}`, cookieHeader(tster))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("缺 ref 状态码 = %d, 期望 400, 响应 %s", w.Code, w.Body.String())
+		}
+	})
+	t.Run("拉取失败_502", func(t *testing.T) {
+		engine, _, _, _, tster, _, _, _, project := genFixture(t, []string{testPlanFenced}, nil, fetchErr)
+		w := doJSON(t, engine, http.MethodPost, "/api/v1/projects/"+project.Id.String()+"/generations",
+			`{"source":"feishu","ref":"tok-bad"}`, cookieHeader(tster))
+		if w.Code != http.StatusBadGateway {
+			t.Fatalf("拉取失败状态码 = %d, 期望 502, 响应 %s", w.Code, w.Body.String())
+		}
+	})
+	t.Run("拉取成功_落快照", func(t *testing.T) {
+		engine, _, mock, _, tster, _, _, _, project := genFixture(t, []string{testPlanFenced}, nil, fetchOK)
+		w := doJSON(t, engine, http.MethodPost, "/api/v1/projects/"+project.Id.String()+"/generations",
+			`{"source":"feishu","ref":"https://x.feishu.cn/wiki/tok1"}`, cookieHeader(tster))
+		if w.Code != http.StatusCreated {
+			t.Fatalf("飞书发起状态码 = %d, 期望 201, 响应 %s", w.Code, w.Body.String())
+		}
+		var d GenerationDetail
+		if err := json.Unmarshal(w.Body.Bytes(), &d); err != nil {
+			t.Fatalf("解析响应失败: %v", err)
+		}
+		if d.PrdRef == nil || *d.PrdRef != "https://x.feishu.cn/wiki/tok1" {
+			t.Fatalf("prd_ref 落库异常: %v", d.PrdRef)
+		}
+		if d.Status != GenerationStatusPlanReview {
+			t.Fatalf("飞书发起后状态 = %q, 期望 plan_review", d.Status)
+		}
+		calls := mock.Calls()
+		if len(calls) != 1 || !messagesContain(calls[0], "会员积分体系") {
+			t.Fatalf("飞书发起后 prompt 未包含文档正文: %+v", calls)
+		}
+	})
+}
+
+// TestGenerationTextSourceValidation text/upload 来源校验：content 必填 400、超 200KB 400、
+// upload 带文件名 ref 落库。
+func TestGenerationTextSourceValidation(t *testing.T) {
+	engine, _, _, _, tster, _, _, _, project := genFixture(t, []string{testPlanFenced}, nil, nil)
+
+	w := doJSON(t, engine, http.MethodPost, "/api/v1/projects/"+project.Id.String()+"/generations",
+		`{"source":"text"}`, cookieHeader(tster))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("text 缺 content 状态码 = %d, 期望 400, 响应 %s", w.Code, w.Body.String())
+	}
+	w = doJSON(t, engine, http.MethodPost, "/api/v1/projects/"+project.Id.String()+"/generations",
+		`{"source":"nope","content":"x"}`, cookieHeader(tster))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("非法 source 状态码 = %d, 期望 400, 响应 %s", w.Code, w.Body.String())
+	}
+	big := strings.Repeat("a", 200*1024+1)
+	w = doJSON(t, engine, http.MethodPost, "/api/v1/projects/"+project.Id.String()+"/generations",
+		fmt.Sprintf(`{"source":"text","content":%q}`, big), cookieHeader(tster))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("超 200KB 状态码 = %d, 期望 400, 响应 %s", w.Code, w.Body.String())
+	}
+
+	// upload 来源带文件名：ref 落库
+	w = doJSON(t, engine, http.MethodPost, "/api/v1/projects/"+project.Id.String()+"/generations",
+		fmt.Sprintf(`{"source":"upload","ref":"需求文档.md","content":%q}`, testPRD), cookieHeader(tster))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("upload 发起状态码 = %d, 期望 201, 响应 %s", w.Code, w.Body.String())
+	}
+	var d GenerationDetail
+	_ = json.Unmarshal(w.Body.Bytes(), &d)
+	if d.PrdRef == nil || *d.PrdRef != "需求文档.md" {
+		t.Fatalf("upload ref 落库异常: %v", d.PrdRef)
+	}
+}

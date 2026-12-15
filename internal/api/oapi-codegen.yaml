@@ -1,0 +1,8 @@
+# oapi-codegen 配置：从 api/openapi.yaml 生成 gin 服务端接口与模型
+# 生成命令见 internal/api/generate.go 的 go:generate 指令（工作目录为 internal/api）
+package: api
+output: gen.go
+generate:
+  models: true
+  gin-server: true
+  embedded-spec: true

@@ -1,0 +1,50 @@
+请对以下合并请求的代码变更进行 AI 审查。
+
+## 合并请求信息
+
+- 标题：{{.Title}}
+- 作者：{{.Author}}
+- 源分支：{{.SourceBranch}} → 目标分支：{{.TargetBranch}}
+- 状态：{{.State}}
+{{- if .WebURL}}
+
+- 链接：{{.WebURL}}
+{{- end}}
+
+## 分析维度{{if .Dimensions}}（发起人指定，审查时重点关注）{{else}}（未指定，按默认六维审查：正确性/边界/安全/性能/规范/测试影响）{{end}}
+
+{{- range .Dimensions}}
+
+- {{.Label}}：{{.Value}}
+{{- end}}
+
+## 审查范围{{if gt .Total 1}}（diff 按文件分块全量审查：本次共 {{.Total}} 块，本块为第 {{.Index}} 块，各块独立送审后由 AI 归并总评；只关注本块文件）{{end}}
+
+本块包含 {{len .Files}} 个文件的变更，仅审查以下文件：
+{{range .Files}}
+- {{.}}
+{{- end}}
+{{- if .Truncated}}
+
+注意：本块存在超出单文件安全上限（500KB）被截断的 patch，仅能基于保留部分审查。
+{{- end}}
+
+## 代码变更（GitLab patch 全文，仅含本块文件）
+
+{{.Diff}}
+
+## 输出要求
+
+- 只输出一个纯 JSON 对象，不要任何解释、前后缀或 Markdown 围栏（```）。
+- 对象结构（字段名固定）：
+  {"summary": "本次变更的整体评估：改动意图、主要风险与总体结论，一段话", "findings": [{"severity": "P1", "file": "internal/service/login.go", "line": 42, "category": "正确性", "title": "并发下计数器自增丢失", "description": "问题描述与影响面", "suggestion": "修复建议（具体到改法）"}]}
+- summary：一段中文概述，不含换行{{if gt .Total 1}}，聚焦本块文件{{end}}；
+- findings：问题清单（可为空数组，没有实质问题就不要编造）：
+  - severity：P0 / P1 / P2 / P3 之一——P0=会导致故障/数据错误/安全漏洞的阻塞问题；P1=重要缺陷（逻辑错误、明显性能问题、安全隐患）；P2=一般问题（规范偏差、潜在边界风险）；P3=建议级（可读性、命名、注释等）；
+  - file：问题所在文件路径（取 diff 中的新路径）；
+  - line：行号（整数，取 diff 中该问题对应的新行号，无法定位填 0）；
+  - category：问题类别短语（正确性/边界/安全/性能/规范/测试影响等）；
+  - title：一句话问题标题；
+  - description：问题描述与影响面；
+  - suggestion：修复建议，具体到改法；
+- findings 按严重级从高到低排列；若指定了分析维度，优先产出与维度相关的问题。

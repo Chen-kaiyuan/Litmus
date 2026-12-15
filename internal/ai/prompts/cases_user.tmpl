@@ -1,0 +1,43 @@
+请基于以下已采纳的测试计划行生成测试用例草稿。
+
+## PRD 全文
+
+{{.PRD}}
+{{- if .Knowledge}}
+
+## 项目知识库参考（项目内沉淀的文档片段，背景参考，非需求本身）
+
+{{.Knowledge}}
+{{- end}}
+
+## 已采纳计划行（编号即 plan_item_id，生成用例时引用）
+
+{{- range .PlanItems}}
+- 编号 {{.Seq}} | 模块：{{.ModuleName}} | 优先级：{{.Priority}} | 范围：{{.Scope}} | 备注：{{.Notes}}
+{{- end}}
+
+## 计划行所属模块的已有用例样本（风格/粒度对齐参考，禁止照抄内容）
+
+{{- range .PlanItems}}
+{{- if .SamplesJSON}}
+编号 {{.Seq}}（{{.ModuleName}}）的样本：
+{{.SamplesJSON}}
+{{- end}}
+{{- end}}
+{{- if not .HasSamples}}
+
+（项目暂无既有用例，按行业通用的用例书写规范输出）
+{{- end}}
+
+## 输出要求
+
+- 只输出一个纯 JSON 数组，不要任何解释、前后缀或 Markdown 围栏。
+- 数组元素结构（字段名与既有用例一致）：
+  [{"plan_item_id": 1, "title": "连续输错密码三次后账号锁定", "precondition": "已注册账号且未处于锁定状态", "priority": "P0", "steps": [{"no": 1, "step": "连续三次输入错误密码", "expected": "账号锁定 15 分钟并提示"}], "tags": ["登录", "安全"]}]
+- plan_item_id：必须取上述计划行编号之一，每条计划行至少 1 条用例；
+- title：一句话描述被测行为与预期，避免含糊措辞；
+- precondition：前置条件，可为空字符串；
+- priority：取 P0 / P1 / P2 / P3 之一；
+- steps：3~8 条，每条 step 描述一个可执行操作、expected 描述可观察的预期结果，均非空；
+- tags：0~5 个短标签，风格对齐样本用例；
+- 只覆盖已采纳计划行的范围，不发散到未列出的功能。

@@ -1,0 +1,71 @@
+# Litmus 配置示例：复制为 config.yaml 后按需修改（真实 config.yaml 不入库，仓库零密钥）
+# ai/feishu/gitlab 的连接参数仅作首启种子（导入 settings 表）与兜底：运行期由全局管理员
+# 经「系统设置-系统集成」页面维护（保存即时生效，无需重启）
+# 所有字段均可被环境变量覆盖：
+#   LITMUS_SERVER_ADDR / LITMUS_DB_TYPE / LITMUS_DB_SQLITE_PATH / LITMUS_DB_POSTGRES_DSN
+#   LITMUS_AI_TYPE / LITMUS_AI_BASE_URL / LITMUS_AI_API_KEY / LITMUS_AI_MODEL
+#   LITMUS_AI_TEMPERATURE / LITMUS_AI_MOCK_RESPONSES（逗号分隔）
+#   LITMUS_FEISHU_APP_ID / LITMUS_FEISHU_APP_KEY / LITMUS_FEISHU_REDIRECT_URI
+server:
+  addr: ":8080"
+
+database:
+  # 数据库类型：sqlite | postgres
+  type: sqlite
+  # type=sqlite 时生效
+  sqlite_path: litmus.db
+  # type=postgres 时生效
+  postgres_dsn: "host=127.0.0.1 user=litmus password=CHANGE_ME dbname=litmus port=5432"
+
+ai:
+  # Provider 类型：mock | openai-compatible
+  # mock：本地冒烟/流程测试用，按 mock_responses 依次返回固定响应
+  # openai-compatible：OpenAI 兼容协议（DeepSeek/Qwen/GLM/Kimi 等均兼容）
+  type: mock
+  # type=openai-compatible 时以下三项必填（base_url 填到版本根，不带 /chat/completions）
+  # base_url: "https://api.deepseek.com/v1"
+  # api_key: "CHANGE_ME"
+  # model: "deepseek-chat"
+  # temperature: 0.3
+  # type=mock 时可选：注入固定响应（按调用次序返回，耗尽后循环）
+  mock_responses:
+    - '{"items": []}'
+
+feishu:
+  # 飞书应用凭据（PRD 文档读取用；应用需开通 docx:document:readonly 与 wiki:wiki:readonly）
+  # 未配置时发起飞书来源的生成会返回明确错误；可被环境变量覆盖
+  #   LITMUS_FEISHU_APP_ID / LITMUS_FEISHU_APP_KEY
+  # app_id: "CHANGE_ME"
+  # app_key: "CHANGE_ME"
+  # base_url: "https://open.feishu.cn"  # 可选，默认即此值；Lark 国际版为 https://open.larksuite.com
+  # Lark OAuth 登录回调地址（静态配置，改动需重启生效）：完整 URL，须与飞书开放平台应用后台
+  # 登记的重定向 URL 一致（如 https://litmus.example.com/api/v1/auth/lark/callback），且应用需
+  # 开通网页应用授权与获取用户基本信息权限。未配置时 Lark 登录整体不可用（登录按钮隐藏）
+  # redirect_uri: "https://CHANGE_ME.example.com/api/v1/auth/lark/callback"
+
+gitlab:
+  # GitLab 双向同步（缺陷 ↔ issue；M6 起多项目映射：各项目经「系统设置-项目设置」配置
+  # gitlab_project_id 映射到各自 GitLab 仓库，出向/入向按映射路由）
+  # base_url/api_token 仅作首启种子：导入 settings 表后由管理员经「系统设置-系统集成」
+  # 页面维护（保存即时生效）；webhook_secret 不入库，只能在此配置（留空 = 入向一律 401）
+  # project_id/litmus_project_id 为旧单项目映射的迁移种子：首次启动写入对应项目行后不再生效
+  # 可被环境变量覆盖：
+  #   LITMUS_GITLAB_BASE_URL / LITMUS_GITLAB_API_TOKEN / LITMUS_GITLAB_WEBHOOK_SECRET
+  #   LITMUS_GITLAB_PROJECT_ID / LITMUS_GITLAB_LITMUS_PROJECT_ID
+  # base_url: "https://gitlab.example.com"   # GitLab 根地址（不带 /api/v4）
+  # api_token: "CHANGE_ME"                   # 出向同步 Bearer 令牌（仓库零密钥）
+  # webhook_secret: "CHANGE_ME"              # 入向 webhook 校验（X-Gitlab-Token 头须一致）
+  # project_id: 0                            # 旧单项目映射：GitLab 项目 ID（首启迁移用）
+  # litmus_project_id: 0                     # 旧单项目映射：litmus 项目 ID（首启迁移用）
+  # 代码分析 SSH 数据源通道（可选，独立子能力：不影响同步启停、不进 settings 种子，仅
+  # 代码分析 MR 拉取通道选择；config.yaml 改动需重启生效）。适用场景：部署服务器到
+  # GitLab 的 HTTPS 不通但 SSH 可达；deploy key 需在目标 GitLab 项目授权（只读即可）。
+  # 两字段均配置时，以完整 MR URL 发起的代码分析自动改走 SSH（纯 IID 输入仍走 REST API）
+  # ssh_base_url: "ssh://git@gitlab.example.com:22222"  # SSH 协议根地址（拼 /group/proj.git）
+  # ssh_key_path: "~/.ssh/id_ed25519"                   # 只读 deploy key 私钥路径（支持 ~/）
+
+security:
+  # 敏感值加密密钥（AES-256-GCM，32 字节的 base64 文本；生成：openssl rand -base64 32）
+  # 未配置不阻塞启动；敏感值功能使用时返回明确错误（M3-3 环境变量功能启用）
+  # 可被环境变量覆盖：LITMUS_ENCRYPTION_KEY
+  # encryption_key: "CHANGE_ME"

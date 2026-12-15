@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI 代码分析报告 · {{.Title}}</title>
+<style>
+  :root { --p0:#d93026; --p1:#e8710a; --p2:#b58900; --p3:#6b7280; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+         margin: 0; background: #f5f6f8; color: #1f2328; }
+  .page { max-width: 960px; margin: 0 auto; padding: 24px 16px 48px; }
+  header.report { background: #fff; border: 1px solid #e5e7eb; border-radius: 10px; padding: 20px 24px; }
+  header.report h1 { font-size: 20px; margin: 0 0 4px; }
+  .mr-title { font-size: 15px; color: #57606a; margin: 0 0 12px; }
+  .meta-grid { display: flex; flex-wrap: wrap; gap: 8px 24px; font-size: 13px; color: #57606a; }
+  .meta-grid b { color: #1f2328; font-weight: 600; }
+  .dim-tags { margin-top: 12px; }
+  .dim-tag { display: inline-block; background: #eef4ff; color: #1d4ed8; border-radius: 999px;
+             padding: 2px 10px; font-size: 12px; margin: 2px 6px 2px 0; }
+  .status-banner { margin: 16px 0; padding: 14px 18px; border-radius: 10px; font-size: 14px; }
+  .status-running { background: #eef6ff; color: #1d4ed8; border: 1px solid #c7ddfb; }
+  .status-failed { background: #fef2f2; color: #b42318; border: 1px solid #fecdca; }
+  .status-pending { background: #f3f4f6; color: #57606a; border: 1px solid #e5e7eb; }
+  .warn-truncated { margin: 16px 0; padding: 12px 18px; border-radius: 10px; font-size: 14px;
+                    background: #fffbeb; color: #92400e; border: 1px solid #fde68a; }
+  section.card { background: #fff; border: 1px solid #e5e7eb; border-radius: 10px;
+                 padding: 20px 24px; margin-top: 16px; }
+  section.card > h2 { font-size: 16px; margin: 0 0 12px; padding-bottom: 8px; border-bottom: 1px solid #eef0f3; }
+  .stats { display: flex; flex-wrap: wrap; gap: 12px; }
+  .stat { flex: 1 1 120px; border: 1px solid #e5e7eb; border-radius: 10px; padding: 12px 16px; text-align: center; }
+  .stat .num { font-size: 26px; font-weight: 700; }
+  .stat .lbl { font-size: 12px; color: #57606a; margin-top: 2px; }
+  .num.p0 { color: var(--p0); } .num.p1 { color: var(--p1); }
+  .num.p2 { color: var(--p2); } .num.p3 { color: var(--p3); }
+  .num.total { color: #1f2328; }
+  .summary { font-size: 14px; line-height: 1.7; white-space: pre-wrap; word-break: break-word; }
+  .file-group { margin-top: 16px; }
+  .file-name { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px;
+               background: #f6f8fa; border: 1px solid #eaeef2; border-radius: 6px; padding: 6px 10px;
+               display: block; word-break: break-all; }
+  .finding { border: 1px solid #e5e7eb; border-left-width: 4px; border-radius: 8px;
+             padding: 12px 16px; margin-top: 10px; }
+  .finding.p0 { border-left-color: var(--p0); }
+  .finding.p1 { border-left-color: var(--p1); }
+  .finding.p2 { border-left-color: var(--p2); }
+  .finding.p3 { border-left-color: var(--p3); }
+  .finding-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .sev { font-size: 12px; font-weight: 700; color: #fff; border-radius: 4px; padding: 1px 8px; }
+  .sev.p0 { background: var(--p0); } .sev.p1 { background: var(--p1); }
+  .sev.p2 { background: var(--p2); } .sev.p3 { background: var(--p3); }
+  .cat { font-size: 12px; color: #57606a; background: #f3f4f6; border-radius: 4px; padding: 1px 8px; }
+  .loc { font-size: 12px; color: #57606a; font-family: ui-monospace, Menlo, Consolas, monospace; }
+  .finding-title { font-size: 14px; font-weight: 600; margin: 8px 0 4px; }
+  .finding-body { font-size: 13px; line-height: 1.7; color: #3b4149; }
+  .finding-suggestion { font-size: 13px; line-height: 1.7; color: #1a6b37; background: #f0fdf4;
+                        border: 1px solid #d3f0dd; border-radius: 6px; padding: 8px 12px; margin-top: 8px; }
+  .empty { color: #57606a; font-size: 14px; padding: 8px 0; }
+  footer { margin-top: 24px; font-size: 12px; color: #8b939e; text-align: center; line-height: 1.8; }
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="report">
+    <h1>AI 代码分析报告</h1>
+    <p class="mr-title">{{.Title}}</p>
+    <div class="meta-grid">
+      <span>MR：<b>{{.MRRef}}</b></span>
+      <span>作者：<b>{{.Author}}</b></span>
+      <span>分支：<b>{{.Branch}}</b></span>
+      <span>发起时间：<b>{{.CreatedAt.Format "2006-01-02 15:04:05"}}</b></span>
+      <span>完成时间：<b>{{.UpdatedAt.Format "2006-01-02 15:04:05"}}</b></span>
+      <span>模型：<b>{{.Model}}</b></span>
+    </div>
+    {{if .Dimensions}}<div class="dim-tags">
+      {{range .Dimensions}}<span class="dim-tag">{{.Label}}{{if .Value}} · {{.Value}}{{end}}</span>{{end}}
+    </div>{{end}}
+  </header>
+
+  {{if eq .Status "pending"}}<div class="status-banner status-pending">分析排队中（pending），请稍后刷新。</div>{{end}}
+  {{if eq .Status "running"}}<div class="status-banner status-running">分析执行中（running），正在拉取 MR diff 并调用 AI 审查，请稍后刷新。</div>{{end}}
+  {{if eq .Status "failed"}}<div class="status-banner status-failed">分析失败：{{.ErrorMsg}}</div>{{end}}
+  {{if .Truncated}}<div class="warn-truncated">⚠ 部分变更内容超出安全上限被截断（单文件 500KB / 总量 64MB / 5000 文件），相关文件仅审查了保留部分，报告可能不完整。</div>{{end}}
+
+  {{if eq .Status "done"}}
+  <section class="card">
+    <h2>概览统计</h2>
+    <div class="stats">
+      <div class="stat"><div class="num total">{{.Total}}</div><div class="lbl">问题总数</div></div>
+      <div class="stat"><div class="num p0">{{index .Counts "P0"}}</div><div class="lbl">P0 阻塞</div></div>
+      <div class="stat"><div class="num p1">{{index .Counts "P1"}}</div><div class="lbl">P1 重要</div></div>
+      <div class="stat"><div class="num p2">{{index .Counts "P2"}}</div><div class="lbl">P2 一般</div></div>
+      <div class="stat"><div class="num p3">{{index .Counts "P3"}}</div><div class="lbl">P3 建议</div></div>
+      <div class="stat"><div class="num total">{{.DiffFiles}}</div><div class="lbl">变更文件数</div></div>
+      <div class="stat"><div class="num total">{{.DiffLines}}</div><div class="lbl">diff 行数</div></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>总体评估</h2>
+    <div class="summary">{{.SummaryMd}}</div>
+  </section>
+
+  <section class="card">
+    <h2>问题清单（按文件分组）</h2>
+    {{if .ByFile}}
+      {{range .ByFile}}
+      <div class="file-group">
+        <code class="file-name">{{.File}}</code>
+        {{range .Findings}}
+        <div class="finding {{.Severity|sevClass}}">
+          <div class="finding-head">
+            <span class="sev {{.Severity|sevClass}}">{{.Severity}}</span>
+            <span class="cat">{{.Category}}</span>
+            {{if .Line}}<span class="loc">{{.File}}:{{.Line}}</span>{{end}}
+          </div>
+          <div class="finding-title">{{.Title}}</div>
+          <div class="finding-body">{{.Description}}</div>
+          {{if .Suggestion}}<div class="finding-suggestion">修复建议：{{.Suggestion}}</div>{{end}}
+        </div>
+        {{end}}
+      </div>
+      {{end}}
+    {{else}}
+      <div class="empty">本次审查未发现需要报告的问题。</div>
+    {{end}}
+  </section>
+  {{end}}
+
+  <footer>
+    Litmus AI 代码分析 · 报告 ID {{.AnalysisID}} · Provider {{.ProviderType}} / 模型 {{.Model}}<br>
+    由 AI 生成，仅供人工审查参考；大变更按文件分块全量审查，块数多时耗时相应增加。
+  </footer>
+</div>
+</body>
+</html>

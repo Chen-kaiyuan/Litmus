@@ -1,0 +1,21 @@
+# 构建产物
+litmus
+
+# 数据库文件（SQLite 及 WAL 伴生文件）
+*.db
+*.db-shm
+*.db-wal
+
+# 附件本地存储目录（运行时生成，不入库）
+data/
+
+# 真实配置不入库（仓库零密钥），仅提交 config.example.yaml
+config.yaml
+
+# 前端
+web/node_modules/
+web/dist/*
+!web/dist/.placeholder
+
+# 系统与编辑器
+.DS_Store
