@@ -52,7 +52,7 @@ func TestOpenAIResponsesTextAndImage(t *testing.T) {
 
 func TestOpenAIResponsesOutputTextFallback(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"output":[{"content":[{"type":"output_text","text":"from output"}]}]}`))
+		_, _ = w.Write([]byte(`{"output":[{"content":[{"type":"output_text","text":"first-"},{"type":"output_text","text":""},{"type":"refusal","text":"ignored"}]},{"content":[{"type":"output_text","text":"second-"},{"type":"output_text","text":"third"}]}]}`))
 	}))
 	defer srv.Close()
 	p, err := NewOpenAIResponses(srv.URL, "secret", "model-under-test", 0, srv.Client())
@@ -60,7 +60,7 @@ func TestOpenAIResponsesOutputTextFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	text, err := p.ChatCompletion(context.Background(), []Message{{Role: "user", Content: "inspect"}})
-	if err != nil || text != "from output" {
+	if err != nil || text != "first-second-third" {
 		t.Fatalf("text=%q err=%v", text, err)
 	}
 }
@@ -73,7 +73,7 @@ func TestOpenAIResponsesErrors(t *testing.T) {
 		wantRedact bool
 	}{
 		{name: "non-2xx redacts API key", status: http.StatusUnauthorized, body: `{"error":"secret"}`, wantRedact: true},
-		{name: "malformed JSON", status: http.StatusOK, body: `{`},
+		{name: "malformed JSON redacts API key", status: http.StatusOK, body: `{"error":"secret"`, wantRedact: true},
 		{name: "empty content", status: http.StatusOK, body: `{"output":[]}`},
 	}
 	for _, tc := range tests {
@@ -95,6 +95,53 @@ func TestOpenAIResponsesErrors(t *testing.T) {
 				t.Fatalf("error was not redacted: %v", err)
 			}
 		})
+	}
+}
+
+func TestOpenAIResponsesResponseSizeLimit(t *testing.T) {
+	const (
+		prefix = `{"output_text":"`
+		suffix = `"}`
+	)
+	tests := []struct {
+		name    string
+		size    int
+		wantErr bool
+	}{
+		{name: "exactly 1MiB", size: maxResponseBytes},
+		{name: "over 1MiB", size: maxResponseBytes + 1, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			body := prefix + strings.Repeat("a", tc.size-len(prefix)-len(suffix)) + suffix
+			if len(body) != tc.size {
+				t.Fatalf("test body size=%d, want %d", len(body), tc.size)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(body))
+			}))
+			defer srv.Close()
+			p, err := NewOpenAIResponses(srv.URL, "secret", "model-under-test", 0, srv.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			text, err := p.ChatCompletion(context.Background(), []Message{{Role: "user", Content: "inspect"}})
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("response over 1MiB should return an error")
+				}
+				return
+			}
+			if err != nil || len(text) != tc.size-len(prefix)-len(suffix) {
+				t.Fatalf("text length=%d err=%v", len(text), err)
+			}
+		})
+	}
+}
+
+func TestOpenAIResponsesRejectsNilClient(t *testing.T) {
+	if _, err := NewOpenAIResponses("http://example.test", "secret", "model", 0, nil); err == nil {
+		t.Fatal("nil HTTP client should return an error")
 	}
 }
 

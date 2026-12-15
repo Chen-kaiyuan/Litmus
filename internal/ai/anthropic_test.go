@@ -122,6 +122,12 @@ func TestAnthropicMessagesErrors(t *testing.T) {
 	}
 }
 
+func TestAnthropicMessagesRejectsNilClient(t *testing.T) {
+	if _, err := NewAnthropic("http://example.test", "secret", "model", 0, nil); err == nil {
+		t.Fatal("nil HTTP client should return an error")
+	}
+}
+
 func TestAnthropicMessagesMissingParams(t *testing.T) {
 	tests := []struct{ baseURL, apiKey, model string }{
 		{apiKey: "secret", model: "model"},

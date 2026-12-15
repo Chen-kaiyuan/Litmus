@@ -25,6 +25,9 @@ func NewAnthropic(baseURL, apiKey, model string, temperature float64, client *ht
 	if baseURL == "" || apiKey == "" || model == "" {
 		return nil, errors.New("anthropic 客户端参数不完整：base_url/api_key/model 均不能为空")
 	}
+	if client == nil {
+		return nil, errors.New("anthropic 客户端参数不完整：http client 不能为空")
+	}
 	return &AnthropicClient{
 		baseURL:     strings.TrimSuffix(baseURL, "/"),
 		apiKey:      apiKey,

@@ -23,6 +23,9 @@ func NewOpenAIResponses(baseURL, apiKey, model string, temperature float64, clie
 	if baseURL == "" || apiKey == "" || model == "" {
 		return nil, errors.New("openai-responses 客户端参数不完整：base_url/api_key/model 均不能为空")
 	}
+	if client == nil {
+		return nil, errors.New("openai-responses 客户端参数不完整：http client 不能为空")
+	}
 	return &OpenAIResponsesClient{
 		baseURL:     strings.TrimSuffix(baseURL, "/"),
 		apiKey:      apiKey,
@@ -62,14 +65,18 @@ func (c *OpenAIResponsesClient) ChatCompletion(ctx context.Context, messages []M
 	if parsed.OutputText != "" {
 		return parsed.OutputText, nil
 	}
+	var text strings.Builder
 	for _, output := range parsed.Output {
 		for _, content := range output.Content {
 			if content.Type == "output_text" && content.Text != "" {
-				return content.Text, nil
+				text.WriteString(content.Text)
 			}
 		}
 	}
-	return "", fmt.Errorf("AI 响应缺少 output_text")
+	if text.Len() == 0 {
+		return "", fmt.Errorf("AI 响应缺少 output_text")
+	}
+	return text.String(), nil
 }
 
 type responsesRequest struct {
