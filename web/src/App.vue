@@ -178,6 +178,7 @@ const subnavItems = computed(() => {
         { path: '/users', label: t('nav.users'), icon: User },
         { path: '/job-roles', label: t('nav.jobRoles'), icon: CollectionTag },
         { path: '/sessions', label: t('nav.sessions'), icon: Switch },
+        { path: '/models', label: t('nav.models'), icon: MagicStick },
         { path: '/integrations', label: t('nav.integrations'), icon: Connection },
       ]
     case 'profile':

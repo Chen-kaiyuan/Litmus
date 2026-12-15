@@ -19,6 +19,7 @@
     "users": "用户管理",
     "jobRoles": "身份字典",
     "sessions": "会话管理",
+    "models": "AI 模型",
     "integrations": "系统集成",
     "settings": "个人设置",
     "projectCases": "用例库",
@@ -39,6 +40,8 @@
     "close": "关闭",
     "create": "创建",
     "delete": "删除",
+    "edit": "编辑",
+    "loading": "加载中…",
     "error": {
       "network": "网络异常，请稍后重试",
       "requestFailed": "请求失败（HTTP {status}）",
@@ -957,9 +960,53 @@
       "saved": "GitLab 项目映射已保存"
     }
   },
+  "models": {
+    "title": "AI 模型",
+    "subtitle": "管理生成与分析使用的自定义模型；密钥仅写入，读取时只显示脱敏掩码",
+    "create": "新建模型",
+    "empty": "暂无模型",
+    "saved": "模型配置已保存",
+    "deleted": "模型已删除",
+    "defaultSet": "默认模型已切换",
+    "deleteConfirm": "确定删除模型「{name}」？已被生成会话引用的模型无法删除。",
+    "fields": {
+      "displayName": "展示名称",
+      "modelId": "模型 ID",
+      "protocol": "协议",
+      "baseUrl": "Base URL",
+      "apiKey": "API Key",
+      "temperature": "温度",
+      "vision": "视觉",
+      "enabled": "启用",
+      "default": "默认模型",
+      "actions": "操作"
+    },
+    "list": {
+      "default": "默认",
+      "setDefault": "设为默认",
+      "visionOn": "支持视觉",
+      "visionOff": "不支持视觉",
+      "defaultEnabledHint": "默认模型必须保持启用；如需停用，请先切换默认模型。"
+    },
+    "drawer": {
+      "createTitle": "新建模型",
+      "editTitle": "编辑模型",
+      "apiKeyPlaceholder": "请输入 API Key",
+      "createKeyHint": "新建模型必须填写非空 API Key；连接测试与保存均需要。",
+      "editKeyHint": "留空保留当前密钥；输入新值才会替换，掩码不会作为密钥提交。",
+      "modelIdRequired": "请输入模型 ID",
+      "baseUrlRequired": "请输入 Base URL",
+      "apiKeyRequired": "请输入 API Key",
+      "test": "测试连接",
+      "testHint": "测试只验证当前表单配置，不会自动保存；编辑时留空 API Key 将使用已存密钥。",
+      "testSucceeded": "连接测试成功",
+      "leaveConfirm": "模型配置尚未保存，确定离开并放弃修改吗？",
+      "discard": "放弃修改"
+    }
+  },
   "integrations": {
     "title": "系统集成",
-    "subtitle": "AI Provider、飞书与 GitLab 连接参数（仅全局管理员；保存即时生效，无需重启）",
+    "subtitle": "AI Provider、飞书、GitLab 与 Figma MCP 连接参数（仅全局管理员；保存即时生效，无需重启）",
     "ai": {
       "title": "AI Provider",
       "baseUrl": "Base URL",
@@ -983,6 +1030,20 @@
       "apiToken": "API Token",
       "webhookHint": "入向 webhook 需在 config.yaml 配置 gitlab.webhook_secret 并在 GitLab 仓库添加 Webhook（勾选 issue/note 事件、开启 local network），此处仅管理出向连接参数。",
       "saved": "GitLab 配置已保存"
+    },
+    "figma": {
+      "title": "Figma MCP",
+      "url": "MCP URL",
+      "urlPlaceholder": "如 https://figma.example.com/mcp",
+      "accessToken": "Access Token",
+      "tokenHint": "留空保留当前 Token；只有勾选“清除 Token”并保存才会显式清空。",
+      "clearToken": "清除已保存的 Token",
+      "warning": "当前设计只读固定 get_design_context 和 get_screenshot；测试只验证连接，不自动保存。",
+      "test": "测试连接",
+      "testSucceeded": "Figma MCP 连接测试成功",
+      "saved": "Figma MCP 配置已保存",
+      "leaveConfirm": "Figma MCP 配置尚未保存，确定离开并放弃修改吗？",
+      "discard": "放弃修改"
     },
     "common": {
       "secretHint": "留空表示不修改当前密钥；清空并保存（传 null）将禁用该集成",
