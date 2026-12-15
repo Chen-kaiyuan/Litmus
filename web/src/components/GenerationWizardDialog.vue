@@ -98,7 +98,24 @@ watch(availableModels, (models) => {
   form.modelId = models.find((model) => model.is_default)?.id ?? models[0]?.id ?? ''
 })
 
-watch(() => [form.source, form.ref, form.designRef, form.modelId], () => {
+watch(() => form.source, () => {
+  fileReadVersion += 1
+  fileReading.value = false
+  fileError.value = ''
+  form.fileName = ''
+  validationError.value = ''
+})
+
+watch(() => form.content, () => {
+  validationError.value = ''
+  if (fileReading.value && form.content) {
+    fileReadVersion += 1
+    fileReading.value = false
+    form.fileName = ''
+  }
+})
+
+watch(() => [form.ref, form.designRef, form.modelId], () => {
   validationError.value = ''
 })
 
@@ -137,6 +154,7 @@ async function onFileChange(file: UploadFile): Promise<void> {
       rejectFile(t('generations.wizard.contentTooLarge'))
       return
     }
+    fileReading.value = false
     form.fileName = file.name
     form.content = content
   } catch {
@@ -167,7 +185,9 @@ function isDesignURL(raw: string): boolean {
 }
 
 function validate(): string | null {
-  if (fileError.value) return fileError.value
+  if (form.source === 'upload' && fileError.value && (!hasDesign.value || hasPRD.value)) {
+    return fileError.value
+  }
   if (form.source !== 'feishu' && textEncoder.encode(form.content).length > maxPRDBytes) {
     return t('generations.wizard.contentTooLarge')
   }
@@ -182,6 +202,7 @@ function validate(): string | null {
 
 async function submit(): Promise<void> {
   if (submitting.value || fileReading.value || optionsLoading.value || optionsError.value || !options.value) return
+  validationError.value = ''
   const problem = validate()
   if (problem) {
     validationError.value = problem
@@ -301,7 +322,7 @@ async function submit(): Promise<void> {
           <el-input
             v-model="form.content"
             data-test="prd-content"
-            :disabled="submitting"
+            :disabled="submitting || fileReading"
             type="textarea"
             :rows="10"
             :placeholder="t('generations.wizard.contentPlaceholder')"

@@ -523,6 +523,71 @@ describe('AI 生成向导的 PRD / Figma 组合输入', () => {
     expect(createGeneration).not.toHaveBeenCalled()
   })
 
+  it('非法文件后切到 text 的合法 PRD 可提交，不受旧 fileError 阻断', async () => {
+    const container = await mountWizard()
+    await select(container, 'prd-source', 'upload')
+    await upload(container, 'binary.png', 10, '不得读取')
+    await select(container, 'prd-source', 'text')
+    await input(container, 'prd-content', '切换后的合法 PRD')
+    await click(container, 'submit-generation')
+
+    expect(createGeneration).toHaveBeenCalledWith('p1', {
+      source: 'text', ref: undefined, content: '切换后的合法 PRD', model_id: '9',
+    })
+  })
+
+  it('非法文件后无 PRD 的有效 design-only 可提交', async () => {
+    const container = await mountWizard()
+    await select(container, 'prd-source', 'upload')
+    await upload(container, 'binary.png', 10, '不得读取')
+    await input(container, 'design-ref', designURL)
+    await click(container, 'submit-generation')
+
+    expect(createGeneration).toHaveBeenCalledWith('p1', {
+      source: 'none', design_ref: designURL, model_id: '9',
+    })
+  })
+
+  it('upload pending 切到 text 输入后，旧读取不得覆盖手工内容', async () => {
+    const container = await mountWizard()
+    await select(container, 'prd-source', 'upload')
+    const readA = deferred<string>()
+    await upload(container, 'a.md', 10, readA.promise)
+    await select(container, 'prd-source', 'text')
+    await input(container, 'prd-content', '手工 PRD')
+    readA.resolve('过期上传内容')
+    await flush()
+
+    expect(query<HTMLTextAreaElement>(container, 'prd-content').value).toBe('手工 PRD')
+    await click(container, 'submit-generation')
+    expect(createGeneration).toHaveBeenCalledWith('p1', {
+      source: 'text', ref: undefined, content: '手工 PRD', model_id: '9',
+    })
+  })
+
+  it('缩短超限正文后立即清除旧校验提示', async () => {
+    const container = await mountWizard()
+    await input(container, 'prd-content', 'a'.repeat(200 * 1024 + 1))
+    await click(container, 'submit-generation')
+    expect(query(container, 'wizard-error').textContent).toContain('generations.wizard.contentTooLarge')
+
+    await input(container, 'prd-content', '合法 PRD')
+    expect(container.querySelector('[data-test="wizard-error"]')).toBeNull()
+    await click(container, 'submit-generation')
+    expect(createGeneration).toHaveBeenCalledTimes(1)
+  })
+
+  it('补充空输入后立即清除旧必填提示', async () => {
+    const container = await mountWizard()
+    await click(container, 'submit-generation')
+    expect(query(container, 'wizard-error').textContent).toContain('generations.wizard.inputRequired')
+
+    await input(container, 'prd-content', '补充 PRD')
+    expect(container.querySelector('[data-test="wizard-error"]')).toBeNull()
+    await click(container, 'submit-generation')
+    expect(createGeneration).toHaveBeenCalledTimes(1)
+  })
+
   it('不支持的上传扩展名 inline 拒绝且不读取，accept 与校验一致', async () => {
     const container = await mountWizard()
     await select(container, 'prd-source', 'upload')
