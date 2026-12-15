@@ -5892,7 +5892,7 @@ components:
       description: |
         PRD 与设计输入；PRD 或 design_ref 至少提供一种，以下条件约束由服务端强制执行：
         source=feishu 时 ref 必填；source=text/upload 时 content 必填；source=none 时不读取 PRD 字段且 design_ref 必填。
-        提供 design_ref 时必须选择启用视觉能力的模型；model_id 缺省表示使用默认模型。
+        提供 design_ref 时必须选择启用视觉能力的模型；model_id 为大于等于 1 的十进制 ID 字符串，缺省表示使用默认模型。
       required:
         - source
       properties:
@@ -5913,11 +5913,7 @@ components:
           description: 可选 Figma design 画框/组件 URL（必须含 node-id）；可与 PRD 同时提供，source=none 时必填；URL 合法性由服务端校验
           example: https://www.figma.com/design/abc123/Login?node-id=1-2
         model_id:
-          type: integer
-          format: int64
-          minimum: 1
-          description: 可选 AI 模型注册表 ID（>=1）；缺省使用默认模型，显式 0 或负数无效
-          example: 9
+          $ref: "#/components/schemas/Id"
     UpdatePlanItemRequest:
       type: object
       required:

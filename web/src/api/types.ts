@@ -184,8 +184,8 @@ export interface CreateGenerationRequest {
   content?: string
   /** 可选 Figma design URL；source=none 时必填，提供时需使用视觉模型 */
   design_ref?: string
-  /** 可选 AI 模型注册表 ID（>=1）；缺省使用默认模型 */
-  model_id?: number
+  /** 可选 AI 模型注册表 ID（>=1 的十进制字符串）；缺省使用默认模型 */
+  model_id?: string
 }
 
 export interface PlanItemInfo {

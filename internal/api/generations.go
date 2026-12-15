@@ -20,12 +20,16 @@ import (
 // respondGenerationError 生成会话接口统一错误映射：上游拉取/MCP 失败 502，
 // Figma 设计输入或内容无效 422，其余走业务错误骨架（模型不可用/非视觉仍为 400）。
 func respondGenerationError(c *gin.Context, s *Server, err error) {
-	if errors.Is(err, service.ErrFeishuFetch) || errors.Is(err, figma.ErrMCPUnavailable) {
+	if errors.Is(err, service.ErrFeishuFetch) {
 		c.JSON(http.StatusBadGateway, Error{Message: err.Error()})
 		return
 	}
+	if errors.Is(err, figma.ErrMCPUnavailable) {
+		c.JSON(http.StatusBadGateway, Error{Message: "Figma MCP 不可用或响应异常"})
+		return
+	}
 	if errors.Is(err, figma.ErrInvalidDesign) {
-		c.JSON(http.StatusUnprocessableEntity, Error{Message: err.Error()})
+		c.JSON(http.StatusUnprocessableEntity, Error{Message: "Figma 设计 URL 或内容无法处理"})
 		return
 	}
 	if !respondServiceError(c, err) {
@@ -134,11 +138,12 @@ func (s *Server) CreateGeneration(c *gin.Context, projectId string) {
 	}
 	in := service.GenerationInput{Source: source}
 	if req.ModelId != nil {
-		if *req.ModelId < 1 {
-			c.JSON(http.StatusBadRequest, Error{Message: "model_id 必须大于等于 1；缺省表示使用默认模型"})
+		modelID, err := store.ParseID(req.ModelId.String())
+		if err != nil || modelID < 1 {
+			c.JSON(http.StatusBadRequest, Error{Message: "model_id 必须是大于等于 1 的十进制 ID 字符串；缺省表示使用默认模型"})
 			return
 		}
-		in.ModelID = *req.ModelId
+		in.ModelID = modelID
 	}
 	if req.Ref != nil {
 		in.Ref = *req.Ref
