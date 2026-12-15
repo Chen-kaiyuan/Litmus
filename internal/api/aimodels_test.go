@@ -127,7 +127,7 @@ func TestAIModelAPIRejectsInvalidBaseURLsWithoutPersistence(t *testing.T) {
 	created := createAIModelAs(t, engine, admin, upstream, "原模型", true)
 	id := created["id"].(string)
 
-	for _, invalidURL := range []string{"://bad", "ftp://ai.example.com/v1"} {
+	for _, invalidURL := range []string{"://bad", "ftp://ai.example.com/v1", "http://:8080", "http://userinfo@:8080"} {
 		createBody := fmt.Sprintf(`{"api_format":"openai-chat","model_id":"invalid","display_name":"不应创建","base_url":%q,"api_key":"sk-model-secret","temperature":0.2,"vision_enabled":false,"enabled":true}`, invalidURL)
 		if w := doJSON(t, engine, http.MethodPost, "/api/v1/ai-models", createBody, cookieHeader(admin)); w.Code != http.StatusBadRequest {
 			t.Fatalf("Create URL %q 状态=%d body=%s", invalidURL, w.Code, w.Body.String())
@@ -239,8 +239,12 @@ func TestGenerationOptionsAPIHidesConnectionSecrets(t *testing.T) {
 func newFigmaTestServer(t *testing.T, wantToken string, compatible bool) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if wantToken != "" && r.Header.Get("Authorization") != "Bearer "+wantToken {
-			t.Errorf("Figma Authorization=%q", r.Header.Get("Authorization"))
+		wantAuthorization := ""
+		if wantToken != "" {
+			wantAuthorization = "Bearer " + wantToken
+		}
+		if r.Header.Get("Authorization") != wantAuthorization {
+			t.Errorf("Figma Authorization=%q, want %q", r.Header.Get("Authorization"), wantAuthorization)
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -318,6 +322,17 @@ func TestFigmaSettingsAndConnectionAPI(t *testing.T) {
 	}
 	if got := getIntegrationsAs(t, engine, admin); !strings.Contains(got.Body.String(), savedServer.URL) || strings.Contains(got.Body.String(), candidateServer.URL) {
 		t.Fatalf("候选测试不应持久化: %s", got.Body.String())
+	}
+
+	// 非空候选 URL 即使 Token 留空，也不得把已保存 Token 发往候选主机。
+	unauthenticatedCandidate := newFigmaTestServer(t, "", true)
+	defer unauthenticatedCandidate.Close()
+	blankTokenCandidate := fmt.Sprintf(`{"url":%q,"access_token":""}`, unauthenticatedCandidate.URL)
+	if w := doJSON(t, engine, http.MethodPost, "/api/v1/integrations/figma_mcp/test", blankTokenCandidate, cookieHeader(admin)); w.Code != http.StatusNoContent {
+		t.Fatalf("空 Token 候选测试不得复用旧 Token: status=%d body=%s", w.Code, w.Body.String())
+	}
+	if got := getIntegrationsAs(t, engine, admin); !strings.Contains(got.Body.String(), savedServer.URL) || !strings.Contains(got.Body.String(), "figm****oken") || strings.Contains(got.Body.String(), unauthenticatedCandidate.URL) {
+		t.Fatalf("空 Token 候选测试不应写库或清除旧 Token: %s", got.Body.String())
 	}
 
 	incompatible := newFigmaTestServer(t, "figma-saved-token", false)

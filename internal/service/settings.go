@@ -216,8 +216,10 @@ type SettingsService struct {
 
 	// modelMu 串行化模型变更、legacy 种子与运行时重建，防止空表并发迁移和默认切换竞争。
 	modelMu sync.Mutex
-	mu      sync.RWMutex
-	cache   map[string]settingCacheEntry
+	// integrationsMu 串行化集成补丁的事务提交、缓存发布与 Holder 重建，避免并发提交倒序发布旧缓存。
+	integrationsMu sync.Mutex
+	mu             sync.RWMutex
+	cache          map[string]settingCacheEntry
 }
 
 // NewSettingsService 构造集成配置服务；holders 可为 nil（不挂载热重建，仅 KV 读写）。
@@ -480,7 +482,7 @@ func normalizeFigmaMCPURL(raw string) (string, error) {
 		return "", nil
 	}
 	parsed, err := url.Parse(raw)
-	if err != nil || !parsed.IsAbs() || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+	if err != nil || !parsed.IsAbs() || parsed.Hostname() == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return "", fmt.Errorf("%w: Figma MCP URL 必须是带 Host 的绝对 http/https URL", ErrInvalidArgument)
 	}
 	return raw, nil
@@ -562,9 +564,9 @@ func (s *SettingsService) TestFigmaMCP(actor *Identity, candidateURL, candidateT
 	}
 	if strings.TrimSpace(candidateURL) == "" {
 		candidateURL = snap.Figma.URL
-	}
-	if candidateToken == "" {
-		candidateToken = snap.Figma.AccessToken
+		if candidateToken == "" {
+			candidateToken = snap.Figma.AccessToken
+		}
 	}
 	if strings.TrimSpace(candidateURL) == "" {
 		return fmt.Errorf("%w: Figma MCP URL 不能为空", ErrInvalidArgument)
@@ -635,6 +637,8 @@ func (s *SettingsService) UpdateIntegrations(id *Identity, patch IntegrationsPat
 	if err := RequireAdmin(id); err != nil {
 		return nil, err
 	}
+	s.integrationsMu.Lock()
+	defer s.integrationsMu.Unlock()
 	snap, err := s.Snapshot()
 	if err != nil {
 		return nil, err
@@ -692,54 +696,70 @@ func (s *SettingsService) UpdateIntegrations(id *Identity, patch IntegrationsPat
 		return nil, err
 	}
 
-	// 逐项落库（nil 字段不触碰）
-	if patch.AI.BaseURL != nil {
-		if err := s.Set(id, SettingAIBaseURL, aiBase, false); err != nil {
-			return nil, err
+	// 整份补丁在同一事务落库；事务内服务复用 Set 的加密/upsert 逻辑，但使用私有缓存。
+	var committed map[string]settingCacheEntry
+	if err := s.db.Transaction(func(tx *gorm.DB) error {
+		txSettings := NewSettingsService(tx, s.sec, s.cfg, nil)
+		set := func(key, value string, encrypt bool) error {
+			return txSettings.Set(id, key, value, encrypt)
 		}
-	}
-	if patch.AI.APIKey != nil {
-		if err := s.Set(id, SettingAIAPIKey, aiKey, true); err != nil {
-			return nil, err
+		if patch.AI.BaseURL != nil {
+			if err := set(SettingAIBaseURL, aiBase, false); err != nil {
+				return err
+			}
 		}
-	}
-	if patch.AI.Model != nil {
-		if err := s.Set(id, SettingAIModel, aiModel, false); err != nil {
-			return nil, err
+		if patch.AI.APIKey != nil {
+			if err := set(SettingAIAPIKey, aiKey, true); err != nil {
+				return err
+			}
 		}
-	}
-	if patch.Feishu.AppID != nil {
-		if err := s.Set(id, SettingFeishuAppID, fsAppID, false); err != nil {
-			return nil, err
+		if patch.AI.Model != nil {
+			if err := set(SettingAIModel, aiModel, false); err != nil {
+				return err
+			}
 		}
-	}
-	if patch.Feishu.AppSecret != nil {
-		if err := s.Set(id, SettingFeishuAppSecret, fsSecret, true); err != nil {
-			return nil, err
+		if patch.Feishu.AppID != nil {
+			if err := set(SettingFeishuAppID, fsAppID, false); err != nil {
+				return err
+			}
 		}
-	}
-	if patch.Gitlab.BaseURL != nil {
-		if err := s.Set(id, SettingGitlabBaseURL, glBase, false); err != nil {
-			return nil, err
+		if patch.Feishu.AppSecret != nil {
+			if err := set(SettingFeishuAppSecret, fsSecret, true); err != nil {
+				return err
+			}
 		}
-	}
-	if patch.Gitlab.APIToken != nil {
-		if err := s.Set(id, SettingGitlabAPIToken, glToken, true); err != nil {
-			return nil, err
+		if patch.Gitlab.BaseURL != nil {
+			if err := set(SettingGitlabBaseURL, glBase, false); err != nil {
+				return err
+			}
 		}
-	}
-	if patch.Figma.URL != nil {
-		if err := s.Set(id, SettingFigmaMCPURL, figmaURL, false); err != nil {
-			return nil, err
+		if patch.Gitlab.APIToken != nil {
+			if err := set(SettingGitlabAPIToken, glToken, true); err != nil {
+				return err
+			}
 		}
-	}
-	if patch.Figma.AccessToken != nil {
-		if err := s.Set(id, SettingFigmaMCPAccessToken, figmaToken, true); err != nil {
-			return nil, err
+		if patch.Figma.URL != nil {
+			if err := set(SettingFigmaMCPURL, figmaURL, false); err != nil {
+				return err
+			}
 		}
+		if patch.Figma.AccessToken != nil {
+			if err := set(SettingFigmaMCPAccessToken, figmaToken, true); err != nil {
+				return err
+			}
+		}
+		committed = txSettings.cache
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
-	// 保存即时生效：热重建（失败不影响已落库值，返回错误由 handler 500 提示重试）
+	// 仅在事务提交后一次性发布缓存，再按已提交快照重建 Holder。
+	s.mu.Lock()
+	for key, entry := range committed {
+		s.cache[key] = entry
+	}
+	s.mu.Unlock()
 	if err := s.Rebuild(); err != nil {
 		return nil, err
 	}

@@ -49,8 +49,12 @@ func (s *Server) CreateAIModel(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, Error{Message: "请求体格式错误"})
 		return
 	}
+	var displayName string
+	if req.DisplayName != nil {
+		displayName = *req.DisplayName
+	}
 	model, err := s.Settings.CreateAIModel(middleware.GetIdentity(c), service.AIModelInput{
-		APIFormat: req.ApiFormat, ModelID: req.ModelId, DisplayName: req.DisplayName,
+		APIFormat: req.ApiFormat, ModelID: req.ModelId, DisplayName: displayName,
 		BaseURL: req.BaseUrl, APIKey: req.ApiKey, Temperature: req.Temperature,
 		VisionEnabled: req.VisionEnabled, Enabled: req.Enabled,
 	})

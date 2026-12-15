@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -208,13 +209,15 @@ func TestFigmaIntegrationRejectsInvalidURLWithoutChanges(t *testing.T) {
 	before := getIntegrationsAs(t, engine, admin).Body.String()
 	originalHolder := holders.Figma.Get()
 
-	w = patchIntegrationsAs(t, engine, admin, `{"figma_mcp":{"url":"ftp://figma.example.com/mcp","access_token":"replacement-must-not-be-saved"}}`)
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("非法 Figma URL 状态=%d body=%s", w.Code, w.Body.String())
-	}
-	after := getIntegrationsAs(t, engine, admin).Body.String()
-	if after != before || holders.Figma.Get() != originalHolder {
-		t.Fatalf("非法 PATCH 改变配置或 Holder:\nbefore=%s\nafter=%s", before, after)
+	for _, invalidURL := range []string{"ftp://figma.example.com/mcp", "http://:8080", "http://userinfo@:8080"} {
+		w = patchIntegrationsAs(t, engine, admin, fmt.Sprintf(`{"figma_mcp":{"url":%q,"access_token":"replacement-must-not-be-saved"}}`, invalidURL))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("非法 Figma URL %q 状态=%d body=%s", invalidURL, w.Code, w.Body.String())
+		}
+		after := getIntegrationsAs(t, engine, admin).Body.String()
+		if after != before || holders.Figma.Get() != originalHolder {
+			t.Fatalf("非法 PATCH %q 改变配置或 Holder:\nbefore=%s\nafter=%s", invalidURL, before, after)
+		}
 	}
 }
 

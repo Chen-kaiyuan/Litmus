@@ -234,6 +234,8 @@ func TestAIModelInputValidation(t *testing.T) {
 		{name: "Base URL", mutate: func(in *AIModelInput) { in.BaseURL = "" }},
 		{name: "Base URL 畸形", mutate: func(in *AIModelInput) { in.BaseURL = "://bad" }},
 		{name: "Base URL 非 HTTP", mutate: func(in *AIModelInput) { in.BaseURL = "ftp://ai.example.com/v1" }},
+		{name: "Base URL 仅端口", mutate: func(in *AIModelInput) { in.BaseURL = "http://:8080" }},
+		{name: "Base URL 空 Hostname 带 userinfo", mutate: func(in *AIModelInput) { in.BaseURL = "http://userinfo@:8080" }},
 		{name: "初始 API Key", mutate: func(in *AIModelInput) { in.APIKey = "" }},
 		{name: "温度过小", mutate: func(in *AIModelInput) { in.Temperature = -0.1 }},
 		{name: "温度过高", mutate: func(in *AIModelInput) { in.Temperature = 2.1 }},

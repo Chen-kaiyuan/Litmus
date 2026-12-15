@@ -797,7 +797,7 @@ export interface AIModelInfo {
 export interface CreateAIModelRequest {
   api_format: AIModelAPIFormat
   model_id: string
-  display_name: string
+  display_name?: string
   base_url: string
   api_key: string
   temperature: number

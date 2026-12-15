@@ -497,7 +497,7 @@ func validateAIModelFields(format, modelID, baseURL string, temperature float64)
 		return "", "", "", fmt.Errorf("%w: Base URL 不能为空", ErrInvalidArgument)
 	}
 	parsedURL, err := url.Parse(baseURL)
-	if err != nil || !parsedURL.IsAbs() || parsedURL.Host == "" || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
+	if err != nil || !parsedURL.IsAbs() || parsedURL.Hostname() == "" || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
 		return "", "", "", fmt.Errorf("%w: Base URL 必须是带 Host 的绝对 http/https URL", ErrInvalidArgument)
 	}
 	if math.IsNaN(temperature) || math.IsInf(temperature, 0) || temperature < 0 || temperature > 2 {

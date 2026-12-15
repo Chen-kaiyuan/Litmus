@@ -529,7 +529,7 @@ func TestFigmaSettingsRejectInvalidURLWithoutChanges(t *testing.T) {
 	}
 	originalHolder := holders.Figma.Get()
 
-	for _, invalidURL := range []string{"://bad", "figma.example.com/mcp", "ftp://figma.example.com/mcp", "http:///missing-host"} {
+	for _, invalidURL := range []string{"://bad", "figma.example.com/mcp", "ftp://figma.example.com/mcp", "http:///missing-host", "http://:8080", "http://userinfo@:8080"} {
 		var patch IntegrationsPatch
 		patch.Figma.URL = ptr(invalidURL)
 		patch.Figma.AccessToken = ptr("replacement-must-not-be-saved")
@@ -569,6 +569,51 @@ func TestFigmaSettingsRejectInvalidURLWithoutChanges(t *testing.T) {
 	}
 	if snap.Figma.Enabled || holders.Figma.Get() != nil {
 		t.Fatalf("历史非法 URL 不应启用或创建 Holder: %+v", snap.Figma)
+	}
+}
+
+func TestUpdateIntegrationsRollsBackDBAndCacheOnSecondFieldFailure(t *testing.T) {
+	admin, db := newSettingsDB(t)
+	actor := &Identity{UserID: admin.ID, IsAdmin: true}
+	holders := NewIntegrationHolders()
+	// 无加密密钥：先写 URL 成功，随后非空 Token 加密必然失败。
+	s := NewSettingsService(db, config.SecurityConfig{}, config.Default(), holders)
+	const originalURL = "http://figma.example.com/original"
+	const originalToken = "figma-original-token"
+	if err := s.Set(actor, SettingFigmaMCPURL, originalURL, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Set(actor, SettingFigmaMCPAccessToken, originalToken, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Rebuild(); err != nil {
+		t.Fatal(err)
+	}
+	originalHolder := holders.Figma.Get()
+
+	var patch IntegrationsPatch
+	patch.Figma.URL = ptr("http://figma.example.com/replacement")
+	patch.Figma.AccessToken = ptr("figma-replacement-token")
+	if _, err := s.UpdateIntegrations(actor, patch); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("缺少加密密钥 err=%v, want ErrInvalidArgument", err)
+	}
+	var row store.Setting
+	if err := db.Where("key = ?", SettingFigmaMCPURL).First(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	if row.Value != originalURL {
+		t.Fatalf("第二字段失败后 DB 首字段被部分提交: got %q want %q", row.Value, originalURL)
+	}
+	cachedURL, ok, err := s.Get(SettingFigmaMCPURL)
+	if err != nil || !ok || cachedURL != originalURL {
+		t.Fatalf("第二字段失败后缓存首字段改变: got %q ok=%t err=%v", cachedURL, ok, err)
+	}
+	cachedToken, ok, err := s.Get(SettingFigmaMCPAccessToken)
+	if err != nil || !ok || cachedToken != originalToken {
+		t.Fatalf("第二字段失败后缓存 Token 改变: got %q ok=%t err=%v", cachedToken, ok, err)
+	}
+	if holders.Figma.Get() != originalHolder {
+		t.Fatal("失败补丁不应替换 Figma Holder")
 	}
 }
 
