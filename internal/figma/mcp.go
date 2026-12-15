@@ -27,8 +27,9 @@ const (
 )
 
 var (
-	ErrMCPUnavailable = errors.New("Figma MCP 不可用")
-	ErrInvalidDesign  = errors.New("Figma 设计稿无效")
+	ErrMCPUnavailable  = errors.New("Figma MCP 不可用")
+	ErrMCPIncompatible = fmt.Errorf("%w: 工具不兼容", ErrMCPUnavailable)
+	ErrInvalidDesign   = errors.New("Figma 设计稿无效")
 )
 
 type DesignRef struct {
@@ -130,7 +131,7 @@ func (c *Client) Ping(ctx context.Context) error {
 	}
 	for _, name := range []string{designContextTool, screenshotTool} {
 		if !available[name] {
-			return fmt.Errorf("%w: MCP 服务缺少必需工具 %s", ErrMCPUnavailable, name)
+			return fmt.Errorf("%w: MCP 服务缺少必需工具 %s", ErrMCPIncompatible, name)
 		}
 	}
 	return nil

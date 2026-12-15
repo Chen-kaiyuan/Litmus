@@ -489,6 +489,9 @@ func TestClientPingRejectsMissingRequiredTools(t *testing.T) {
 			if !errors.Is(err, ErrMCPUnavailable) {
 				t.Fatalf("error=%v, want ErrMCPUnavailable", err)
 			}
+			if !errors.Is(err, ErrMCPIncompatible) {
+				t.Fatalf("error=%v, want ErrMCPIncompatible", err)
+			}
 			assertMethods(t, f.recordedRequests(), "initialize", "notifications/initialized", "tools/list")
 		})
 	}

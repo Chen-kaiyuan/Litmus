@@ -197,3 +197,15 @@ func TestUpdateIntegrationsGuard(t *testing.T) {
 		t.Fatalf("未登录 PATCH 状态码 = %d, 期望 401", w.Code)
 	}
 }
+
+func TestFigmaIntegrationDefaults(t *testing.T) {
+	engine, holders, admin, _ := integrationsAPIFixture(t)
+	w := getIntegrationsAs(t, engine, admin)
+	var info IntegrationInfo
+	if err := json.Unmarshal(w.Body.Bytes(), &info); err != nil {
+		t.Fatal(err)
+	}
+	if info.FigmaMcp.Url != "" || info.FigmaMcp.AccessToken != nil || info.FigmaMcp.Enabled || holders.Figma.Get() != nil {
+		t.Fatalf("Figma 默认配置应为空且禁用: %+v", info.FigmaMcp)
+	}
+}

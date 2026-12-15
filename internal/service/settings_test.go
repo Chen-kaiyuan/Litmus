@@ -3,10 +3,12 @@ package service
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -14,6 +16,7 @@ import (
 
 	"github.com/Chen-kaiyuan/Litmus/internal/ai"
 	"github.com/Chen-kaiyuan/Litmus/internal/config"
+	"github.com/Chen-kaiyuan/Litmus/internal/figma"
 	"github.com/Chen-kaiyuan/Litmus/internal/store"
 )
 
@@ -441,5 +444,108 @@ func TestLegacyAIModelMigrationSkipsMockAndIncompleteConfig(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestFigmaSettingsEncryptMaskAndRebuild(t *testing.T) {
+	admin, db := newSettingsDB(t)
+	actor := &Identity{UserID: admin.ID, IsAdmin: true}
+	holders := NewIntegrationHolders()
+	s := NewSettingsService(db, testSettingsKey(), config.Default(), holders)
+	const url = "http://figma.example.com/mcp"
+	const token = "figma-secret-token"
+	update := func(url, token *string) error {
+		var patch IntegrationsPatch
+		patch.Figma.URL = url
+		patch.Figma.AccessToken = token
+		_, err := s.UpdateIntegrations(actor, patch)
+		return err
+	}
+	if err := update(ptr(url), ptr(token)); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := s.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snap.Figma.Enabled || snap.Figma.URL != url || snap.Figma.AccessToken != token || holders.Figma.Get() == nil {
+		t.Fatalf("Figma 快照/Holder 异常: %+v holder=%v", snap.Figma, holders.Figma.Get() != nil)
+	}
+	view, err := s.IntegrationView(actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !view.Figma.Enabled || view.Figma.AccessToken == nil || *view.Figma.AccessToken != "figm****oken" {
+		t.Fatalf("Figma 管理视图异常: %+v", view.Figma)
+	}
+	var setting store.Setting
+	if err := db.Where("key = ?", SettingFigmaMCPAccessToken).First(&setting).Error; err != nil {
+		t.Fatal(err)
+	}
+	if setting.Value == token || !setting.Encrypted {
+		t.Fatal("Figma Token 明文落库")
+	}
+	plain, err := store.Decrypt(testEncryptionKey(t), setting.Value)
+	if err != nil || string(plain) != token {
+		t.Fatalf("Figma Token 解密失败: %v", err)
+	}
+
+	// service 层 nil 表示不修改；显式空串清空 Token，但 URL 完整时仍保持启用。
+	if err := update(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = s.Snapshot()
+	if snap.Figma.AccessToken != token {
+		t.Fatal("缺省不应清空 Figma Token")
+	}
+	if err := update(nil, ptr("")); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = s.Snapshot()
+	if snap.Figma.AccessToken != "" || !snap.Figma.Enabled || holders.Figma.Get() == nil {
+		t.Fatalf("无 Token 不应禁用 Figma: %+v", snap.Figma)
+	}
+	if err := update(ptr(""), nil); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = s.Snapshot()
+	if snap.Figma.Enabled || holders.Figma.Get() != nil {
+		t.Fatalf("空 URL 应禁用 Figma: %+v", snap.Figma)
+	}
+}
+
+func TestGenerationOptionsOnlyExposeEnabledSafeModels(t *testing.T) {
+	holders := NewIntegrationHolders()
+	holders.AI.Set(AIRuntime{
+		DefaultModelID: 7,
+		Models: map[int64]AIModelRuntime{
+			7: {ID: 7, DisplayName: "默认模型", Model: "gpt-safe", Vision: true, Enabled: true},
+			8: {ID: 8, DisplayName: "停用模型", Model: "gpt-disabled", Enabled: false},
+		},
+	})
+	holders.Figma.Set(figma.NewClient("http://figma.example.com/mcp", ""))
+	s := &SettingsService{holders: holders}
+	got, err := s.GenerationOptions(&Identity{UserID: 9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.FigmaMCPEnabled || len(got.Models) != 1 {
+		t.Fatalf("GenerationOptions=%+v", got)
+	}
+	model := got.Models[0]
+	if model.ID != 7 || model.DisplayName != "默认模型" || model.ModelID != "gpt-safe" || !model.IsDefault || !model.VisionEnabled {
+		t.Fatalf("模型选项异常: %+v", model)
+	}
+	encoded, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"base_url", "api_key", "access_token", "Provider", "停用模型"} {
+		if strings.Contains(string(encoded), forbidden) {
+			t.Fatalf("生成选项包含 %q: %s", forbidden, encoded)
+		}
+	}
+	if _, err := s.GenerationOptions(nil); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("未登录 err=%v, want ErrForbidden", err)
 	}
 }

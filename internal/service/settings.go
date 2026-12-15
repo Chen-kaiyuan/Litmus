@@ -22,9 +22,11 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,6 +38,7 @@ import (
 	"github.com/Chen-kaiyuan/Litmus/internal/ai"
 	"github.com/Chen-kaiyuan/Litmus/internal/config"
 	"github.com/Chen-kaiyuan/Litmus/internal/feishu"
+	"github.com/Chen-kaiyuan/Litmus/internal/figma"
 	"github.com/Chen-kaiyuan/Litmus/internal/gitlab"
 	"github.com/Chen-kaiyuan/Litmus/internal/store"
 )
@@ -54,6 +57,9 @@ const (
 	// SettingGitlabLegacyLitmusProjectID 存量单项目映射的 litmus 项目 ID（config 种子），
 	// 用于首启迁移到 projects.gitlab_project_id（见 migrateLegacyGitlabMapping）。
 	SettingGitlabLegacyLitmusProjectID = "gitlab.legacy_litmus_project_id"
+
+	SettingFigmaMCPURL         = "figma_mcp.url"
+	SettingFigmaMCPAccessToken = "figma_mcp.access_token" // 敏感（加密落库）
 )
 
 // IntegrationsSnapshot 三组集成配置的结构化快照（装配/热重建用）：
@@ -74,6 +80,11 @@ type IntegrationsSnapshot struct {
 		BaseURL  string
 		APIToken string
 		Enabled  bool
+	}
+	Figma struct {
+		URL         string
+		AccessToken string
+		Enabled     bool
 	}
 }
 
@@ -125,6 +136,7 @@ type IntegrationHolders struct {
 	FeishuFetch  *Holder[FeishuFetcher]
 	FeishuClient *Holder[*feishu.Client]
 	Gitlab       *Holder[*gitlab.Client]
+	Figma        *Holder[figma.DesignFetcher]
 }
 
 // NewIntegrationHolders 构造空容器集（值由 Rebuild 注入；FeishuFetcher 为函数类型，
@@ -135,6 +147,7 @@ func NewIntegrationHolders() *IntegrationHolders {
 		FeishuFetch:  NewHolder[FeishuFetcher](nil),
 		FeishuClient: NewHolder[*feishu.Client](nil),
 		Gitlab:       NewHolder[*gitlab.Client](nil),
+		Figma:        NewHolder[figma.DesignFetcher](nil),
 	}
 }
 
@@ -155,6 +168,10 @@ type IntegrationsPatch struct {
 		BaseURL  *string
 		APIToken *string
 	}
+	Figma struct {
+		URL         *string
+		AccessToken *string
+	}
 }
 
 // IntegrationView GET/PATCH /integrations 的脱敏视图：敏感字段为掩码（未配置为 nil）。
@@ -174,6 +191,11 @@ type IntegrationView struct {
 		BaseURL  string
 		APIToken *string
 		Enabled  bool
+	}
+	Figma struct {
+		URL         string
+		AccessToken *string
+		Enabled     bool
 	}
 }
 
@@ -434,9 +456,16 @@ func (s *SettingsService) Snapshot() (IntegrationsSnapshot, error) {
 	if snap.Gitlab.APIToken, err = pick(SettingGitlabAPIToken, s.cfg.Gitlab.APIToken); err != nil {
 		return snap, err
 	}
+	if snap.Figma.URL, err = pick(SettingFigmaMCPURL, ""); err != nil {
+		return snap, err
+	}
+	if snap.Figma.AccessToken, err = pick(SettingFigmaMCPAccessToken, ""); err != nil {
+		return snap, err
+	}
 	snap.AI.Enabled = aiConfigComplete(s.cfg.AI.Type, snap.AI.BaseURL, snap.AI.APIKey, snap.AI.Model)
 	snap.Feishu.Enabled = snap.Feishu.AppID != "" && snap.Feishu.AppKey != ""
 	snap.Gitlab.Enabled = snap.Gitlab.BaseURL != "" && snap.Gitlab.APIToken != ""
+	snap.Figma.Enabled = strings.TrimSpace(snap.Figma.URL) != ""
 	return snap, nil
 }
 
@@ -496,7 +525,40 @@ func (s *SettingsService) rebuild() error {
 		gitlabClient = gitlab.NewClient(snap.Gitlab.BaseURL, snap.Gitlab.APIToken)
 	}
 	s.holders.Gitlab.Set(gitlabClient)
+
+	var figmaFetch figma.DesignFetcher
+	if snap.Figma.Enabled {
+		figmaFetch = figma.NewClient(snap.Figma.URL, snap.Figma.AccessToken)
+	}
+	s.holders.Figma.Set(figmaFetch)
 	return nil
+}
+
+// TestFigmaMCP 使用候选或已保存配置执行真实 MCP 握手与工具检查，不持久化候选值。
+func (s *SettingsService) TestFigmaMCP(actor *Identity, candidateURL, candidateToken string) error {
+	if err := RequireAdmin(actor); err != nil {
+		return err
+	}
+	snap, err := s.Snapshot()
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(candidateURL) == "" {
+		candidateURL = snap.Figma.URL
+	}
+	if candidateToken == "" {
+		candidateToken = snap.Figma.AccessToken
+	}
+	if strings.TrimSpace(candidateURL) == "" {
+		return fmt.Errorf("%w: Figma MCP URL 不能为空", ErrInvalidArgument)
+	}
+	parsedURL, parseErr := url.Parse(candidateURL)
+	if parseErr != nil || parsedURL.Host == "" || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
+		return fmt.Errorf("%w: Figma MCP URL 非法", ErrInvalidArgument)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return figma.NewClient(candidateURL, candidateToken).Ping(ctx)
 }
 
 // buildAIRuntime 按快照与 config 构建 AI 运行时（settings 值覆盖 config 值；type/
@@ -544,6 +606,9 @@ func (s *SettingsService) IntegrationView(id *Identity) (*IntegrationView, error
 	view.Gitlab.BaseURL = snap.Gitlab.BaseURL
 	view.Gitlab.APIToken = maskedPtr(snap.Gitlab.APIToken)
 	view.Gitlab.Enabled = snap.Gitlab.Enabled
+	view.Figma.URL = snap.Figma.URL
+	view.Figma.AccessToken = maskedPtr(snap.Figma.AccessToken)
+	view.Figma.Enabled = snap.Figma.Enabled
 	return view, nil
 }
 
@@ -581,6 +646,13 @@ func (s *SettingsService) UpdateIntegrations(id *Identity, patch IntegrationsPat
 	}
 	if patch.Gitlab.APIToken != nil {
 		glToken = *patch.Gitlab.APIToken
+	}
+	figmaURL, figmaToken := snap.Figma.URL, snap.Figma.AccessToken
+	if patch.Figma.URL != nil {
+		figmaURL = *patch.Figma.URL
+	}
+	if patch.Figma.AccessToken != nil {
+		figmaToken = *patch.Figma.AccessToken
 	}
 
 	// 组内完整性（全配或全空；沿用各集成段 fail-fast 语义，防止保存出不可用配置）
@@ -632,6 +704,16 @@ func (s *SettingsService) UpdateIntegrations(id *Identity, patch IntegrationsPat
 	}
 	if patch.Gitlab.APIToken != nil {
 		if err := s.Set(id, SettingGitlabAPIToken, glToken, true); err != nil {
+			return nil, err
+		}
+	}
+	if patch.Figma.URL != nil {
+		if err := s.Set(id, SettingFigmaMCPURL, figmaURL, false); err != nil {
+			return nil, err
+		}
+	}
+	if patch.Figma.AccessToken != nil {
+		if err := s.Set(id, SettingFigmaMCPAccessToken, figmaToken, true); err != nil {
 			return nil, err
 		}
 	}

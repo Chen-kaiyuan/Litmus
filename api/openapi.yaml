@@ -2918,6 +2918,209 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+  /api/v1/ai-models:
+    get:
+      operationId: listAIModels
+      summary: AI 模型列表（仅全局管理员）
+      tags: ["系统集成"]
+      responses:
+        "200":
+          description: 模型列表（API Key 仅返回掩码）
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/AIModelInfo"
+        "401":
+          description: 未认证
+        "403":
+          description: 非全局管理员
+    post:
+      operationId: createAIModel
+      summary: 创建 AI 模型（仅全局管理员）
+      tags: ["系统集成"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateAIModelRequest"
+      responses:
+        "201":
+          description: 创建成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AIModelInfo"
+        "400":
+          description: 字段非法
+        "401":
+          description: 未认证
+        "403":
+          description: 非全局管理员
+  /api/v1/ai-models/{modelId}:
+    parameters:
+      - name: modelId
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/Id"
+    patch:
+      operationId: updateAIModel
+      summary: 更新 AI 模型（仅全局管理员；API Key 缺省或空串不修改）
+      tags: ["系统集成"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateAIModelRequest"
+      responses:
+        "200":
+          description: 更新成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AIModelInfo"
+        "400":
+          description: 字段非法
+        "401":
+          description: 未认证
+        "403":
+          description: 非全局管理员
+        "404":
+          description: 模型不存在
+        "409":
+          description: 默认模型状态冲突
+    delete:
+      operationId: deleteAIModel
+      summary: 删除 AI 模型（仅全局管理员）
+      tags: ["系统集成"]
+      responses:
+        "204":
+          description: 删除成功
+        "401":
+          description: 未认证
+        "403":
+          description: 非全局管理员
+        "404":
+          description: 模型不存在
+        "409":
+          description: 默认模型或仍被生成会话引用
+  /api/v1/ai-models/{modelId}/default:
+    parameters:
+      - name: modelId
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/Id"
+    post:
+      operationId: setDefaultAIModel
+      summary: 设置默认 AI 模型（仅全局管理员；模型必须启用）
+      tags: ["系统集成"]
+      responses:
+        "204":
+          description: 设置成功
+        "400":
+          description: 模型未启用
+        "401":
+          description: 未认证
+        "403":
+          description: 非全局管理员
+        "404":
+          description: 模型不存在
+        "409":
+          description: 默认模型状态冲突
+  /api/v1/ai-models/test:
+    post:
+      operationId: testAIModelCandidate
+      summary: 测试未保存的 AI 模型候选配置（仅全局管理员）
+      tags: ["系统集成"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TestAIModelRequest"
+      responses:
+        "204":
+          description: 连接与最小生成请求成功
+        "400":
+          description: 字段非法
+        "401":
+          description: 未认证
+        "403":
+          description: 非全局管理员
+        "502":
+          description: AI 上游连接或响应失败
+  /api/v1/ai-models/{modelId}/test:
+    parameters:
+      - name: modelId
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/Id"
+    post:
+      operationId: testSavedAIModel
+      summary: 测试已保存 AI 模型（仅全局管理员；API Key 留空复用已存密钥）
+      tags: ["系统集成"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TestAIModelRequest"
+      responses:
+        "204":
+          description: 连接与最小生成请求成功
+        "400":
+          description: 字段非法或模型未启用
+        "401":
+          description: 未认证
+        "403":
+          description: 非全局管理员
+        "404":
+          description: 模型不存在
+        "502":
+          description: AI 上游连接或响应失败
+  /api/v1/generation-options:
+    get:
+      operationId: getGenerationOptions
+      summary: 查询生成可用模型与 Figma MCP 状态（登录用户）
+      tags: ["AI 生成会话"]
+      responses:
+        "200":
+          description: 仅含启用模型的安全选项，不包含 URL 或任何密钥
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GenerationOptions"
+        "401":
+          description: 未认证
+  /api/v1/integrations/figma_mcp/test:
+    post:
+      operationId: testFigmaMCPConnection
+      summary: 测试候选或已保存 Figma MCP 配置（仅全局管理员）
+      description: URL 留空使用已保存 URL；Token 留空复用已保存 Token；候选配置不持久化。
+      tags: ["系统集成"]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TestFigmaMCPRequest"
+      responses:
+        "204":
+          description: MCP 握手及必需工具检查成功
+        "400":
+          description: 字段非法或 MCP 工具不兼容
+        "401":
+          description: 未认证
+        "403":
+          description: 非全局管理员
+        "502":
+          description: MCP 网络、上游连接或响应失败
   /api/v1/integrations:
     get:
       operationId: getIntegrations
@@ -7281,6 +7484,135 @@ components:
           description: 我的待办（指派给我的未终态缺陷，按更新时间倒序，最多 10 条；无 defects:read 身份权限时为空）
           items:
             $ref: "#/components/schemas/OverviewTodoItem"
+    AIModelInfo:
+      type: object
+      description: 自定义 AI 模型管理视图（API Key 仅返回掩码，不返回密文）
+      required: [id, api_format, model_id, display_name, base_url, api_key, temperature, vision_enabled, enabled, is_default, created_at, updated_at]
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        api_format:
+          type: string
+          description: openai-chat / openai-responses / anthropic-messages
+        model_id:
+          type: string
+        display_name:
+          type: string
+        base_url:
+          type: string
+        api_key:
+          type: string
+          nullable: true
+          description: 已配置为脱敏掩码，不明文回读
+        temperature:
+          type: number
+          format: double
+        vision_enabled:
+          type: boolean
+        enabled:
+          type: boolean
+        is_default:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    CreateAIModelRequest:
+      type: object
+      required: [api_format, model_id, display_name, base_url, api_key, temperature, vision_enabled, enabled]
+      properties:
+        api_format:
+          type: string
+        model_id:
+          type: string
+        display_name:
+          type: string
+        base_url:
+          type: string
+        api_key:
+          type: string
+        temperature:
+          type: number
+          format: double
+        vision_enabled:
+          type: boolean
+        enabled:
+          type: boolean
+    UpdateAIModelRequest:
+      type: object
+      description: 至少提供一个字段；API Key 缺省或空串保留原密钥
+      properties:
+        api_format:
+          type: string
+        model_id:
+          type: string
+        display_name:
+          type: string
+        base_url:
+          type: string
+        api_key:
+          type: string
+        temperature:
+          type: number
+          format: double
+        vision_enabled:
+          type: boolean
+        enabled:
+          type: boolean
+    TestAIModelRequest:
+      type: object
+      required: [api_format, model_id, base_url]
+      properties:
+        api_format:
+          type: string
+        model_id:
+          type: string
+        display_name:
+          type: string
+        base_url:
+          type: string
+        api_key:
+          type: string
+          description: 候选测试必填；已保存模型测试可留空复用原密钥
+        temperature:
+          type: number
+          format: double
+    AIModelOption:
+      type: object
+      description: 生成模型安全选项（不包含 Base URL 或 API Key）
+      required: [id, display_name, model_id, is_default, vision_enabled]
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        display_name:
+          type: string
+        model_id:
+          type: string
+        is_default:
+          type: boolean
+        vision_enabled:
+          type: boolean
+    GenerationOptions:
+      type: object
+      required: [models, figma_mcp_enabled]
+      properties:
+        models:
+          type: array
+          items:
+            $ref: "#/components/schemas/AIModelOption"
+        figma_mcp_enabled:
+          type: boolean
+    TestFigmaMCPRequest:
+      type: object
+      properties:
+        url:
+          type: string
+          description: 留空使用已保存 URL
+        access_token:
+          type: string
+          description: 留空复用已保存 Token
     IntegrationInfo:
       type: object
       description: 系统集成配置视图（GET/PATCH /integrations；敏感字段脱敏，未配置为 null）
@@ -7288,6 +7620,7 @@ components:
         - ai
         - feishu
         - gitlab
+        - figma_mcp
       properties:
         ai:
           type: object
@@ -7350,6 +7683,21 @@ components:
             enabled:
               type: boolean
               description: GitLab 出向同步当前是否可用（base_url 与 api_token 均已配置；入向 webhook secret 走 config.yaml，不在本视图）
+        figma_mcp:
+          type: object
+          description: Figma MCP 连接参数（Token 可选；URL 非空即启用）
+          required: [url, access_token, enabled]
+          properties:
+            url:
+              type: string
+              description: Streamable HTTP MCP 端点
+            access_token:
+              type: string
+              nullable: true
+              description: 可选 Bearer Token（已配置返回脱敏掩码，未配置为 null）
+            enabled:
+              type: boolean
+              description: URL 完整且客户端已创建
     UpdateIntegrationsRequest:
       type: object
       description: 修改系统集成配置（至少提供一组内任一字段；敏感字段三态：缺省/空串=不修改、null=清空（禁用该集成）、传值=更新；非敏感字段传值即覆盖；组内须全配或全空，否则 400）
@@ -7402,6 +7750,22 @@ components:
               nullable: true
               maxLength: 512
               description: 新出向同步令牌（敏感：缺省或空串=不修改，显式传 null=清空（禁用 GitLab 出向））
+              x-go-type: nullable.Nullable[string]
+              x-go-type-import:
+                path: github.com/oapi-codegen/nullable
+              x-go-type-skip-optional-pointer: true
+        figma_mcp:
+          type: object
+          properties:
+            url:
+              type: string
+              maxLength: 512
+              description: 新 Figma MCP URL（传空串清空；缺省不改）
+            access_token:
+              type: string
+              nullable: true
+              maxLength: 512
+              description: 新可选 Bearer Token（缺省或空串不修改，显式 null 清空）
               x-go-type: nullable.Nullable[string]
               x-go-type-import:
                 path: github.com/oapi-codegen/nullable

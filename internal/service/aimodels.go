@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -65,6 +66,19 @@ type AIModelView struct {
 	UpdatedAt     time.Time
 }
 
+type AIModelOption struct {
+	ID            int64  `json:"id"`
+	DisplayName   string `json:"display_name"`
+	ModelID       string `json:"model_id"`
+	IsDefault     bool   `json:"is_default"`
+	VisionEnabled bool   `json:"vision_enabled"`
+}
+
+type GenerationOptions struct {
+	Models          []AIModelOption `json:"models"`
+	FigmaMCPEnabled bool            `json:"figma_mcp_enabled"`
+}
+
 // ListAIModels 返回全部模型（仅全局管理员），按 ID 升序。
 func (s *SettingsService) ListAIModels(actor *Identity) ([]AIModelView, error) {
 	if err := RequireAdmin(actor); err != nil {
@@ -83,6 +97,30 @@ func (s *SettingsService) ListAIModels(actor *Identity) ([]AIModelView, error) {
 		views = append(views, newAIModelView(row, plain))
 	}
 	return views, nil
+}
+
+// GenerationOptions 返回登录用户可生成时选择的启用模型与 Figma 可用状态，不包含连接密钥。
+func (s *SettingsService) GenerationOptions(actor *Identity) (GenerationOptions, error) {
+	if err := RequireLogin(actor); err != nil {
+		return GenerationOptions{}, err
+	}
+	out := GenerationOptions{Models: []AIModelOption{}}
+	if s.holders == nil {
+		return out, nil
+	}
+	runtime := s.holders.AI.Get()
+	for _, model := range runtime.Models {
+		if !model.Enabled {
+			continue
+		}
+		out.Models = append(out.Models, AIModelOption{
+			ID: model.ID, DisplayName: model.DisplayName, ModelID: model.Model,
+			IsDefault: model.ID == runtime.DefaultModelID, VisionEnabled: model.Vision,
+		})
+	}
+	sort.Slice(out.Models, func(i, j int) bool { return out.Models[i].ID < out.Models[j].ID })
+	out.FigmaMCPEnabled = s.holders.Figma.Get() != nil
+	return out, nil
 }
 
 // CreateAIModel 创建模型，候选运行时构建成功且事务提交后立即发布。

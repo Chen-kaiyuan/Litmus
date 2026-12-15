@@ -774,6 +774,77 @@ export interface UpdateJobRoleRequest {
   permissions?: string[] | null
 }
 
+// ---- AI models / generation options（模型管理与安全生成选项）----
+
+export type AIModelAPIFormat = 'openai-chat' | 'openai-responses' | 'anthropic-messages'
+
+export interface AIModelInfo {
+  id: string
+  api_format: AIModelAPIFormat
+  model_id: string
+  display_name: string
+  base_url: string
+  /** 脱敏掩码；未配置为 null，不含明文或密文 */
+  api_key: string | null
+  temperature: number
+  vision_enabled: boolean
+  enabled: boolean
+  is_default: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface CreateAIModelRequest {
+  api_format: AIModelAPIFormat
+  model_id: string
+  display_name: string
+  base_url: string
+  api_key: string
+  temperature: number
+  vision_enabled: boolean
+  enabled: boolean
+}
+
+export interface UpdateAIModelRequest {
+  api_format?: AIModelAPIFormat
+  model_id?: string
+  display_name?: string
+  base_url?: string
+  /** 缺省或空串保留原密钥 */
+  api_key?: string
+  temperature?: number
+  vision_enabled?: boolean
+  enabled?: boolean
+}
+
+export interface TestAIModelRequest {
+  api_format: AIModelAPIFormat
+  model_id: string
+  display_name?: string
+  base_url: string
+  /** 已保存模型测试可留空复用原密钥 */
+  api_key?: string
+  temperature?: number
+}
+
+export interface AIModelOption {
+  id: string
+  display_name: string
+  model_id: string
+  is_default: boolean
+  vision_enabled: boolean
+}
+
+export interface GenerationOptions {
+  models: AIModelOption[]
+  figma_mcp_enabled: boolean
+}
+
+export interface TestFigmaMCPRequest {
+  url?: string
+  access_token?: string
+}
+
 // ---- integrations（系统集成配置，仅全局管理员）----
 
 /** AI Provider 连接参数视图（敏感字段为掩码或 null，无明文回读） */
@@ -799,10 +870,18 @@ export interface IntegrationGitlab {
   enabled: boolean
 }
 
+export interface IntegrationFigmaMCP {
+  url: string
+  /** 可选 Bearer Token；已配置为掩码，未配置为 null */
+  access_token: string | null
+  enabled: boolean
+}
+
 export interface IntegrationInfo {
   ai: IntegrationAI
   feishu: IntegrationFeishu
   gitlab: IntegrationGitlab
+  figma_mcp: IntegrationFigmaMCP
 }
 
 /** PATCH /integrations 入参（各组可选；敏感字段缺省/空串=不修改、null=清空禁用、传值=更新） */
@@ -819,6 +898,10 @@ export interface UpdateIntegrationsRequest {
   gitlab?: {
     base_url?: string
     api_token?: string | null
+  }
+  figma_mcp?: {
+    url?: string
+    access_token?: string | null
   }
 }
 
