@@ -27,6 +27,7 @@ type fakeRPCRequest struct {
 	ID      json.RawMessage `json:"id"`
 	Method  string          `json:"method"`
 	Params  json.RawMessage `json:"params"`
+	ctx     context.Context
 }
 
 type fakeMCPRequest struct {
@@ -44,6 +45,8 @@ type fakeMCPServer struct {
 	screenshot     []byte
 	screenshotMIME string
 	screenshotData *string
+	sse            bool
+	holdSSE        bool
 	override       func(http.ResponseWriter, fakeRPCRequest) bool
 	server         *httptest.Server
 	mu             sync.Mutex
@@ -110,6 +113,7 @@ func (f *fakeMCPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if req.JSONRPC != "2.0" {
 		f.t.Errorf("jsonrpc=%q, want 2.0", req.JSONRPC)
 	}
+	req.ctx = r.Context()
 
 	sessionID := r.Header.Get("Mcp-Session-Id")
 	if req.Method == "initialize" {
@@ -145,7 +149,7 @@ func (f *fakeMCPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch req.Method {
 	case "initialize":
-		writeFakeRPCResult(w, req.ID, map[string]any{
+		f.writeResult(w, r, req.ID, map[string]any{
 			"protocolVersion": "2024-11-05",
 			"capabilities":    map[string]any{"tools": map[string]any{}},
 			"serverInfo":      map[string]string{"name": "fake-figma", "version": "1.0"},
@@ -157,7 +161,7 @@ func (f *fakeMCPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		for _, name := range f.tools {
 			tools = append(tools, map[string]string{"name": name})
 		}
-		writeFakeRPCResult(w, req.ID, map[string]any{"tools": tools})
+		f.writeResult(w, r, req.ID, map[string]any{"tools": tools})
 	case "tools/call":
 		var params struct {
 			Name      string            `json:"name"`
@@ -174,13 +178,13 @@ func (f *fakeMCPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			for _, text := range f.contextText {
 				content = append(content, map[string]string{"type": "text", "text": text})
 			}
-			writeFakeRPCResult(w, req.ID, map[string]any{"content": content, "isError": false})
+			f.writeResult(w, r, req.ID, map[string]any{"content": content, "isError": false})
 		case testScreenshotTool:
 			data := base64.StdEncoding.EncodeToString(f.screenshot)
 			if f.screenshotData != nil {
 				data = *f.screenshotData
 			}
-			writeFakeRPCResult(w, req.ID, map[string]any{
+			f.writeResult(w, r, req.ID, map[string]any{
 				"content": []map[string]string{{
 					"type":     "image",
 					"data":     data,
@@ -195,6 +199,26 @@ func (f *fakeMCPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		f.t.Errorf("unexpected method %q", req.Method)
 		writeFakeRPCError(w, req.ID, -32601, "method not found")
+	}
+}
+
+func (f *fakeMCPServer) writeResult(w http.ResponseWriter, r *http.Request, id json.RawMessage, result any) {
+	if !f.sse {
+		writeFakeRPCResult(w, id, result)
+		return
+	}
+	resultJSON, err := json.Marshal(result)
+	if err != nil {
+		f.t.Errorf("marshal SSE result: %v", err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	_, _ = io.WriteString(w, ": keepalive\n\n")
+	_, _ = io.WriteString(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":1}}\n\n")
+	_, _ = fmt.Fprintf(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\ndata: \"id\":%s,\ndata: \"result\":%s}\n\n", id, resultJSON)
+	if f.holdSSE {
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
 	}
 }
 
@@ -278,6 +302,77 @@ func TestClientPingAllowsOptionalBearerToken(t *testing.T) {
 	f := newFakeMCPServer(t, "")
 	if err := NewClient(f.server.URL, "").Ping(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestClientPingAcceptsMultilineSSEAndOpenStreams(t *testing.T) {
+	f := newFakeMCPServer(t, "required-token")
+	f.sse = true
+	f.holdSSE = true
+	client := NewClient(f.server.URL, "required-token")
+	client.httpClient.Timeout = time.Second
+	start := time.Now()
+	if err := client.Ping(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed >= 750*time.Millisecond {
+		t.Fatalf("Ping waited for SSE streams to close: %s", elapsed)
+	}
+	assertMethods(t, f.recordedRequests(), "initialize", "notifications/initialized", "tools/list")
+}
+
+func TestClientFetchSnapshotAcceptsSSEToolResponses(t *testing.T) {
+	f := newFakeMCPServer(t, "required-token")
+	f.sse = true
+	f.holdSSE = true
+	client := NewClient(f.server.URL, "required-token")
+	client.httpClient.Timeout = time.Second
+	start := time.Now()
+	got, err := client.FetchSnapshot(context.Background(), testDesignRef())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed >= 750*time.Millisecond {
+		t.Fatalf("FetchSnapshot waited for SSE streams to close: %s", elapsed)
+	}
+	if got.Content != "design context" || !bytes.Equal(got.Screenshot, testPNG()) || got.ScreenshotMIME != "image/png" {
+		t.Fatalf("snapshot=%+v", got)
+	}
+	assertMethods(t, f.recordedRequests(), "initialize", "notifications/initialized", "tools/call", "tools/call")
+}
+
+func TestClientRejectsSSEThatEndsWithoutTargetResponse(t *testing.T) {
+	f := newFakeMCPServer(t, "")
+	f.override = func(w http.ResponseWriter, req fakeRPCRequest) bool {
+		if req.Method != "initialize" {
+			return false
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n")
+		return true
+	}
+	err := NewClient(f.server.URL, "").Ping(context.Background())
+	if !errors.Is(err, ErrMCPUnavailable) {
+		t.Fatalf("error=%v, want ErrMCPUnavailable", err)
+	}
+}
+
+func TestClientRejectsOversizedSSEResponse(t *testing.T) {
+	f := newFakeMCPServer(t, "")
+	f.override = func(w http.ResponseWriter, req fakeRPCRequest) bool {
+		if req.Method != "initialize" {
+			return false
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write(bytes.Repeat([]byte{'x'}, (8<<20)+1))
+		return true
+	}
+	err := NewClient(f.server.URL, "").Ping(context.Background())
+	if !errors.Is(err, ErrMCPUnavailable) {
+		t.Fatalf("error=%v, want ErrMCPUnavailable", err)
+	}
+	if !strings.Contains(err.Error(), "超过") {
+		t.Fatalf("error=%v, want response size error", err)
 	}
 }
 
@@ -610,6 +705,33 @@ func TestClientErrorsRedactBearerToken(t *testing.T) {
 	}
 }
 
+func TestClientJSONRPCErrorMessageUsesRedactedSummaryLimit(t *testing.T) {
+	const token = "super-secret-token"
+	f := newFakeMCPServer(t, token)
+	message := strings.Repeat("a", 300) + token + strings.Repeat("b", 400)
+	f.override = func(w http.ResponseWriter, req fakeRPCRequest) bool {
+		if req.Method != "initialize" {
+			return false
+		}
+		writeFakeRPCError(w, req.ID, -32000, message)
+		return true
+	}
+	err := NewClient(f.server.URL, token).Ping(context.Background())
+	if !errors.Is(err, ErrMCPUnavailable) {
+		t.Fatalf("error=%v, want ErrMCPUnavailable", err)
+	}
+	if strings.Contains(err.Error(), token) {
+		t.Fatalf("error leaked bearer token: %v", err)
+	}
+	wantSummary := strings.Repeat("a", 300) + "***" + strings.Repeat("b", 209) + "...（截断）"
+	if !strings.Contains(err.Error(), wantSummary) {
+		t.Fatalf("JSON-RPC error message was not limited to 512 redacted bytes: %v", err)
+	}
+	if strings.Contains(err.Error(), strings.Repeat("b", 210)) {
+		t.Fatalf("JSON-RPC error message was not truncated: %v", err)
+	}
+}
+
 func TestClientInvalidDesignErrorRedactsBearerToken(t *testing.T) {
 	const token = "super-secret-token"
 	f := newFakeMCPServer(t, token)
@@ -623,6 +745,86 @@ func TestClientInvalidDesignErrorRedactsBearerToken(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "***") {
 		t.Fatalf("error does not contain redaction marker: %v", err)
+	}
+}
+
+func TestClientPreCanceledContextPreservesCauseAndRedactsToken(t *testing.T) {
+	const token = "super-secret-token"
+	f := newFakeMCPServer(t, token)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	err := NewClient(f.server.URL+"/?access_token="+token, token).Ping(ctx)
+	if !errors.Is(err, ErrMCPUnavailable) {
+		t.Fatalf("error=%v, want ErrMCPUnavailable", err)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error=%v, want context.Canceled in chain", err)
+	}
+	if time.Since(start) > 500*time.Millisecond {
+		t.Fatal("pre-canceled request did not return promptly")
+	}
+	if strings.Contains(err.Error(), token) {
+		t.Fatalf("error leaked bearer token: %v", err)
+	}
+}
+
+func TestClientSSEReadPreservesContextCancellationAndDeadline(t *testing.T) {
+	tests := []struct {
+		name string
+		want error
+	}{
+		{name: "cancellation", want: context.Canceled},
+		{name: "deadline", want: context.DeadlineExceeded},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFakeMCPServer(t, "")
+			started := make(chan struct{})
+			f.override = func(w http.ResponseWriter, req fakeRPCRequest) bool {
+				if req.Method != "initialize" {
+					return false
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, ": waiting for response\n\n")
+				w.(http.Flusher).Flush()
+				close(started)
+				<-req.ctx.Done()
+				return true
+			}
+
+			ctx := context.Background()
+			cancel := func() {}
+			if tt.want == context.Canceled {
+				ctx, cancel = context.WithCancel(ctx)
+			} else {
+				var timeoutCancel context.CancelFunc
+				ctx, timeoutCancel = context.WithTimeout(ctx, 150*time.Millisecond)
+				cancel = timeoutCancel
+			}
+			defer cancel()
+			errCh := make(chan error, 1)
+			go func() { errCh <- NewClient(f.server.URL, "").Ping(ctx) }()
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("SSE response did not start")
+			}
+			if tt.want == context.Canceled {
+				cancel()
+			}
+			select {
+			case err := <-errCh:
+				if !errors.Is(err, ErrMCPUnavailable) {
+					t.Fatalf("error=%v, want ErrMCPUnavailable", err)
+				}
+				if !errors.Is(err, tt.want) {
+					t.Fatalf("error=%v, want %v in chain", err, tt.want)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("canceled SSE read did not return promptly")
+			}
+		})
 	}
 }
 

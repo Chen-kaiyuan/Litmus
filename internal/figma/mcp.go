@@ -1,6 +1,7 @@
 package figma
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"strings"
 	"time"
@@ -84,6 +86,19 @@ type mcpSession struct {
 	client    *Client
 	id        string
 	nextRPCID uint64
+}
+
+type mcpTransportError struct {
+	summary string
+	cause   error
+}
+
+func (e *mcpTransportError) Error() string {
+	return ErrMCPUnavailable.Error() + ": " + e.summary
+}
+
+func (e *mcpTransportError) Unwrap() []error {
+	return []error{ErrMCPUnavailable, e.cause}
 }
 
 type toolResult struct {
@@ -280,50 +295,155 @@ func (c *Client) do(ctx context.Context, request rpcRequest, session *mcpSession
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s 请求失败: %s", ErrMCPUnavailable, request.Method, c.redact(err.Error()))
+		return nil, c.transportError(fmt.Sprintf("%s 请求失败", request.Method), err)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxRPCResponseBytes+1))
+
+	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices || request.ID == nil || mediaType != "text/event-stream" {
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxRPCResponseBytes+1))
+		if err != nil {
+			return nil, c.transportError(fmt.Sprintf("读取 %s 响应失败", request.Method), err)
+		}
+		if len(body) > maxRPCResponseBytes {
+			return nil, fmt.Errorf("%w: %s 响应超过 %d 字节", ErrMCPUnavailable, request.Method, maxRPCResponseBytes)
+		}
+		if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+			return nil, fmt.Errorf("%w: %s 返回 HTTP %d（响应摘要: %s）",
+				ErrMCPUnavailable, request.Method, resp.StatusCode, c.responseSummary(body))
+		}
+		if request.ID == nil {
+			return nil, nil
+		}
+		result, err := c.parseJSONRPCResponse(body, *request.ID, request.Method)
+		if err != nil {
+			return nil, err
+		}
+		if request.Method == "initialize" && session != nil {
+			session.id = resp.Header.Get("Mcp-Session-Id")
+		}
+		return result, nil
+	}
+
+	result, err := c.readSSEResponse(ctx, resp.Body, *request.ID, request.Method)
 	if err != nil {
-		return nil, fmt.Errorf("%w: 读取 %s 响应失败: %s", ErrMCPUnavailable, request.Method, c.redact(err.Error()))
+		return nil, err
 	}
-	if len(body) > maxRPCResponseBytes {
-		return nil, fmt.Errorf("%w: %s 响应超过 %d 字节", ErrMCPUnavailable, request.Method, maxRPCResponseBytes)
+	if request.Method == "initialize" && session != nil {
+		session.id = resp.Header.Get("Mcp-Session-Id")
 	}
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, fmt.Errorf("%w: %s 返回 HTTP %d（响应摘要: %s）",
-			ErrMCPUnavailable, request.Method, resp.StatusCode, c.responseSummary(body))
-	}
-	if request.ID == nil {
-		return nil, nil
-	}
+	return result, nil
+}
+
+func (c *Client) parseJSONRPCResponse(body []byte, requestID uint64, method string) (json.RawMessage, error) {
 	if len(bytes.TrimSpace(body)) == 0 {
-		return nil, fmt.Errorf("%w: %s 返回空响应", ErrMCPUnavailable, request.Method)
+		return nil, fmt.Errorf("%w: %s 返回空响应", ErrMCPUnavailable, method)
 	}
 	var parsed rpcResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return nil, fmt.Errorf("%w: 解析 %s 响应失败: %v（响应摘要: %s）",
-			ErrMCPUnavailable, request.Method, err, c.responseSummary(body))
-	}
-	if parsed.JSONRPC != "2.0" {
-		return nil, fmt.Errorf("%w: %s 响应 JSON-RPC 版本非法", ErrMCPUnavailable, request.Method)
+			ErrMCPUnavailable, method, err, c.responseSummary(body))
 	}
 	var responseID uint64
-	if err := json.Unmarshal(parsed.ID, &responseID); err != nil || responseID != *request.ID {
-		return nil, fmt.Errorf("%w: %s 响应 ID 不匹配", ErrMCPUnavailable, request.Method)
+	if err := json.Unmarshal(parsed.ID, &responseID); err != nil || responseID != requestID {
+		return nil, fmt.Errorf("%w: %s 响应 ID 不匹配", ErrMCPUnavailable, method)
+	}
+	return c.validateRPCResponse(parsed, method)
+}
+
+func (c *Client) validateRPCResponse(parsed rpcResponse, method string) (json.RawMessage, error) {
+	if parsed.JSONRPC != "2.0" {
+		return nil, fmt.Errorf("%w: %s 响应 JSON-RPC 版本非法", ErrMCPUnavailable, method)
 	}
 	if parsed.Error != nil {
 		return nil, fmt.Errorf("%w: %s 返回 JSON-RPC 错误 %d: %s",
-			ErrMCPUnavailable, request.Method, parsed.Error.Code, c.redact(parsed.Error.Message))
+			ErrMCPUnavailable, method, parsed.Error.Code, c.responseSummary([]byte(parsed.Error.Message)))
 	}
 	if len(parsed.Result) == 0 || bytes.Equal(bytes.TrimSpace(parsed.Result), []byte("null")) {
-		return nil, fmt.Errorf("%w: %s 响应缺少 result", ErrMCPUnavailable, request.Method)
-	}
-
-	if request.Method == "initialize" && session != nil {
-		session.id = resp.Header.Get("Mcp-Session-Id")
+		return nil, fmt.Errorf("%w: %s 响应缺少 result", ErrMCPUnavailable, method)
 	}
 	return parsed.Result, nil
+}
+
+// readSSEResponse 按事件边界增量读取，匹配响应到达后不等待流关闭。
+func (c *Client) readSSEResponse(ctx context.Context, body io.Reader, requestID uint64, method string) (json.RawMessage, error) {
+	reader := bufio.NewReader(body)
+	var dataLines []string
+	var consumed int64
+	for {
+		line, tooLarge, err := readSSELine(reader, &consumed)
+		if tooLarge {
+			return nil, fmt.Errorf("%w: %s 响应超过 %d 字节", ErrMCPUnavailable, method, maxRPCResponseBytes)
+		}
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, c.transportError(fmt.Sprintf("读取 %s 响应失败", method), ctxErr)
+			}
+			if errors.Is(err, io.EOF) {
+				return nil, fmt.Errorf("%w: %s SSE 流在目标响应到达前结束", ErrMCPUnavailable, method)
+			}
+			return nil, c.transportError(fmt.Sprintf("读取 %s 响应失败", method), err)
+		}
+		line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+		if line == "" {
+			if len(dataLines) == 0 {
+				continue
+			}
+			data := strings.Join(dataLines, "\n")
+			dataLines = dataLines[:0]
+			var parsed rpcResponse
+			if err := json.Unmarshal([]byte(data), &parsed); err != nil {
+				return nil, fmt.Errorf("%w: 解析 %s SSE 响应失败: %v（响应摘要: %s）",
+					ErrMCPUnavailable, method, err, c.responseSummary([]byte(data)))
+			}
+			if len(parsed.ID) == 0 {
+				continue
+			}
+			var responseID uint64
+			if err := json.Unmarshal(parsed.ID, &responseID); err != nil {
+				return nil, fmt.Errorf("%w: %s SSE 响应 ID 非法", ErrMCPUnavailable, method)
+			}
+			if responseID != requestID {
+				continue
+			}
+			return c.validateRPCResponse(parsed, method)
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		field, value, found := strings.Cut(line, ":")
+		if !found {
+			field, value = line, ""
+		}
+		value = strings.TrimPrefix(value, " ")
+		if field == "data" {
+			dataLines = append(dataLines, value)
+		}
+	}
+}
+
+// readSSELine 限制已消费字节，避免无换行的恶意流绕过响应上限。
+func readSSELine(reader *bufio.Reader, consumed *int64) (string, bool, error) {
+	var line []byte
+	for {
+		fragment, err := reader.ReadSlice('\n')
+		*consumed += int64(len(fragment))
+		if *consumed > maxRPCResponseBytes {
+			return "", true, nil
+		}
+		line = append(line, fragment...)
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return string(line), false, err
+	}
+}
+
+func (c *Client) transportError(operation string, cause error) error {
+	return &mcpTransportError{
+		summary: operation + ": " + c.redact(cause.Error()),
+		cause:   cause,
+	}
 }
 
 func (c *Client) redact(value string) string {
