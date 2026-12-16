@@ -211,7 +211,7 @@ go test ./... -count=1
 go vet ./...
 go test -race ./internal/service -count=1
 cd web
-npm run test -- --run    # 当前 130 项 Vitest 测试
+npm run test -- --run    # 当前 132 项 Vitest 测试
 npm run build
 ```
 
