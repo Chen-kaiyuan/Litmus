@@ -1,6 +1,8 @@
 # Litmus 产品与架构设计决策
 
-> 本文记录 Litmus V1.0.0 的产品与架构设计基线，用于说明当前行为及关键取舍。
+> 本文记录 Litmus **V1.1.0 as-built** 产品与架构基线（2026-12-17），用于说明当前实现行为及关键取舍。
+>
+> 需求增量见 [PRD-v1.1.0.md](PRD-v1.1.0.md)，升级与回滚见 [upgrade-v1.1.0.md](upgrade-v1.1.0.md)；[PRD.md](PRD.md) 仅为 V1.0.0 历史基线。
 
 ## 1. 产品定位
 
@@ -47,17 +49,49 @@
 - 缺陷包含标题、Markdown 描述、严重等级、优先级、状态、指派人、里程碑、标签和影响端。
 - 状态迁移由服务层状态机约束，非法迁移返回 409。
 - 支持与用例建立 `discovered` / `regression` 双向关联，并提供评论时间线。
-- 缺陷 AI 分析输出根因假设、复现步骤补全、影响面与建议回归范围；失败不阻断正常缺陷流程。
+- 缺陷 AI 分析输出根因假设、复现步骤补全、影响面与建议回归范围；使用 registry/legacy 解析后的当前默认 Provider，失败不阻断正常缺陷流程。
 - 支持与 GitLab issue 双向同步：使用全局 GitLab 连接凭据和项目级 `gitlab_project_id` 映射路由。
 
 ## 6. AI 生成
 
-- Provider 抽象为 `mock` / `openai-compatible`，默认 `mock` 便于无凭据开发与测试。
-- PRD 输入三选一：粘贴文本、飞书云文档、本地上传文件。
-- 先生成测试计划草稿，再基于已采纳计划行生成用例草稿；产物经人工审阅、编辑和采纳后入库。
-- 生成用例时检索项目知识库相关内容并注入提示词上下文。
-- OpenAI 兼容 Provider 调用 `/chat/completions`；提示词要求 JSON 输出，解析层去除代码围栏并容忍少量杂散文本。
-- 生成会话保留状态与失败原因，可整批重新生成。
+### 6.1 模型 registry、三协议与默认运行时
+
+- V1.0.0 的 `mock` / `openai-compatible` Provider 保留为 legacy 兼容层；V1.1.0 新增全局 `ai_models` registry，按记录保存上游模型名、Base URL、密钥密文、温度、视觉能力和启停状态。registry 不按项目隔离。
+- registry 的 `api_format` 三选一，统一实现 `ai.Provider`，文本与图片使用统一消息抽象：
+
+| `api_format` | 上游路径 | 多模态编码 |
+|---|---|---|
+| `openai-chat` | `{base_url}/chat/completions` | `image_url` data URI |
+| `openai-responses` | `{base_url}/responses` | `input_text` / `input_image`，图片为 data URI |
+| `anthropic-messages` | `{base_url}/v1/messages` | base64 图片 source 与 MIME |
+
+- `vision_enabled` 是管理员对模型能力的显式声明，不做自动探测。带 Figma 截图的生成必须选择视觉模型；纯文本调用保持原协议行为。
+- 模型 CRUD、候选/已保存连接测试、启停和默认切换仅允许 Web 全局管理员，PAT 不可调用。默认由管理员显式设置；默认模型不能直接停用或删除，被会话引用的模型不能删除。
+- legacy seed **仅在 registry 为空且旧 `openai-compatible` 配置完整时**创建一条启用、默认的 `openai-chat` 记录；registry 非空不覆盖。Mock 等未 seed 场景继续使用 legacy 运行时。
+- registry 存在启用默认模型时，运行时默认 Provider 来自 registry；无 registry 默认配置时可保留 legacy Provider，异常停用的默认模型不得静默回退 legacy。
+- **缺陷 AI 分析、草稿转正式后的自动预生成、代码分析和重新分析都使用当前默认 Provider**；只有新生成会话支持按次选择启用模型。
+
+### 6.2 PRD + Figma 设计输入与快照
+
+- PRD `source` 为 `feishu` / `upload` / `text` / `none` 四选一，`design_ref` 独立可选。PRD 有无与设计有无形成四种组合：PRD-only、设计-only、PRD+设计允许；两者皆空拒绝。`none` 仅表示没有 PRD，此时设计必填。
+- `feishu` 仍需文档引用，`upload`/`text` 仍需正文；PRD 快照上限 200KB。设计-only 和组合输入均沿用同一生成会话与审阅状态机。
+- Figma URL 必须是 `figma.com` / `www.figma.com` 的 HTTPS `/design/` 链接，包含有效 file key 和唯一 `node-id`，节点规范化为冒号形式。
+- 创建会话时通过 Figma 出站 MCP 各调用一次 `get_design_context`、`get_screenshot`，文本上限 200KB、单张截图上限 5MiB，支持 PNG/JPEG/WebP。外部读取失败时不创建会话。
+- 设计文本、截图、MIME 和节点元数据在 `ai_generation_designs` 与会话一对一持久化。首次计划、用例草稿及后续两类重生成只读数据库快照，**整个会话只访问 Figma 一次**；详情 API 不返回截图二进制或 base64。
+
+### 6.3 `model_id`、历史会话与两阶段审阅
+
+- 新 registry 会话在 `ai_generation_sessions.model_id` 固化模型雪花 ID，并记录实际 `provider_type` / `model`。重生成固定解析该 ID；模型停用后明确失败，不改投当前默认。
+- V1.0.0 历史会话及 legacy 新会话的 `model_id` 保持 `NULL`，重生成跟随当前默认模型并更新实际 Provider/模型记录；无设计快照的历史会话继续按 PRD-only 处理。
+- 先生成测试计划建议行，再基于已采纳计划行生成用例草稿；两阶段均需人工决策。采纳正式用例仍复用 `CreateCase` 的权限、编号和首版本快照，不旁路用例库。
+- 生成用例时检索项目知识库相关内容并注入提示词上下文；提示词要求 JSON 输出，解析层去除代码围栏并容忍少量杂散文本。
+- 生成会话保留状态与失败原因，可整批重新生成；输入方式增加不跳过审阅或直接发布正式用例。
+
+### 6.4 V1.1.0 数据迁移
+
+- `000023_custom_ai_models`：新建 `ai_models`，并给生成会话增加可空 `model_id`；仅默认标记建立唯一部分索引 `idx_ai_models_default`，SQL 条件为 `WHERE is_default = TRUE`，不包含 `enabled`，也不新增启用状态或 `model_id` 索引。down 会删除 registry 和会话模型引用。
+- `000024_generation_designs`：新建一对一设计快照表及 `session_id` 索引。down 会删除全部设计文本和截图。
+- 版本化迁移负责结构，legacy seed 在设置/运行时初始化阶段执行。历史 `model_id` 无需回填，既有业务产物不重写。
 
 ## 7. 知识库与检索
 
@@ -68,10 +102,10 @@
 
 ## 8. OpenAPI / MCP / 文档站
 
-- **REST 单一契约**：`api/openapi.yaml` 描述 71 个路径、108 个操作，并生成服务端骨架与前端类型。
-- MCP 独立实现 `POST /api/v1/mcp`，采用无状态 JSON-RPC 2.0（initialize / tools/list / tools/call），不使用 SSE 或持久会话。
-- MCP 仅接受 PAT 鉴权，工具调用直接复用服务层权限检查，不绕过业务规则。
-- 开发者文档站公开 `/docs`，在单个页面内提供 API 参考、MCP 配置指南与 V1.0.0 更新内容；不提供 `/openapi.yaml` 下载端点。
+- **REST 单一契约**：`api/openapi.yaml` 描述 **78 个路径、117 个操作**，并生成服务端骨架与前端类型；V1.1.0 增加模型 registry、生成安全选项和 Figma 连接测试等契约。
+- **Litmus 入站 MCP**：独立实现 `POST /api/v1/mcp`，采用无状态 JSON-RPC 2.0（initialize / tools/list / tools/call），不使用 SSE 或持久会话。
+- Litmus 入站 MCP 仅接受 PAT 鉴权，工具调用直接复用服务层权限检查。它与 Litmus 主动访问外部 Figma MCP 的**出站客户端**不是同一连接，二者不共享会话或凭据。
+- 开发者文档站公开 `/docs`，在单个页面内提供 API 参考、MCP 配置指南与版本更新日志，不提供 `/openapi.yaml` 下载端点。更新日志同时保留 V1.0.0 历史与 V1.1.0 当前条目；V1.1.0 架构以本文、增量 PRD 和升级指南为准。
 
 ## 9. 认证与权限模型
 
@@ -87,19 +121,22 @@
 - **飞书 OAuth**：作为账号密码外的登录方式；随机 state 同时保存在服务端和一次性 HttpOnly cookie，回调双向匹配防登录 CSRF；未匹配已有账号时按规则创建用户。
 - **飞书群通知**：通过企业自建应用向配置的 chat_id 发送缺陷与测试计划事件，异步失败不阻断业务。
 - **GitLab 集成**：支持 issue 双向同步、多项目映射、webhook 与代码分析数据源。
-- **系统设置运行时生效**：AI、飞书和 GitLab 连接配置由 settings 表管理，保存后重建对应客户端；配置文件与环境变量用于首启种子和兜底。
-- **敏感配置保护**：敏感值使用 AES-256-GCM 加密，接口脱敏；密钥由配置文件或环境变量提供。
+- **四组系统集成**：`GET/PATCH /api/v1/integrations` 管理旧 AI、飞书、GitLab、Figma MCP 四组连接参数；自定义模型通过独立 registry API 管理，不回写旧 AI 组。
+- **Figma 出站 MCP**：配置 `figma_mcp.url` 与可选 `access_token`，使用独立 Streamable HTTP 客户端；可测试候选或已保存配置，握手后校验 `get_design_context`、`get_screenshot`。Token 仅作为 Bearer 认证，不支持任意请求头。
+- **系统设置运行时生效**：旧 AI、飞书、GitLab、Figma MCP 保存后重建对应客户端；registry CRUD/默认切换也热发布。配置文件与环境变量用于首启种子和兜底。
+- **敏感配置保护**：模型 API Key、Figma Token 及既有集成敏感值使用 `security.encryption_key` 配置的 32 字节密钥进行 AES-256-GCM 加密，接口只返回掩码，日志与错误不得包含明文。密钥只由配置文件或环境变量提供，必须与数据库成套备份。
+- **安全生成选项**：`GET /api/v1/generation-options` 面向登录用户，只返回启用模型的 ID、显示名、上游模型名、默认/视觉标记和 Figma 可用状态，不返回 Base URL 或任何 Token。
 
 ## 11. AI 代码分析
 
-- 代码分析为异步任务：提交 GitLab MR 或分支变更，后端获取 diff，按文件分块调用 AI 并汇总问题。
+- 代码分析为异步任务：提交 GitLab MR 或分支变更，后端获取 diff，按文件分块调用当前默认 AI Provider 并汇总问题。
 - 支持正确性、边界、安全、性能、规范和测试影响等维度；维度字典可配置，并随分析记录保存快照。
 - 输出带分级统计的问题列表与修复建议，提供自包含 HTML 报告；问题可一键转缺陷草稿。
 - 支持大 diff 截断保护、失败重试与重新分析历史保留。
 
 ## 12. 后续规划
 
-以下为非 V1.0.0 范围的候选方向，不构成版本承诺：
+以下为未纳入 V1.1.0 范围的候选方向，不构成版本承诺：
 
 - 自动化执行：执行机、任务分发与报告回收
 - 向量检索：pgvector 与语义检索

@@ -16,6 +16,8 @@ const (
 	PRDSourceUpload PRDSource = "upload"
 	// PRDSourceText 纯文本粘贴（内容直通）
 	PRDSourceText PRDSource = "text"
+	// PRDSourceNone 无 PRD，仅使用 Figma 设计快照
+	PRDSourceNone PRDSource = "none"
 )
 
 // ValidatePRDSource 校验来源字符串并返回对应常量；非法取值返回明确错误。

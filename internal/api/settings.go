@@ -7,6 +7,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/oapi-codegen/nullable"
 
+	"github.com/Chen-kaiyuan/Litmus/internal/figma"
 	"github.com/Chen-kaiyuan/Litmus/internal/middleware"
 	"github.com/Chen-kaiyuan/Litmus/internal/service"
 )
@@ -29,6 +30,9 @@ func integrationInfoOf(v *service.IntegrationView) IntegrationInfo {
 	info.Gitlab.BaseUrl = v.Gitlab.BaseURL
 	info.Gitlab.ApiToken = v.Gitlab.APIToken
 	info.Gitlab.Enabled = v.Gitlab.Enabled
+	info.FigmaMcp.Url = v.Figma.URL
+	info.FigmaMcp.AccessToken = v.Figma.AccessToken
+	info.FigmaMcp.Enabled = v.Figma.Enabled
 	return info
 }
 
@@ -75,8 +79,9 @@ func (s *Server) UpdateIntegrations(c *gin.Context) {
 	patch := integrationsPatchOf(&req)
 	if patch.AI.BaseURL == nil && patch.AI.Model == nil && patch.AI.APIKey == nil &&
 		patch.Feishu.AppID == nil && patch.Feishu.AppSecret == nil &&
-		patch.Gitlab.BaseURL == nil && patch.Gitlab.APIToken == nil {
-		c.JSON(http.StatusBadRequest, Error{Message: "至少提供 ai / feishu / gitlab 之一的配置字段"})
+		patch.Gitlab.BaseURL == nil && patch.Gitlab.APIToken == nil &&
+		patch.Figma.URL == nil && patch.Figma.AccessToken == nil {
+		c.JSON(http.StatusBadRequest, Error{Message: "至少提供 ai / feishu / gitlab / figma_mcp 之一的配置字段"})
 		return
 	}
 	view, err := s.Settings.UpdateIntegrations(middleware.GetIdentity(c), patch)
@@ -90,7 +95,7 @@ func (s *Server) UpdateIntegrations(c *gin.Context) {
 }
 
 // integrationsPatchOf API 请求 → service 补丁：敏感 nullable 字段缺省/空串归并为不修改
-//（nil），显式 null 与传值转为 *string（"" = 清空）。
+// （nil），显式 null 与传值转为 *string（"" = 清空）。
 func integrationsPatchOf(req *UpdateIntegrationsRequest) service.IntegrationsPatch {
 	var patch service.IntegrationsPatch
 	sensitive := func(f nullable.Nullable[string]) *string {
@@ -120,5 +125,45 @@ func integrationsPatchOf(req *UpdateIntegrationsRequest) service.IntegrationsPat
 		patch.Gitlab.BaseURL = req.Gitlab.BaseUrl
 		patch.Gitlab.APIToken = sensitive(req.Gitlab.ApiToken)
 	}
+	if req.FigmaMcp != nil {
+		patch.Figma.URL = req.FigmaMcp.Url
+		patch.Figma.AccessToken = sensitive(req.FigmaMcp.AccessToken)
+	}
 	return patch
+}
+
+// TestFigmaMCPConnection POST /api/v1/integrations/figma_mcp/test：真实检查候选或已保存配置。
+func (s *Server) TestFigmaMCPConnection(c *gin.Context) {
+	if !middleware.RequireIdentity(c) {
+		return
+	}
+	var req TestFigmaMCPRequest
+	if c.Request.ContentLength != 0 {
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, Error{Message: "请求体格式错误"})
+			return
+		}
+	}
+	var url, token string
+	if req.Url != nil {
+		url = *req.Url
+	}
+	if req.AccessToken != nil {
+		token = *req.AccessToken
+	}
+	err := s.Settings.TestFigmaMCP(middleware.GetIdentity(c), url, token)
+	if err == nil {
+		c.Status(http.StatusNoContent)
+		return
+	}
+	switch {
+	case errors.Is(err, service.ErrForbidden):
+		c.JSON(http.StatusForbidden, Error{Message: "仅全局管理员可测试系统集成连接"})
+	case errors.Is(err, service.ErrInvalidArgument), errors.Is(err, figma.ErrMCPIncompatible):
+		c.JSON(http.StatusBadRequest, Error{Message: "Figma MCP 配置非法或工具不兼容"})
+	case errors.Is(err, figma.ErrMCPUnavailable):
+		c.JSON(http.StatusBadGateway, Error{Message: "Figma MCP 连接测试失败"})
+	default:
+		s.internalError(c, err)
+	}
 }

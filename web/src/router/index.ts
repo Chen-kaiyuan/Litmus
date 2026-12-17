@@ -113,6 +113,12 @@ const router = createRouter({
       meta: { requiresAuth: true, requiresAdmin: true },
     },
     {
+      path: '/models',
+      name: 'models',
+      component: () => import('@/views/admin/Models.vue'),
+      meta: { requiresAuth: true, requiresAdmin: true },
+    },
+    {
       path: '/integrations',
       name: 'integrations',
       component: () => import('@/views/IntegrationsView.vue'),

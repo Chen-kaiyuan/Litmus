@@ -14,12 +14,20 @@ import (
 	"github.com/Chen-kaiyuan/Litmus/migrations"
 )
 
-func TestMigrationsUsePortableBooleanColumns(t *testing.T) {
+func TestCustomAIModelMigrationPortableSchema(t *testing.T) {
 	for _, tc := range []struct {
 		path, declaration string
 	}{
 		{"000017_integration_settings.up.sql", "encrypted BOOLEAN NOT NULL DEFAULT FALSE"},
 		{"000018_code_analysis.up.sql", "truncated BOOLEAN NOT NULL DEFAULT FALSE"},
+		{"000023_custom_ai_models.up.sql", "temperature REAL NOT NULL DEFAULT 0"},
+		{"000023_custom_ai_models.up.sql", "vision_enabled BOOLEAN NOT NULL DEFAULT FALSE"},
+		{"000023_custom_ai_models.up.sql", "enabled BOOLEAN NOT NULL DEFAULT TRUE"},
+		{"000023_custom_ai_models.up.sql", "is_default BOOLEAN NOT NULL DEFAULT FALSE"},
+		// 完整声明以分号结尾，确保 model_id 未附加 NOT NULL，且跨库使用 BIGINT 外键。
+		{"000023_custom_ai_models.up.sql", "ALTER TABLE ai_generation_sessions ADD COLUMN model_id BIGINT REFERENCES ai_models(id);"},
+		{"000024_generation_designs.up.sql", "session_id BIGINT PRIMARY KEY REFERENCES ai_generation_sessions(id) ON DELETE CASCADE"},
+		{"000024_generation_designs.up.sql", "screenshot BYTEA NOT NULL"},
 	} {
 		sql, err := migrations.FS.ReadFile(tc.path)
 		if err != nil {
@@ -50,7 +58,7 @@ func TestMigrateSQLite(t *testing.T) {
 	if err := db.Raw("SELECT count(*) FROM users").Scan(&count).Error; err != nil {
 		t.Fatalf("users 表应存在: %v", err)
 	}
-	for _, table := range []string{"sessions", "personal_access_tokens", "audit_logs", "projects", "modules", "test_cases", "test_case_versions", "ai_generation_sessions", "ai_plan_items", "ai_case_drafts", "test_plans", "test_plan_items", "test_plan_step_results", "attachments", "defect_drafts", "envs", "env_projects", "env_vars", "defects", "defect_case_links", "defect_comments", "defect_ai_analyses", "knowledge_nodes", "knowledge_docs", "knowledge_doc_versions", "job_roles", "settings", "code_analyses", "analysis_dimensions"} {
+	for _, table := range []string{"sessions", "personal_access_tokens", "audit_logs", "projects", "modules", "test_cases", "test_case_versions", "ai_generation_sessions", "ai_generation_designs", "ai_plan_items", "ai_case_drafts", "test_plans", "test_plan_items", "test_plan_step_results", "attachments", "defect_drafts", "envs", "env_projects", "env_vars", "defects", "defect_case_links", "defect_comments", "defect_ai_analyses", "knowledge_nodes", "knowledge_docs", "knowledge_doc_versions", "job_roles", "settings", "code_analyses", "analysis_dimensions"} {
 		if err := db.Raw("SELECT count(*) FROM " + table).Scan(&count).Error; err != nil {
 			t.Fatalf("%s 表应存在: %v", table, err)
 		}
@@ -77,8 +85,8 @@ func TestMigrateSQLite(t *testing.T) {
 	if err := db.Raw("SELECT version FROM schema_migrations").Scan(&version).Error; err != nil {
 		t.Fatalf("读取迁移版本失败: %v", err)
 	}
-	if version != 22 {
-		t.Errorf("迁移版本 = %d, 期望 22", version)
+	if version != 24 {
+		t.Errorf("迁移版本 = %d, 期望 24", version)
 	}
 
 	var mode string
@@ -89,6 +97,108 @@ func TestMigrateSQLite(t *testing.T) {
 		t.Errorf("journal_mode = %q, 期望 wal", mode)
 	}
 }
+
+func TestCustomAIModelMigration(t *testing.T) {
+	db, err := Open(config.DatabaseConfig{Type: "sqlite", SQLitePath: filepath.Join(t.TempDir(), "test.db")})
+	if err != nil {
+		t.Fatalf("打开数据库失败: %v", err)
+	}
+	if err := Migrate(db); err != nil {
+		t.Fatalf("执行迁移失败: %v", err)
+	}
+
+	if !db.Migrator().HasTable("ai_models") {
+		t.Fatal("000023 后 ai_models 表应存在")
+	}
+	if !hasTableColumn(t, db, "ai_generation_sessions", "model_id") {
+		t.Fatal("000023 后 ai_generation_sessions.model_id 列应存在")
+	}
+	var notNull int
+	if err := db.Raw(`SELECT "notnull" FROM pragma_table_info('ai_generation_sessions') WHERE name = 'model_id'`).Scan(&notNull).Error; err != nil {
+		t.Fatalf("读取 ai_generation_sessions.model_id 空值约束失败: %v", err)
+	}
+	if notNull != 0 {
+		t.Fatal("ai_generation_sessions.model_id 应可空")
+	}
+
+	const plaintext = "sk-custom-model-secret"
+	ciphertext, err := Encrypt(make([]byte, AESKeyLen), []byte(plaintext))
+	if err != nil {
+		t.Fatalf("加密 API Key 失败: %v", err)
+	}
+	if ciphertext == plaintext {
+		t.Fatal("加密后的 API Key 不应等于明文")
+	}
+	model := AIModel{
+		APIFormat: "openai-chat", ModelID: "gpt-test", DisplayName: "测试模型",
+		BaseURL: "https://ai.example.com/v1", APIKeyCiphertext: ciphertext,
+		Temperature: 0.5, VisionEnabled: true, Enabled: true, IsDefault: true,
+	}
+	if err := db.Create(&model).Error; err != nil {
+		t.Fatalf("创建 AI 模型失败: %v", err)
+	}
+	if model.ID == 0 {
+		t.Fatal("创建 AI 模型应生成应用层主键")
+	}
+	var stored AIModel
+	if err := db.First(&stored, model.ID).Error; err != nil {
+		t.Fatalf("查询 AI 模型失败: %v", err)
+	}
+	if stored.APIKeyCiphertext != ciphertext || stored.APIKeyCiphertext == plaintext {
+		t.Fatal("api_key_ciphertext 应原样保存密文，不得保存明文")
+	}
+	plain, err := Decrypt(make([]byte, AESKeyLen), stored.APIKeyCiphertext)
+	if err != nil || string(plain) != plaintext {
+		t.Fatalf("持久化密文解密结果 = %q, err=%v", plain, err)
+	}
+}
+
+func TestGenerationDesignMigration(t *testing.T) {
+	db, err := Open(config.DatabaseConfig{Type: "sqlite", SQLitePath: filepath.Join(t.TempDir(), "test.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	if !db.Migrator().HasTable("ai_generation_designs") {
+		t.Fatal("000024 后 ai_generation_designs 表应存在")
+	}
+	if err := db.Exec("INSERT INTO users (id, username, password_hash, display_name, is_admin, created_at, updated_at) VALUES (1, 'u', 'x', 'u', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO projects (id, name, description, code, created_by, created_at, updated_at) VALUES (2, 'P', '', 'P01', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO ai_generation_sessions (id, project_id, created_by, prd_source, prd_content, status, provider_type, model, created_at, updated_at) VALUES (3, 2, 1, 'none', '', 'draft', 'mock', 'mock', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)").Error; err != nil {
+		t.Fatal(err)
+	}
+	screenshot := []byte{0x89, 0x50, 0x4e, 0x47}
+	if err := db.Exec("INSERT INTO ai_generation_designs (session_id, design_ref, file_key, node_id, content, screenshot, screenshot_mime) VALUES (3, ?, 'abc', '1:2', '设计文本', ?, 'image/png')", testGenerationDesignURLForStoreTest, screenshot).Error; err != nil {
+		t.Fatalf("写入设计快照失败: %v", err)
+	}
+	var row struct {
+		Screenshot []byte
+	}
+	if err := db.Raw("SELECT screenshot FROM ai_generation_designs WHERE session_id = 3").Scan(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	if string(row.Screenshot) != string(screenshot) {
+		t.Fatalf("截图二进制持久化异常: %v", row.Screenshot)
+	}
+	if err := db.Exec("DELETE FROM ai_generation_sessions WHERE id = 3").Error; err != nil {
+		t.Fatal(err)
+	}
+	var count int64
+	if err := db.Raw("SELECT count(*) FROM ai_generation_designs WHERE session_id = 3").Scan(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("删除会话应级联删除设计快照, count=%d", count)
+	}
+}
+
+const testGenerationDesignURLForStoreTest = "https://www.figma.com/design/abc/File?node-id=1-2"
 
 // TestMigrateBackfillsProjectCode 存量库升级路径（MR-4 核心）：
 // 先迁移到 000003 模拟 MR-3 时代的库，插入两个存量项目后升到 000004，
@@ -138,6 +248,25 @@ func TestMigrateBackfillsProjectCode(t *testing.T) {
 	err = db.Exec("UPDATE projects SET code = 'P01' WHERE id = 101").Error
 	if err == nil {
 		t.Fatal("code 唯一索引未生效：重复 P01 更新成功")
+	}
+
+	// 回滚 000024：设计快照表删除，会话保留。
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("回滚 000024 失败: %v", err)
+	}
+	if db.Migrator().HasTable("ai_generation_designs") {
+		t.Fatal("回滚 000024 后 ai_generation_designs 表应已删除")
+	}
+
+	// 回滚 000023：会话模型引用列与模型注册表均应删除。
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("回滚 000023 失败: %v", err)
+	}
+	if hasTableColumn(t, db, "ai_generation_sessions", "model_id") {
+		t.Fatal("回滚 000023 后 ai_generation_sessions.model_id 列应已删除")
+	}
+	if db.Migrator().HasTable("ai_models") {
+		t.Fatal("回滚 000023 后 ai_models 表应已删除")
 	}
 
 	// 回滚 000022（项目成员制退役 DROP project_members）：表按 000003 结构重建

@@ -22,9 +22,11 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,6 +38,7 @@ import (
 	"github.com/Chen-kaiyuan/Litmus/internal/ai"
 	"github.com/Chen-kaiyuan/Litmus/internal/config"
 	"github.com/Chen-kaiyuan/Litmus/internal/feishu"
+	"github.com/Chen-kaiyuan/Litmus/internal/figma"
 	"github.com/Chen-kaiyuan/Litmus/internal/gitlab"
 	"github.com/Chen-kaiyuan/Litmus/internal/store"
 )
@@ -54,6 +57,9 @@ const (
 	// SettingGitlabLegacyLitmusProjectID 存量单项目映射的 litmus 项目 ID（config 种子），
 	// 用于首启迁移到 projects.gitlab_project_id（见 migrateLegacyGitlabMapping）。
 	SettingGitlabLegacyLitmusProjectID = "gitlab.legacy_litmus_project_id"
+
+	SettingFigmaMCPURL         = "figma_mcp.url"
+	SettingFigmaMCPAccessToken = "figma_mcp.access_token" // 敏感（加密落库）
 )
 
 // IntegrationsSnapshot 三组集成配置的结构化快照（装配/热重建用）：
@@ -75,14 +81,49 @@ type IntegrationsSnapshot struct {
 		APIToken string
 		Enabled  bool
 	}
+	Figma struct {
+		URL         string
+		AccessToken string
+		Enabled     bool
+	}
+}
+
+// AIModelRuntime 已装配的自定义模型运行时。
+type AIModelRuntime struct {
+	ID          int64
+	DisplayName string
+	Provider    ai.Provider
+	Type        string
+	Model       string
+	Vision      bool
+	Enabled     bool
 }
 
 // AIRuntime AI 集成运行时（Holder 单元）：Provider nil=未配置（生成/分析降级 400），
 // Type/Model 供会话与缺陷分析落库记录（mock / openai-compatible + 模型名）。
+// Models/DefaultModelID/DefaultVision 随整个 AIRuntime 值由 Holder 原子替换。
 type AIRuntime struct {
-	Provider ai.Provider
-	Type     string
-	Model    string
+	Provider       ai.Provider
+	Type           string
+	Model          string
+	Models         map[int64]AIModelRuntime
+	DefaultModelID int64
+	DefaultVision  bool
+}
+
+// Resolve 解析模型运行时：id=0 使用显式默认注册模型，未配置注册默认时回退旧集成配置。
+func (r AIRuntime) Resolve(id int64) (AIModelRuntime, error) {
+	if id == 0 {
+		if r.DefaultModelID != 0 {
+			return r.Resolve(r.DefaultModelID)
+		}
+		return AIModelRuntime{Provider: r.Provider, Type: r.Type, Model: r.Model, Vision: r.DefaultVision, Enabled: r.Provider != nil}, nil
+	}
+	m, ok := r.Models[id]
+	if !ok || !m.Enabled || m.Provider == nil {
+		return AIModelRuntime{}, fmt.Errorf("%w: 模型不可用", ErrInvalidArgument)
+	}
+	return m, nil
 }
 
 // IntegrationHolders 热重建容器集（main 装配一次，本服务保存后整体替换内容）：
@@ -95,6 +136,7 @@ type IntegrationHolders struct {
 	FeishuFetch  *Holder[FeishuFetcher]
 	FeishuClient *Holder[*feishu.Client]
 	Gitlab       *Holder[*gitlab.Client]
+	Figma        *Holder[figma.DesignFetcher]
 }
 
 // NewIntegrationHolders 构造空容器集（值由 Rebuild 注入；FeishuFetcher 为函数类型，
@@ -105,6 +147,7 @@ func NewIntegrationHolders() *IntegrationHolders {
 		FeishuFetch:  NewHolder[FeishuFetcher](nil),
 		FeishuClient: NewHolder[*feishu.Client](nil),
 		Gitlab:       NewHolder[*gitlab.Client](nil),
+		Figma:        NewHolder[figma.DesignFetcher](nil),
 	}
 }
 
@@ -124,6 +167,10 @@ type IntegrationsPatch struct {
 	Gitlab struct {
 		BaseURL  *string
 		APIToken *string
+	}
+	Figma struct {
+		URL         *string
+		AccessToken *string
 	}
 }
 
@@ -145,6 +192,11 @@ type IntegrationView struct {
 		APIToken *string
 		Enabled  bool
 	}
+	Figma struct {
+		URL         string
+		AccessToken *string
+		Enabled     bool
+	}
 }
 
 // settingCacheEntry 内存缓存条目（明文值 + 是否加密存储；读多写少，写后同步失效）。
@@ -159,11 +211,15 @@ type SettingsService struct {
 	sec config.SecurityConfig
 	// cfg 配置兜底与 AI type 等不入库项的来源（快照回退 + Rebuild 构建参数）。
 	cfg *config.Config
-	// holders 热重建容器（nil=纯 KV 用途，如测试：Rebuild 为空操作）。
+	// holders 热重建容器（nil=纯 KV 用途，如测试：仅迁移模型，不发布运行时）。
 	holders *IntegrationHolders
 
-	mu    sync.RWMutex
-	cache map[string]settingCacheEntry
+	// modelMu 串行化模型变更、legacy 种子与运行时重建，防止空表并发迁移和默认切换竞争。
+	modelMu sync.Mutex
+	// integrationsMu 串行化集成补丁的事务提交、缓存发布与 Holder 重建，避免并发提交倒序发布旧缓存。
+	integrationsMu sync.Mutex
+	mu             sync.RWMutex
+	cache          map[string]settingCacheEntry
 }
 
 // NewSettingsService 构造集成配置服务；holders 可为 nil（不挂载热重建，仅 KV 读写）。
@@ -402,10 +458,34 @@ func (s *SettingsService) Snapshot() (IntegrationsSnapshot, error) {
 	if snap.Gitlab.APIToken, err = pick(SettingGitlabAPIToken, s.cfg.Gitlab.APIToken); err != nil {
 		return snap, err
 	}
+	if snap.Figma.URL, err = pick(SettingFigmaMCPURL, ""); err != nil {
+		return snap, err
+	}
+	if snap.Figma.AccessToken, err = pick(SettingFigmaMCPAccessToken, ""); err != nil {
+		return snap, err
+	}
 	snap.AI.Enabled = aiConfigComplete(s.cfg.AI.Type, snap.AI.BaseURL, snap.AI.APIKey, snap.AI.Model)
 	snap.Feishu.Enabled = snap.Feishu.AppID != "" && snap.Feishu.AppKey != ""
 	snap.Gitlab.Enabled = snap.Gitlab.BaseURL != "" && snap.Gitlab.APIToken != ""
+	figmaURL, figmaURLErr := normalizeFigmaMCPURL(snap.Figma.URL)
+	snap.Figma.Enabled = figmaURLErr == nil && figmaURL != ""
+	if figmaURLErr == nil {
+		snap.Figma.URL = figmaURL
+	}
 	return snap, nil
+}
+
+// normalizeFigmaMCPURL 统一保存、连接测试与可用性判断的绝对 HTTP(S) URL 规则。
+func normalizeFigmaMCPURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || !parsed.IsAbs() || parsed.Hostname() == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return "", fmt.Errorf("%w: Figma MCP URL 必须是带 Host 的绝对 http/https URL", ErrInvalidArgument)
+	}
+	return raw, nil
 }
 
 // aiConfigComplete AI 集成可用性判定：type=mock 即可用（连接参数仅落库展示）；
@@ -421,20 +501,29 @@ func aiConfigComplete(typ, baseURL, apiKey, model string) bool {
 	}
 }
 
-// Rebuild 按当前快照重建三组集成客户端并整体替换 Holder 内容（启动种子后与每次保存后
-// 调用）。快照解密失败或 Provider 构建失败返回错误（启动时 fail-fast；保存路径前置
-// 校验已拦截，此处为防御）。
+// Rebuild 按当前快照重建模型注册表与三组集成客户端并整体替换 Holder 内容（启动种子后
+// 与每次保存后调用）。模型 CRUD 持有 modelMu 时调用内部 rebuild，避免重复加锁。
 func (s *SettingsService) Rebuild() error {
+	s.modelMu.Lock()
+	defer s.modelMu.Unlock()
+	return s.rebuild()
+}
+
+func (s *SettingsService) rebuild() error {
 	snap, err := s.Snapshot()
 	if err != nil {
 		return err
 	}
-	if s.holders == nil {
-		return nil // 未挂载热重建（纯 KV 用途）
-	}
-	rt, err := buildAIRuntime(s.cfg, snap)
-	if err != nil {
+	var rt AIRuntime
+	if err := s.db.Transaction(func(tx *gorm.DB) error {
+		var err error
+		rt, err = s.buildAIModelRuntime(tx, snap)
 		return err
+	}); err != nil {
+		return err
+	}
+	if s.holders == nil {
+		return nil // 未挂载热重建（纯 KV 用途），legacy 模型迁移仍已完成
 	}
 	s.holders.AI.Set(rt)
 
@@ -455,7 +544,40 @@ func (s *SettingsService) Rebuild() error {
 		gitlabClient = gitlab.NewClient(snap.Gitlab.BaseURL, snap.Gitlab.APIToken)
 	}
 	s.holders.Gitlab.Set(gitlabClient)
+
+	var figmaFetch figma.DesignFetcher
+	if snap.Figma.Enabled {
+		figmaFetch = figma.NewClient(snap.Figma.URL, snap.Figma.AccessToken)
+	}
+	s.holders.Figma.Set(figmaFetch)
 	return nil
+}
+
+// TestFigmaMCP 使用候选或已保存配置执行真实 MCP 握手与工具检查，不持久化候选值。
+func (s *SettingsService) TestFigmaMCP(actor *Identity, candidateURL, candidateToken string) error {
+	if err := RequireAdmin(actor); err != nil {
+		return err
+	}
+	snap, err := s.Snapshot()
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(candidateURL) == "" {
+		candidateURL = snap.Figma.URL
+		if candidateToken == "" {
+			candidateToken = snap.Figma.AccessToken
+		}
+	}
+	if strings.TrimSpace(candidateURL) == "" {
+		return fmt.Errorf("%w: Figma MCP URL 不能为空", ErrInvalidArgument)
+	}
+	candidateURL, err = normalizeFigmaMCPURL(candidateURL)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return figma.NewClient(candidateURL, candidateToken).Ping(ctx)
 }
 
 // buildAIRuntime 按快照与 config 构建 AI 运行时（settings 值覆盖 config 值；type/
@@ -503,6 +625,9 @@ func (s *SettingsService) IntegrationView(id *Identity) (*IntegrationView, error
 	view.Gitlab.BaseURL = snap.Gitlab.BaseURL
 	view.Gitlab.APIToken = maskedPtr(snap.Gitlab.APIToken)
 	view.Gitlab.Enabled = snap.Gitlab.Enabled
+	view.Figma.URL = snap.Figma.URL
+	view.Figma.AccessToken = maskedPtr(snap.Figma.AccessToken)
+	view.Figma.Enabled = snap.Figma.Enabled
 	return view, nil
 }
 
@@ -512,6 +637,8 @@ func (s *SettingsService) UpdateIntegrations(id *Identity, patch IntegrationsPat
 	if err := RequireAdmin(id); err != nil {
 		return nil, err
 	}
+	s.integrationsMu.Lock()
+	defer s.integrationsMu.Unlock()
 	snap, err := s.Snapshot()
 	if err != nil {
 		return nil, err
@@ -541,6 +668,17 @@ func (s *SettingsService) UpdateIntegrations(id *Identity, patch IntegrationsPat
 	if patch.Gitlab.APIToken != nil {
 		glToken = *patch.Gitlab.APIToken
 	}
+	figmaURL, figmaToken := snap.Figma.URL, snap.Figma.AccessToken
+	if patch.Figma.URL != nil {
+		var err error
+		figmaURL, err = normalizeFigmaMCPURL(*patch.Figma.URL)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if patch.Figma.AccessToken != nil {
+		figmaToken = *patch.Figma.AccessToken
+	}
 
 	// 组内完整性（全配或全空；沿用各集成段 fail-fast 语义，防止保存出不可用配置）
 	if s.cfg.AI.Type == ai.TypeOpenAICompat {
@@ -558,44 +696,70 @@ func (s *SettingsService) UpdateIntegrations(id *Identity, patch IntegrationsPat
 		return nil, err
 	}
 
-	// 逐项落库（nil 字段不触碰）
-	if patch.AI.BaseURL != nil {
-		if err := s.Set(id, SettingAIBaseURL, aiBase, false); err != nil {
-			return nil, err
+	// 整份补丁在同一事务落库；事务内服务复用 Set 的加密/upsert 逻辑，但使用私有缓存。
+	var committed map[string]settingCacheEntry
+	if err := s.db.Transaction(func(tx *gorm.DB) error {
+		txSettings := NewSettingsService(tx, s.sec, s.cfg, nil)
+		set := func(key, value string, encrypt bool) error {
+			return txSettings.Set(id, key, value, encrypt)
 		}
-	}
-	if patch.AI.APIKey != nil {
-		if err := s.Set(id, SettingAIAPIKey, aiKey, true); err != nil {
-			return nil, err
+		if patch.AI.BaseURL != nil {
+			if err := set(SettingAIBaseURL, aiBase, false); err != nil {
+				return err
+			}
 		}
-	}
-	if patch.AI.Model != nil {
-		if err := s.Set(id, SettingAIModel, aiModel, false); err != nil {
-			return nil, err
+		if patch.AI.APIKey != nil {
+			if err := set(SettingAIAPIKey, aiKey, true); err != nil {
+				return err
+			}
 		}
-	}
-	if patch.Feishu.AppID != nil {
-		if err := s.Set(id, SettingFeishuAppID, fsAppID, false); err != nil {
-			return nil, err
+		if patch.AI.Model != nil {
+			if err := set(SettingAIModel, aiModel, false); err != nil {
+				return err
+			}
 		}
-	}
-	if patch.Feishu.AppSecret != nil {
-		if err := s.Set(id, SettingFeishuAppSecret, fsSecret, true); err != nil {
-			return nil, err
+		if patch.Feishu.AppID != nil {
+			if err := set(SettingFeishuAppID, fsAppID, false); err != nil {
+				return err
+			}
 		}
-	}
-	if patch.Gitlab.BaseURL != nil {
-		if err := s.Set(id, SettingGitlabBaseURL, glBase, false); err != nil {
-			return nil, err
+		if patch.Feishu.AppSecret != nil {
+			if err := set(SettingFeishuAppSecret, fsSecret, true); err != nil {
+				return err
+			}
 		}
-	}
-	if patch.Gitlab.APIToken != nil {
-		if err := s.Set(id, SettingGitlabAPIToken, glToken, true); err != nil {
-			return nil, err
+		if patch.Gitlab.BaseURL != nil {
+			if err := set(SettingGitlabBaseURL, glBase, false); err != nil {
+				return err
+			}
 		}
+		if patch.Gitlab.APIToken != nil {
+			if err := set(SettingGitlabAPIToken, glToken, true); err != nil {
+				return err
+			}
+		}
+		if patch.Figma.URL != nil {
+			if err := set(SettingFigmaMCPURL, figmaURL, false); err != nil {
+				return err
+			}
+		}
+		if patch.Figma.AccessToken != nil {
+			if err := set(SettingFigmaMCPAccessToken, figmaToken, true); err != nil {
+				return err
+			}
+		}
+		committed = txSettings.cache
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
-	// 保存即时生效：热重建（失败不影响已落库值，返回错误由 handler 500 提示重试）
+	// 仅在事务提交后一次性发布缓存，再按已提交快照重建 Holder。
+	s.mu.Lock()
+	for key, entry := range committed {
+		s.cache[key] = entry
+	}
+	s.mu.Unlock()
 	if err := s.Rebuild(); err != nil {
 		return nil, err
 	}

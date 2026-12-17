@@ -23,6 +23,7 @@ export function resolveRouteModule(params: {
     case '/users':
     case '/job-roles':
     case '/sessions':
+    case '/models':
     case '/integrations':
       return 'system'
     case '/settings':

@@ -3,9 +3,12 @@ package service
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -13,6 +16,7 @@ import (
 
 	"github.com/Chen-kaiyuan/Litmus/internal/ai"
 	"github.com/Chen-kaiyuan/Litmus/internal/config"
+	"github.com/Chen-kaiyuan/Litmus/internal/figma"
 	"github.com/Chen-kaiyuan/Litmus/internal/store"
 )
 
@@ -191,8 +195,8 @@ func TestSettingsSnapshotFallback(t *testing.T) {
 // lastAIURL 假 AI 端点最近一次命中的服务标识（TestSettingsRebuildHotSwapsAIProvider 用）。
 var lastAIURL string
 
-// TestSettingsRebuildHotSwapsAIProvider 热重建：假 OpenAI 兼容端点记录命中——初建请求打
-// A 端点，Set 改 base_url 后 Rebuild，第二次请求打 B 端点（Holder 语义 + 装配验证）。
+// TestSettingsRebuildHotSwapsAIProvider 热重建：旧配置迁移为业务模型后，初建请求打
+// A 端点；修改模型 base_url 立即重建，第二次请求打 B 端点（Holder 语义 + 装配验证）。
 func TestSettingsRebuildHotSwapsAIProvider(t *testing.T) {
 	_, db := newSettingsDB(t)
 	hit := func(name string) *httptest.Server { // 记录请求命中的假 OpenAI 兼容端点
@@ -218,7 +222,7 @@ func TestSettingsRebuildHotSwapsAIProvider(t *testing.T) {
 	}
 
 	rt := holders.AI.Get()
-	if rt.Provider == nil || rt.Type != ai.TypeOpenAICompat || rt.Model != "test-model" {
+	if rt.Provider == nil || rt.Type != "openai-chat" || rt.Model != "test-model" || rt.DefaultModelID == 0 {
 		t.Fatalf("初建运行时异常: %+v", rt)
 	}
 	if _, err := rt.Provider.ChatCompletion(context.Background(),
@@ -229,12 +233,9 @@ func TestSettingsRebuildHotSwapsAIProvider(t *testing.T) {
 		t.Fatalf("首次请求应打 A 端点, got %q", lastAIURL)
 	}
 
-	// 热重建：改 base_url 后 Rebuild → 新请求打 B 端点
-	if err := svc.Set(nil, SettingAIBaseURL, srvB.URL, false); err != nil {
-		t.Fatalf("Set 失败: %v", err)
-	}
-	if err := svc.Rebuild(); err != nil {
-		t.Fatalf("Rebuild 失败: %v", err)
+	// 模型保存即时生效，不再读取已经迁移的 legacy base_url。
+	if _, err := svc.UpdateAIModel(adminIdentity(), rt.DefaultModelID, AIModelPatch{BaseURL: ptr(srvB.URL)}); err != nil {
+		t.Fatalf("更新模型失败: %v", err)
 	}
 	rt2 := holders.AI.Get()
 	if _, err := rt2.Provider.ChatCompletion(context.Background(),
@@ -348,5 +349,306 @@ func TestSettingsLegacyGitlabMigration(t *testing.T) {
 	db2.First(&q1, 2001)
 	if q1.GitlabProjectID != nil {
 		t.Fatalf("已有项目级映射时 legacy 不应迁移覆盖: %v", q1.GitlabProjectID)
+	}
+}
+
+func TestLegacyAIModelMigrationSeedsEncryptedDefaultOnce(t *testing.T) {
+	_, db := newSettingsDB(t)
+	cfg := settingsCfgWithAI("http://ai.example.com/v1///")
+	holders := NewIntegrationHolders()
+	svc := NewSettingsService(db, testSettingsKey(), cfg, holders)
+	if err := svc.EnsureSettings(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.EnsureSettings(cfg); err != nil {
+		t.Fatal(err)
+	}
+	var rows []store.AIModel
+	if err := db.Find(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("legacy 迁移模型数=%d, want 1", len(rows))
+	}
+	row := rows[0]
+	if row.APIFormat != "openai-chat" || row.ModelID != "test-model" || row.BaseURL != "http://ai.example.com/v1" ||
+		!row.Enabled || !row.IsDefault || row.Temperature != cfg.AI.Temperature {
+		t.Fatalf("legacy 迁移字段异常: %+v", row)
+	}
+	if row.APIKeyCiphertext == cfg.AI.APIKey {
+		t.Fatal("legacy API Key 未加密")
+	}
+	plain, err := store.Decrypt(testEncryptionKey(t), row.APIKeyCiphertext)
+	if err != nil || string(plain) != cfg.AI.APIKey {
+		t.Fatalf("legacy API Key 解密失败: %v", err)
+	}
+	rt := holders.AI.Get()
+	if rt.DefaultModelID != row.ID || rt.Type != "openai-chat" || rt.Model != row.ModelID || rt.Models[row.ID].Provider == nil {
+		t.Fatalf("legacy 默认运行时异常: %+v", rt)
+	}
+}
+
+func TestLegacyAIModelMigrationRejectsBaseURLEmptyAfterNormalization(t *testing.T) {
+	_, db := newSettingsDB(t)
+	cfg := settingsCfgWithAI(" / ")
+	svc := NewSettingsService(db, testSettingsKey(), cfg, NewIntegrationHolders())
+	if err := svc.EnsureSettings(cfg); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("规范化后为空的 legacy BaseURL err=%v, want ErrInvalidArgument", err)
+	}
+	var count int64
+	if err := db.Model(&store.AIModel{}).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatal("非法 legacy 配置不应写入业务模型")
+	}
+}
+
+func TestLegacyAIModelMigrationSkipsMockAndIncompleteConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cfg     *config.Config
+		wantErr bool
+	}{
+		{name: "mock", cfg: func() *config.Config {
+			cfg := config.Default()
+			cfg.AI = config.AIConfig{Type: ai.TypeMock, MockResponses: []string{"ok"}}
+			return cfg
+		}()},
+		{name: "配置不完整", wantErr: true, cfg: func() *config.Config {
+			cfg := settingsCfgWithAI("http://ai.example.com/v1")
+			cfg.AI.APIKey = ""
+			return cfg
+		}()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, db := newSettingsDB(t)
+			holders := NewIntegrationHolders()
+			svc := NewSettingsService(db, testSettingsKey(), tc.cfg, holders)
+			err := svc.EnsureSettings(tc.cfg)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("EnsureSettings err=%v, wantErr=%v", err, tc.wantErr)
+			}
+			var count int64
+			if err := db.Model(&store.AIModel{}).Count(&count).Error; err != nil || count != 0 {
+				t.Fatalf("不应迁移业务模型: count=%d err=%v", count, err)
+			}
+			rt := holders.AI.Get()
+			if tc.cfg.AI.Type == ai.TypeMock {
+				if rt.Provider == nil || rt.Type != ai.TypeMock || rt.DefaultModelID != 0 {
+					t.Fatalf("mock 运行时未保留: %+v", rt)
+				}
+				got, err := rt.Resolve(0)
+				if err != nil || got.Provider == nil || got.Model != "mock" {
+					t.Fatalf("mock 默认解析异常: runtime=%+v err=%v", got, err)
+				}
+			}
+		})
+	}
+}
+
+func TestFigmaSettingsEncryptMaskAndRebuild(t *testing.T) {
+	admin, db := newSettingsDB(t)
+	actor := &Identity{UserID: admin.ID, IsAdmin: true}
+	holders := NewIntegrationHolders()
+	s := NewSettingsService(db, testSettingsKey(), config.Default(), holders)
+	const url = "http://figma.example.com/mcp"
+	const token = "figma-secret-token"
+	update := func(url, token *string) error {
+		var patch IntegrationsPatch
+		patch.Figma.URL = url
+		patch.Figma.AccessToken = token
+		_, err := s.UpdateIntegrations(actor, patch)
+		return err
+	}
+	if err := update(ptr(url), ptr(token)); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := s.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snap.Figma.Enabled || snap.Figma.URL != url || snap.Figma.AccessToken != token || holders.Figma.Get() == nil {
+		t.Fatalf("Figma 快照/Holder 异常: %+v holder=%v", snap.Figma, holders.Figma.Get() != nil)
+	}
+	view, err := s.IntegrationView(actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !view.Figma.Enabled || view.Figma.AccessToken == nil || *view.Figma.AccessToken != "figm****oken" {
+		t.Fatalf("Figma 管理视图异常: %+v", view.Figma)
+	}
+	var setting store.Setting
+	if err := db.Where("key = ?", SettingFigmaMCPAccessToken).First(&setting).Error; err != nil {
+		t.Fatal(err)
+	}
+	if setting.Value == token || !setting.Encrypted {
+		t.Fatal("Figma Token 明文落库")
+	}
+	plain, err := store.Decrypt(testEncryptionKey(t), setting.Value)
+	if err != nil || string(plain) != token {
+		t.Fatalf("Figma Token 解密失败: %v", err)
+	}
+
+	// service 层 nil 表示不修改；显式空串清空 Token，但 URL 完整时仍保持启用。
+	if err := update(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = s.Snapshot()
+	if snap.Figma.AccessToken != token {
+		t.Fatal("缺省不应清空 Figma Token")
+	}
+	if err := update(nil, ptr("")); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = s.Snapshot()
+	if snap.Figma.AccessToken != "" || !snap.Figma.Enabled || holders.Figma.Get() == nil {
+		t.Fatalf("无 Token 不应禁用 Figma: %+v", snap.Figma)
+	}
+	if err := update(ptr(""), nil); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = s.Snapshot()
+	if snap.Figma.Enabled || holders.Figma.Get() != nil {
+		t.Fatalf("空 URL 应禁用 Figma: %+v", snap.Figma)
+	}
+}
+
+func TestFigmaSettingsRejectInvalidURLWithoutChanges(t *testing.T) {
+	admin, db := newSettingsDB(t)
+	actor := &Identity{UserID: admin.ID, IsAdmin: true}
+	holders := NewIntegrationHolders()
+	s := NewSettingsService(db, testSettingsKey(), config.Default(), holders)
+	const originalURL = "http://figma.example.com/mcp"
+	const originalToken = "figma-secret-token"
+	var initial IntegrationsPatch
+	initial.Figma.URL = ptr(originalURL)
+	initial.Figma.AccessToken = ptr(originalToken)
+	if _, err := s.UpdateIntegrations(actor, initial); err != nil {
+		t.Fatal(err)
+	}
+	originalHolder := holders.Figma.Get()
+
+	for _, invalidURL := range []string{"://bad", "figma.example.com/mcp", "ftp://figma.example.com/mcp", "http:///missing-host", "http://:8080", "http://userinfo@:8080"} {
+		var patch IntegrationsPatch
+		patch.Figma.URL = ptr(invalidURL)
+		patch.Figma.AccessToken = ptr("replacement-must-not-be-saved")
+		if _, err := s.UpdateIntegrations(actor, patch); !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("URL %q err=%v, want ErrInvalidArgument", invalidURL, err)
+		}
+		snap, err := s.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap.Figma.URL != originalURL || snap.Figma.AccessToken != originalToken || holders.Figma.Get() != originalHolder {
+			t.Fatalf("URL %q 非法更新改变了配置或 Holder: %+v", invalidURL, snap.Figma)
+		}
+	}
+
+	// 合法绝对 URL 先 trim 再落库。
+	var trimmed IntegrationsPatch
+	trimmed.Figma.URL = ptr("  https://figma.example.com/new/mcp  ")
+	if _, err := s.UpdateIntegrations(actor, trimmed); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := s.Snapshot()
+	if err != nil || snap.Figma.URL != "https://figma.example.com/new/mcp" || !snap.Figma.Enabled {
+		t.Fatalf("合法 URL 未 trim 或启用: %+v err=%v", snap.Figma, err)
+	}
+
+	// 历史直写配置可能非法，Snapshot/Rebuild 必须将其视为禁用。
+	if err := s.Set(actor, SettingFigmaMCPURL, "ftp://figma.example.com/mcp", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Rebuild(); err != nil {
+		t.Fatal(err)
+	}
+	snap, err = s.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Figma.Enabled || holders.Figma.Get() != nil {
+		t.Fatalf("历史非法 URL 不应启用或创建 Holder: %+v", snap.Figma)
+	}
+}
+
+func TestUpdateIntegrationsRollsBackDBAndCacheOnSecondFieldFailure(t *testing.T) {
+	admin, db := newSettingsDB(t)
+	actor := &Identity{UserID: admin.ID, IsAdmin: true}
+	holders := NewIntegrationHolders()
+	// 无加密密钥：先写 URL 成功，随后非空 Token 加密必然失败。
+	s := NewSettingsService(db, config.SecurityConfig{}, config.Default(), holders)
+	const originalURL = "http://figma.example.com/original"
+	const originalToken = "figma-original-token"
+	if err := s.Set(actor, SettingFigmaMCPURL, originalURL, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Set(actor, SettingFigmaMCPAccessToken, originalToken, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Rebuild(); err != nil {
+		t.Fatal(err)
+	}
+	originalHolder := holders.Figma.Get()
+
+	var patch IntegrationsPatch
+	patch.Figma.URL = ptr("http://figma.example.com/replacement")
+	patch.Figma.AccessToken = ptr("figma-replacement-token")
+	if _, err := s.UpdateIntegrations(actor, patch); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("缺少加密密钥 err=%v, want ErrInvalidArgument", err)
+	}
+	var row store.Setting
+	if err := db.Where("key = ?", SettingFigmaMCPURL).First(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	if row.Value != originalURL {
+		t.Fatalf("第二字段失败后 DB 首字段被部分提交: got %q want %q", row.Value, originalURL)
+	}
+	cachedURL, ok, err := s.Get(SettingFigmaMCPURL)
+	if err != nil || !ok || cachedURL != originalURL {
+		t.Fatalf("第二字段失败后缓存首字段改变: got %q ok=%t err=%v", cachedURL, ok, err)
+	}
+	cachedToken, ok, err := s.Get(SettingFigmaMCPAccessToken)
+	if err != nil || !ok || cachedToken != originalToken {
+		t.Fatalf("第二字段失败后缓存 Token 改变: got %q ok=%t err=%v", cachedToken, ok, err)
+	}
+	if holders.Figma.Get() != originalHolder {
+		t.Fatal("失败补丁不应替换 Figma Holder")
+	}
+}
+
+func TestGenerationOptionsOnlyExposeEnabledSafeModels(t *testing.T) {
+	holders := NewIntegrationHolders()
+	holders.AI.Set(AIRuntime{
+		DefaultModelID: 7,
+		Models: map[int64]AIModelRuntime{
+			7: {ID: 7, DisplayName: "默认模型", Model: "gpt-safe", Vision: true, Enabled: true},
+			8: {ID: 8, DisplayName: "停用模型", Model: "gpt-disabled", Enabled: false},
+		},
+	})
+	holders.Figma.Set(figma.NewClient("http://figma.example.com/mcp", ""))
+	s := &SettingsService{holders: holders}
+	got, err := s.GenerationOptions(&Identity{UserID: 9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.FigmaMCPEnabled || len(got.Models) != 1 {
+		t.Fatalf("GenerationOptions=%+v", got)
+	}
+	model := got.Models[0]
+	if model.ID != 7 || model.DisplayName != "默认模型" || model.ModelID != "gpt-safe" || !model.IsDefault || !model.VisionEnabled {
+		t.Fatalf("模型选项异常: %+v", model)
+	}
+	encoded, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"base_url", "api_key", "access_token", "Provider", "停用模型"} {
+		if strings.Contains(string(encoded), forbidden) {
+			t.Fatalf("生成选项包含 %q: %s", forbidden, encoded)
+		}
+	}
+	if _, err := s.GenerationOptions(nil); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("未登录 err=%v, want ErrForbidden", err)
 	}
 }

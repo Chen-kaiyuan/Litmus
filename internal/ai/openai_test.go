@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -236,6 +237,79 @@ func TestNewOpenAICompatMissingParams(t *testing.T) {
 	}
 	if _, err := NewOpenAICompat("http://x", "key", ""); err == nil {
 		t.Error("缺 model 应返回错误")
+	}
+}
+
+func TestOpenAICompatTextAndImage(t *testing.T) {
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/chat/completions" || r.Header.Get("Authorization") != "Bearer secret" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+	}))
+	defer srv.Close()
+
+	p, err := NewOpenAICompat(srv.URL, "secret", "model-under-test", WithTemperature(0.2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, err := p.ChatCompletion(context.Background(), []Message{{
+		Role: "user", Content: "inspect", Images: []Image{{MIMEType: "image/png", Data: []byte{0x89, 0x50}}},
+	}})
+	if err != nil || text != "ok" {
+		t.Fatalf("text=%q err=%v", text, err)
+	}
+	want := map[string]any{
+		"model":       "model-under-test",
+		"temperature": 0.2,
+		"messages": []any{map[string]any{
+			"role": "user",
+			"content": []any{
+				map[string]any{"type": "text", "text": "inspect"},
+				map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,iVA="}},
+			},
+		}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("payload mismatch:\n got: %#v\nwant: %#v", got, want)
+	}
+}
+
+func TestOpenAICompatResponseErrors(t *testing.T) {
+	tests := []struct {
+		name       string
+		status     int
+		body       string
+		wantRedact bool
+	}{
+		{name: "non-2xx redacts API key", status: http.StatusUnauthorized, body: `{"error":"secret"}`, wantRedact: true},
+		{name: "malformed JSON", status: http.StatusOK, body: `{`},
+		{name: "empty content", status: http.StatusOK, body: `{"choices":[{"message":{"content":""}}]}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			p, err := NewOpenAICompat(srv.URL, "secret", "model-under-test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = p.ChatCompletion(context.Background(), []Message{{Role: "user", Content: "inspect"}})
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			if tc.wantRedact && (strings.Contains(err.Error(), "secret") || !strings.Contains(err.Error(), "***")) {
+				t.Fatalf("error was not redacted: %v", err)
+			}
+		})
 	}
 }
 

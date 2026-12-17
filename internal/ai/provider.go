@@ -1,5 +1,5 @@
 // Package ai 提供 AI Provider 抽象层：以最小接口 ChatCompletion 屏蔽具体厂商，
-// 内置 Mock（测试用，队列式注入响应/错误）与 OpenAI 兼容 HTTP 客户端两种实现。
+// 内置 Mock（测试用，队列式注入响应/错误）与多种 HTTP 协议客户端实现。
 // 模型、温度等参数一律走构造函数，不进方法签名。
 package ai
 
@@ -16,12 +16,6 @@ const (
 	TypeMock         = "mock"
 	TypeOpenAICompat = "openai-compatible"
 )
-
-// Message 单条对话消息；Role 取 system / user / assistant。
-type Message struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
-}
 
 // Provider AI 能力抽象：输入对话消息，返回模型回复文本。
 type Provider interface {

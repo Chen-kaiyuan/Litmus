@@ -6,6 +6,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/Chen-kaiyuan/Litmus/internal/figma"
 	"github.com/Chen-kaiyuan/Litmus/internal/middleware"
 	"github.com/Chen-kaiyuan/Litmus/internal/service"
 	"github.com/Chen-kaiyuan/Litmus/internal/store"
@@ -16,10 +17,27 @@ import (
 // 飞书来源的两类失败在 handler 特判：凭据未配置（service 包 ErrInvalidArgument）→ 400；
 // 拉取失败（ErrFeishuFetch）→ 502。
 
-// respondGenerationError 生成会话接口统一错误映射：飞书拉取失败 502，其余走业务错误骨架。
+// respondGenerationError 生成会话接口统一错误映射：Figma 错误使用固定文案，
+// 避免将可能包含上游敏感信息的错误正文返回给项目用户或写入未脱敏日志。
 func respondGenerationError(c *gin.Context, s *Server, err error) {
 	if errors.Is(err, service.ErrFeishuFetch) {
 		c.JSON(http.StatusBadGateway, Error{Message: err.Error()})
+		return
+	}
+	if errors.Is(err, figma.ErrDesignTooLarge) {
+		c.JSON(http.StatusRequestEntityTooLarge, Error{Message: "Figma 设计文本或截图过大"})
+		return
+	}
+	if errors.Is(err, figma.ErrMCPIncompatible) {
+		c.JSON(http.StatusBadRequest, Error{Message: "Figma MCP 工具不兼容"})
+		return
+	}
+	if errors.Is(err, figma.ErrInvalidDesign) {
+		c.JSON(http.StatusBadRequest, Error{Message: "Figma 设计 URL 或内容无法处理"})
+		return
+	}
+	if errors.Is(err, figma.ErrMCPUnavailable) {
+		c.JSON(http.StatusBadGateway, Error{Message: "Figma MCP 不可用或响应异常"})
 		return
 	}
 	if !respondServiceError(c, err) {
@@ -29,12 +47,17 @@ func respondGenerationError(c *gin.Context, s *Server, err error) {
 
 // generationInfoOf 会话基本信息 → API 模型。
 func generationInfoOf(g *store.AIGenerationSession) GenerationInfo {
-	return GenerationInfo{
+	out := GenerationInfo{
 		Id: store.ID(g.ID), ProjectId: store.ID(g.ProjectID), CreatedBy: store.ID(g.CreatedBy),
 		PrdSource: GenerationSource(g.PRDSource), PrdRef: g.PRDRef,
 		Status: GenerationStatus(g.Status), ProviderType: g.ProviderType, Model: g.Model,
 		Error: g.Error, CreatedAt: g.CreatedAt, UpdatedAt: g.UpdatedAt,
 	}
+	if g.ModelID != nil {
+		modelID := store.ID(*g.ModelID)
+		out.ModelId = &modelID
+	}
+	return out
 }
 
 // planItemInfoOf 计划行 → API 模型。
@@ -72,10 +95,16 @@ func generationDetailOf(d *service.GenerationDetail) GenerationDetail {
 	out := GenerationDetail{
 		Id: info.Id, ProjectId: info.ProjectId, CreatedBy: info.CreatedBy,
 		PrdSource: info.PrdSource, PrdRef: info.PrdRef, Status: info.Status,
-		ProviderType: info.ProviderType, Model: info.Model, Error: info.Error,
+		ProviderType: info.ProviderType, Model: info.Model, ModelId: info.ModelId, Error: info.Error,
 		CreatedAt: info.CreatedAt, UpdatedAt: info.UpdatedAt,
 		PlanItems:  make([]PlanItemInfo, 0, len(d.PlanItems)),
 		CaseDrafts: make([]CaseDraftInfo, 0, len(d.CaseDrafts)),
+	}
+	if d.Design != nil {
+		out.Design = &GenerationDesignInfo{
+			DesignRef: d.Design.DesignRef, FileKey: d.Design.FileKey, NodeId: d.Design.NodeID,
+			Content: d.Design.Content, Mime: d.Design.ScreenshotMIME, CreatedAt: d.Design.CreatedAt,
+		}
 	}
 	for i := range d.PlanItems {
 		out.PlanItems = append(out.PlanItems, planItemInfoOf(&d.PlanItems[i]))
@@ -112,17 +141,31 @@ func (s *Server) CreateGeneration(c *gin.Context, projectId string) {
 		c.JSON(http.StatusBadRequest, Error{Message: "请求体格式错误"})
 		return
 	}
-	source, err := service.ValidatePRDSource(string(req.Source))
-	if err != nil {
-		c.JSON(http.StatusBadRequest, Error{Message: err.Error()})
-		return
+	source := service.PRDSource(req.Source)
+	if source != service.PRDSourceNone {
+		source, err = service.ValidatePRDSource(string(req.Source))
+		if err != nil {
+			c.JSON(http.StatusBadRequest, Error{Message: err.Error()})
+			return
+		}
 	}
 	in := service.GenerationInput{Source: source}
+	if req.ModelId != nil {
+		modelID, err := store.ParseID(req.ModelId.String())
+		if err != nil || modelID < 1 {
+			c.JSON(http.StatusBadRequest, Error{Message: "model_id 必须是大于等于 1 的十进制 ID 字符串；缺省表示使用默认模型"})
+			return
+		}
+		in.ModelID = modelID
+	}
 	if req.Ref != nil {
 		in.Ref = *req.Ref
 	}
 	if req.Content != nil {
 		in.Content = *req.Content
+	}
+	if req.DesignRef != nil {
+		in.DesignRef = *req.DesignRef
 	}
 	detail, err := s.Generations.CreateGeneration(c.Request.Context(), middleware.GetIdentity(c), projectID, in)
 	if err != nil {

@@ -37,9 +37,10 @@ describe('resolveRouteModule 路由归属模块判定', () => {
     expect(resolveRouteModule({ inProject: false, section: '', path: '/envs' })).toBe('pm')
   })
 
-  it('/users 归系统设置', () => {
+  it('/users、/models 等管理页归系统设置', () => {
     expect(resolveRouteModule({ inProject: false, section: '', path: '/users' })).toBe('system')
     expect(resolveRouteModule({ inProject: false, section: '', path: '/job-roles' })).toBe('system')
+    expect(resolveRouteModule({ inProject: false, section: '', path: '/models' })).toBe('system')
     expect(resolveRouteModule({ inProject: false, section: '', path: '/integrations' })).toBe('system')
   })
 

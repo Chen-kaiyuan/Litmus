@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -195,5 +196,39 @@ func TestUpdateIntegrationsGuard(t *testing.T) {
 	}
 	if w := doJSON(t, engine, http.MethodPatch, "/api/v1/integrations", `{"ai":{"model":"m"}}`, nil); w.Code != http.StatusUnauthorized {
 		t.Fatalf("未登录 PATCH 状态码 = %d, 期望 401", w.Code)
+	}
+}
+
+func TestFigmaIntegrationRejectsInvalidURLWithoutChanges(t *testing.T) {
+	engine, holders, admin, _ := integrationsAPIFixture(t)
+	const originalURL = "http://figma.example.com/mcp"
+	w := patchIntegrationsAs(t, engine, admin, `{"figma_mcp":{"url":"`+originalURL+`","access_token":"figma-secret-token"}}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("初始化 Figma 状态=%d body=%s", w.Code, w.Body.String())
+	}
+	before := getIntegrationsAs(t, engine, admin).Body.String()
+	originalHolder := holders.Figma.Get()
+
+	for _, invalidURL := range []string{"ftp://figma.example.com/mcp", "http://:8080", "http://userinfo@:8080"} {
+		w = patchIntegrationsAs(t, engine, admin, fmt.Sprintf(`{"figma_mcp":{"url":%q,"access_token":"replacement-must-not-be-saved"}}`, invalidURL))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("非法 Figma URL %q 状态=%d body=%s", invalidURL, w.Code, w.Body.String())
+		}
+		after := getIntegrationsAs(t, engine, admin).Body.String()
+		if after != before || holders.Figma.Get() != originalHolder {
+			t.Fatalf("非法 PATCH %q 改变配置或 Holder:\nbefore=%s\nafter=%s", invalidURL, before, after)
+		}
+	}
+}
+
+func TestFigmaIntegrationDefaults(t *testing.T) {
+	engine, holders, admin, _ := integrationsAPIFixture(t)
+	w := getIntegrationsAs(t, engine, admin)
+	var info IntegrationInfo
+	if err := json.Unmarshal(w.Body.Bytes(), &info); err != nil {
+		t.Fatal(err)
+	}
+	if info.FigmaMcp.Url != "" || info.FigmaMcp.AccessToken != nil || info.FigmaMcp.Enabled || holders.Figma.Get() != nil {
+		t.Fatalf("Figma 默认配置应为空且禁用: %+v", info.FigmaMcp)
 	}
 }

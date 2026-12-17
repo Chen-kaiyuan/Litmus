@@ -19,6 +19,7 @@
     "users": "用户管理",
     "jobRoles": "身份字典",
     "sessions": "会话管理",
+    "models": "AI 模型",
     "integrations": "系统集成",
     "settings": "个人设置",
     "projectCases": "用例库",
@@ -39,6 +40,8 @@
     "close": "关闭",
     "create": "创建",
     "delete": "删除",
+    "edit": "编辑",
+    "loading": "加载中…",
     "error": {
       "network": "网络异常，请稍后重试",
       "requestFailed": "请求失败（HTTP {status}）",
@@ -228,7 +231,8 @@
     "source": {
       "text": "粘贴文本",
       "upload": "文件上传",
-      "feishu": "飞书文档"
+      "feishu": "飞书文档",
+      "none": "无 PRD（仅设计稿）"
     },
     "status": {
       "draft": "草稿",
@@ -258,12 +262,26 @@
       "sourceText": "粘贴文本",
       "sourceUpload": "上传文件",
       "sourceFeishu": "飞书链接",
+      "modelLabel": "AI 模型",
+      "modelPlaceholder": "选择启用模型，缺省使用默认模型",
+      "modelRequired": "使用设计稿时请选择支持视觉能力的模型",
+      "noVisionModel": "没有已启用且支持视觉能力的模型，无法使用 Figma 设计稿",
+      "optionsLoadFailed": "生成选项加载失败",
+      "retryOptions": "重试",
+      "inputRequired": "请至少填写 PRD 内容、飞书文档链接或 Figma 设计稿链接",
+      "designLabel": "Figma 设计稿（可选）",
+      "designPlaceholder": "粘贴完整 Figma design 画框或组件链接",
+      "designHint": "仅支持 Figma design 画框/组件链接，URL 必须包含有效 node-id",
+      "designInvalid": "请输入包含有效 node-id 的完整 Figma design 画框或组件链接",
       "contentLabel": "PRD 内容",
-      "contentPlaceholder": "粘贴 PRD 全文（快照上限 200KB）",
+      "contentPlaceholder": "粘贴 PRD 全文（UTF-8 字节上限 200KiB）",
       "contentRequired": "请输入 PRD 内容",
+      "contentTooLarge": "PRD 内容不能超过 200KiB（按 UTF-8 字节计算）",
       "pickFile": "选择文件",
-      "fileHint": "文件由前端读取为文本，填入下方内容框",
-      "readFailed": "读取文件失败",
+      "fileHint": "支持 .md、.markdown、.txt、.text；文件读取保护上限 10MiB，正文上限 200KiB",
+      "fileTooLarge": "PRD 文件不能超过 10MiB",
+      "unsupportedFileType": "仅支持 .md、.markdown、.txt、.text 纯文本 PRD 文件",
+      "readFailed": "读取文件失败，已清空文件内容",
       "refLabel": "飞书文档链接",
       "refPlaceholder": "粘贴飞书文档链接或 token",
       "refRequired": "请输入飞书文档链接",
@@ -280,6 +298,12 @@
     },
     "review": {
       "backToCases": "返回用例库",
+      "designTitle": "Figma 设计稿",
+      "designRef": "设计链接",
+      "fileKey": "File Key",
+      "nodeId": "Node ID",
+      "mime": "MIME 类型",
+      "designContent": "设计上下文",
       "planTitle": "测试计划审阅",
       "planHint": "采纳需要纳入用例生成范围的计划行（至少 1 条），随后生成用例草稿；已勾选行可改主意",
       "undecided": "未处理",
@@ -957,9 +981,56 @@
       "saved": "GitLab 项目映射已保存"
     }
   },
+  "models": {
+    "title": "AI 模型",
+    "subtitle": "管理生成与分析使用的自定义模型；密钥仅写入，读取时只显示脱敏掩码",
+    "create": "新建模型",
+    "empty": "暂无模型",
+    "saved": "模型配置已保存",
+    "deleted": "模型已删除",
+    "defaultSet": "默认模型已切换",
+    "enabledSaved": "模型启用状态已保存",
+    "refreshFailed": "数据已变更但列表刷新失败，请重试；当前列表可能不是最新数据。",
+    "retry": "重试加载",
+    "deleteConfirm": "确定删除模型「{name}」？已被生成会话引用的模型无法删除。",
+    "fields": {
+      "displayName": "展示名称",
+      "modelId": "模型 ID",
+      "protocol": "协议",
+      "baseUrl": "Base URL",
+      "apiKey": "API Key",
+      "temperature": "温度",
+      "vision": "视觉",
+      "enabled": "启用",
+      "default": "默认模型",
+      "actions": "操作"
+    },
+    "list": {
+      "default": "默认",
+      "setDefault": "设为默认",
+      "visionOn": "支持视觉",
+      "visionOff": "不支持视觉",
+      "defaultEnabledHint": "默认模型必须保持启用；如需停用，请先切换默认模型。"
+    },
+    "drawer": {
+      "createTitle": "新建模型",
+      "editTitle": "编辑模型",
+      "apiKeyPlaceholder": "请输入 API Key",
+      "createKeyHint": "新建模型必须填写非空 API Key；连接测试与保存均需要。",
+      "editKeyHint": "留空保留当前密钥；输入新值才会替换，掩码不会作为密钥提交。",
+      "modelIdRequired": "请输入模型 ID",
+      "baseUrlRequired": "请输入 Base URL",
+      "apiKeyRequired": "请输入 API Key",
+      "test": "测试连接",
+      "testHint": "测试只验证当前表单配置，不会自动保存；编辑时留空 API Key 将使用已存密钥。",
+      "testSucceeded": "连接测试成功",
+      "leaveConfirm": "模型配置尚未保存，确定离开并放弃修改吗？",
+      "discard": "放弃修改"
+    }
+  },
   "integrations": {
     "title": "系统集成",
-    "subtitle": "AI Provider、飞书与 GitLab 连接参数（仅全局管理员；保存即时生效，无需重启）",
+    "subtitle": "AI Provider、飞书、GitLab 与 Figma MCP 连接参数（仅全局管理员；保存即时生效，无需重启）",
     "ai": {
       "title": "AI Provider",
       "baseUrl": "Base URL",
@@ -983,6 +1054,20 @@
       "apiToken": "API Token",
       "webhookHint": "入向 webhook 需在 config.yaml 配置 gitlab.webhook_secret 并在 GitLab 仓库添加 Webhook（勾选 issue/note 事件、开启 local network），此处仅管理出向连接参数。",
       "saved": "GitLab 配置已保存"
+    },
+    "figma": {
+      "title": "Figma MCP",
+      "url": "MCP URL",
+      "urlPlaceholder": "如 https://figma.example.com/mcp",
+      "accessToken": "Access Token",
+      "tokenHint": "留空保留当前 Token；只有勾选“清除 Token”并保存才会显式清空。",
+      "clearToken": "清除已保存的 Token",
+      "warning": "当前设计只读固定 get_design_context 和 get_screenshot；测试只验证连接，不自动保存。",
+      "test": "测试连接",
+      "testSucceeded": "Figma MCP 连接测试成功",
+      "saved": "Figma MCP 配置已保存",
+      "leaveConfirm": "Figma MCP 配置尚未保存，确定离开并放弃修改吗？",
+      "discard": "放弃修改"
     },
     "common": {
       "secretHint": "留空表示不修改当前密钥；清空并保存（传 null）将禁用该集成",

@@ -296,6 +296,34 @@ func SnapshotOf(c *TestCase) CaseSnapshot {
 	}
 }
 
+// AIModel 自定义 AI 模型（表结构由 migrations/000023 建立）。
+// API Key 仅以 AES-256-GCM 密文持久化；主键由应用层生成，保持 SQLite/PG 行为一致。
+type AIModel struct {
+	ID               int64 `gorm:"primaryKey"`
+	APIFormat        string
+	ModelID          string
+	DisplayName      string
+	BaseURL          string
+	APIKeyCiphertext string
+	Temperature      float64
+	VisionEnabled    bool
+	Enabled          bool
+	IsDefault        bool
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+}
+
+// BeforeCreate 应用层生成主键（同 User）。
+func (m *AIModel) BeforeCreate(tx *gorm.DB) error {
+	if m.ID == 0 {
+		m.ID = NewID()
+	}
+	return nil
+}
+
+// TableName 显式指定表名（AI 前缀的默认命名会拆错，见 AIGenerationSession.TableName）。
+func (AIModel) TableName() string { return "ai_models" }
+
 // AIGenerationSession AI 生成会话主表（表结构由 migrations/000006 建立）。
 // 会话即草稿容器（计划行 + 用例草稿），状态机与流转规则见 service 层 generation.go 文件头。
 // PRDContent 为发起时刻的 PRD 快照（feishu 拉取或直传内容），重生成一律以此为准；
@@ -311,6 +339,7 @@ type AIGenerationSession struct {
 	Status       string
 	ProviderType string
 	Model        string
+	ModelID      *int64
 	Error        *string
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
@@ -327,6 +356,22 @@ func (g *AIGenerationSession) BeforeCreate(tx *gorm.DB) error {
 // TableName 显式指定表名：AI 前缀不在 GORM 常见缩写清单内，默认命名会拆成
 // a_i_generation_sessions 之类的错误表名（与迁移建的表名不一致）。
 func (AIGenerationSession) TableName() string { return "ai_generation_sessions" }
+
+// AIGenerationDesign 生成会话的 Figma 设计快照（表结构由 migrations/000024 建立）。
+// 文本与截图仅在创建会话时读取一次；计划、用例与重生成均消费此快照。
+type AIGenerationDesign struct {
+	SessionID      int64 `gorm:"primaryKey"`
+	DesignRef      string
+	FileKey        string
+	NodeID         string
+	Content        string
+	Screenshot     []byte
+	ScreenshotMIME string `gorm:"column:screenshot_mime"`
+	CreatedAt      time.Time
+}
+
+// TableName 显式指定表名（AI 前缀的默认命名会拆错）。
+func (AIGenerationDesign) TableName() string { return "ai_generation_designs" }
 
 // AIPlanItem AI 生成的测试计划行（表结构由 migrations/000006 建立）。
 // ModuleName 为 AI 建议文本（非绑定 modules.id，归属模块在采纳草稿时由用户指定）；
