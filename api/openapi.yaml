@@ -2,7 +2,7 @@ openapi: 3.0.3
 info:
   title: Litmus API
   description: AI 测试平台 Litmus 对外接口（API-first：功能上线 = API 上线）
-  version: 1.0.0
+  version: 1.1.0
 paths:
   /api/v1/health:
     get:
@@ -1536,7 +1536,7 @@ paths:
     post:
       operationId: createGeneration
       summary: 发起 AI 生成会话
-      description: 落 PRD 快照后同步生成测试计划，返回时已为 plan_review 或 failed；写=身份门（默认全开）
+      description: PRD 与 Figma 设计稿可独立或组合输入，二者至少一项；创建时固化 PRD 与设计快照并同步生成测试计划，返回时为 plan_review 或 failed；写=身份门（默认全开）
       tags: ["用例生成"]
       parameters:
         - name: projectId
@@ -2928,7 +2928,7 @@ paths:
     get:
       operationId: listAIModels
       summary: AI 模型列表（仅全局管理员）
-      tags: ["系统集成"]
+      tags: ["系统设置"]
       responses:
         "200":
           description: 模型列表（API Key 仅返回掩码）
@@ -2945,7 +2945,7 @@ paths:
     post:
       operationId: createAIModel
       summary: 创建 AI 模型（仅全局管理员）
-      tags: ["系统集成"]
+      tags: ["系统设置"]
       requestBody:
         required: true
         content:
@@ -2975,7 +2975,7 @@ paths:
     patch:
       operationId: updateAIModel
       summary: 更新 AI 模型（仅全局管理员；API Key 缺省或空串不修改）
-      tags: ["系统集成"]
+      tags: ["系统设置"]
       requestBody:
         required: true
         content:
@@ -3002,7 +3002,7 @@ paths:
     delete:
       operationId: deleteAIModel
       summary: 删除 AI 模型（仅全局管理员）
-      tags: ["系统集成"]
+      tags: ["系统设置"]
       responses:
         "204":
           description: 删除成功
@@ -3024,7 +3024,7 @@ paths:
     post:
       operationId: setDefaultAIModel
       summary: 设置默认 AI 模型（仅全局管理员；模型必须启用）
-      tags: ["系统集成"]
+      tags: ["系统设置"]
       responses:
         "204":
           description: 设置成功
@@ -3042,7 +3042,7 @@ paths:
     post:
       operationId: testAIModelCandidate
       summary: 测试未保存的 AI 模型候选配置（仅全局管理员）
-      tags: ["系统集成"]
+      tags: ["系统设置"]
       requestBody:
         required: true
         content:
@@ -3070,7 +3070,7 @@ paths:
     post:
       operationId: testSavedAIModel
       summary: 测试已保存 AI 模型（仅全局管理员；API Key 留空复用已存密钥）
-      tags: ["系统集成"]
+      tags: ["系统设置"]
       requestBody:
         required: true
         content:
@@ -3094,7 +3094,7 @@ paths:
     get:
       operationId: getGenerationOptions
       summary: 查询生成可用模型与 Figma MCP 状态（登录用户）
-      tags: ["AI 生成会话"]
+      tags: ["用例生成"]
       responses:
         "200":
           description: 仅含启用模型的安全选项，不包含 URL 或任何密钥
@@ -3109,7 +3109,7 @@ paths:
       operationId: testFigmaMCPConnection
       summary: 测试候选或已保存 Figma MCP 配置（仅全局管理员）
       description: URL 留空使用已保存 URL；Token 留空复用已保存 Token；候选配置不持久化。
-      tags: ["系统集成"]
+      tags: ["系统设置"]
       requestBody:
         required: false
         content:
@@ -3131,11 +3131,11 @@ paths:
     get:
       operationId: getIntegrations
       summary: 查看系统集成配置
-      description: AI Provider / 飞书 / GitLab 三组连接参数；仅全局管理员。敏感字段（ai.api_key / feishu.app_secret / gitlab.api_token）已配置返回脱敏掩码（前 4 后 4，长度 <8 全 *），未配置返回 null；enabled 标识该集成当前是否可用（配置完整且已装配）。GitLab webhook secret 不入库（仍走 config.yaml gitlab 段），页面只读提示。
+      description: 旧 AI Provider / 飞书 / GitLab / Figma MCP 四组连接参数；仅全局管理员。敏感字段（ai.api_key / feishu.app_secret / gitlab.api_token / figma_mcp.access_token）已配置返回脱敏掩码（前 4 后 4，长度 <8 全 *），未配置返回 null；enabled 标识该集成当前是否可用。自定义模型在 AI 模型 registry 接口独立管理；GitLab webhook secret 不入库。
       tags: ["系统设置"]
       responses:
         "200":
-          description: 三组集成配置（脱敏视图）
+          description: 四组集成配置（脱敏视图）
           content:
             application/json:
               schema:
@@ -3155,7 +3155,7 @@ paths:
     patch:
       operationId: updateIntegrations
       summary: 修改系统集成配置
-      description: 仅全局管理员；保存即时生效——AI/飞书/GitLab 客户端热重建。各字段可选；敏感字段（api_key/app_secret/api_token）缺省或空串=不修改、显式传 null=清空（禁用该集成）、传值=更新；非敏感字段（base_url/model/app_id）传值即覆盖（含空串清空）。组内须「全配或全空」（部分配置 400：如仅清空 api_token 而 base_url 仍有值）。AI 的 type/温度等仍走 config.yaml（本接口只管连接参数）。
+      description: 仅全局管理员；旧 AI Provider、飞书、GitLab 与 Figma MCP 保存即时生效。各字段可选；敏感字段缺省或空串=不修改、显式传 null=清空、传值=更新；非敏感字段传值即覆盖。旧 AI/飞书/GitLab 组内须全配或全空；Figma MCP 使用 url 与可选 access_token，自定义模型通过 AI 模型 registry 接口管理。
       tags: ["系统设置"]
       requestBody:
         required: true
@@ -6065,7 +6065,7 @@ components:
           $ref: "#/components/schemas/GenerationStatus"
         provider_type:
           type: string
-          description: 发起时装配的 Provider 类型（mock / openai-compatible）
+          description: 发起时装配的 Provider 类型（mock / openai-compatible / openai-chat / openai-responses / anthropic-messages）
           example: mock
         model:
           type: string
@@ -6464,7 +6464,7 @@ components:
           description: 分析 MD 全文（固定四段二级标题：## 根因假设 / ## 复现步骤补全 / ## 影响面 / ## 回归建议）
         provider_type:
           type: string
-          description: 生成时装配的 Provider 类型（mock / openai-compatible）
+          description: 生成时装配的 Provider 类型（mock / openai-compatible / openai-chat / openai-responses / anthropic-messages）
           example: mock
         model:
           type: string
@@ -8007,7 +8007,7 @@ components:
           description: 问题清单（按严重级从高到低；仅 done 非空）
         provider_type:
           type: string
-          description: 完成分析时的 Provider 类型（mock / openai-compatible）
+          description: 完成分析时的 Provider 类型（mock / openai-compatible / openai-chat / openai-responses / anthropic-messages）
           example: mock
         model:
           type: string
@@ -8192,7 +8192,7 @@ tags:
   - name: 模块
     description: 用例模块树（挂载用例分组）
   - name: 用例生成
-    description: AI 生成测试用例（按需求描述生成草稿，确认后入库）
+    description: AI 生成测试计划与用例（可选 PRD/Figma 设计、模型选择、快照复用、人工审阅后入库）
   - name: 测试计划
     description: 测试计划与执行（计划项、执行结果）
   - name: 缺陷
@@ -8216,6 +8216,6 @@ tags:
   - name: 个人令牌
     description: 个人访问令牌（PAT）管理
   - name: 系统设置
-    description: AI / GitLab / 飞书凭据配置（仅全局管理员）
+    description: 自定义 AI 模型及旧 AI / GitLab / 飞书 / Figma MCP 凭据配置（仅全局管理员）
   - name: Webhook
     description: GitLab 出向 Webhook

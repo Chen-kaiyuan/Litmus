@@ -402,12 +402,34 @@ curl -s https://litmus.example.com/api/v1/mcp \
 <!-- ============ Tab 3: 更新日志 ============ -->
 <section class="tab" id="tab-changelog">
 <div class="narrow">
-  <h2>V1.0.0 更新日志</h2>
-  <p>Litmus V1.0.0 是首个正式发布版本，提供从测试资产管理、AI 辅助生成到执行、缺陷跟踪与知识沉淀的一体化自托管平台。</p>
+  <h2>版本更新日志</h2>
+  <p>记录 Litmus 各版本的功能演进、接口变化、迁移与兼容性说明。</p>
   <div class="card" style="padding:6px 22px">
+    <div class="cl-item">
+      <div class="cl-ver">V1.1.0</div><div class="cl-date">2026-12-17</div>
+      <div class="cl-body">
+        <h3>自定义 AI 模型</h3>
+        <ul>
+          <li>新增模型 registry，支持 OpenAI Chat Completions、OpenAI Responses API 与 Anthropic Messages 三种协议。</li>
+          <li>提供模型 CRUD、唯一默认模型、启停、视觉能力标记和候选／已保存模型真实连接测试；API Key 加密落库且接口脱敏。</li>
+        </ul>
+        <h3>Figma MCP 与生成</h3>
+        <ul>
+          <li>管理员可在系统集成 UI 或通过 API 配置出站 Streamable HTTP MCP 并执行连接测试；Figma Token 与模型 API Key 共用加密和脱敏机制。</li>
+          <li>PRD 与设计稿可独立或组合输入，但至少提供一种；生成向导支持选择启用模型，并在含设计输入时限定视觉模型。</li>
+          <li>创建会话时一次性固化设计上下文与截图快照，计划、用例及重生成均复用快照，不重复访问 MCP。</li>
+        </ul>
+        <h3>接口、迁移与兼容性</h3>
+        <ul>
+          <li>OpenAPI 更新为 78 个路径 / 117 个操作，覆盖模型管理、生成选项、Figma 集成及生成模型／设计参数。</li>
+          <li>新增迁移 000023_custom_ai_models 与 000024_generation_designs；旧 ai/openai-compatible 仅作空 registry 首启种子，旧会话重生成使用当前默认模型。</li>
+        </ul>
+      </div>
+    </div>
     <div class="cl-item">
       <div class="cl-ver">V1.0.0</div><div class="cl-date">2026-12-15</div>
       <div class="cl-body">
+        <p>Litmus V1.0.0 是首个正式发布版本，提供从测试资产管理、AI 辅助生成到执行、缺陷跟踪与知识沉淀的一体化自托管平台。</p>
         <h3>测试管理</h3>
         <ul>
           <li>支持项目、模块树与测试用例管理，提供可编辑用例编号、版本对比、历史恢复和乐观锁冲突处理。</li>

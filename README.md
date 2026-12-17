@@ -226,13 +226,16 @@ npm run build
 
 ## 文档
 
-- [docs/PRD.md](docs/PRD.md) — 产品需求文档（功能/权限/非功能，按已实现行为撰写）
+- [docs/PRD-v1.1.0.md](docs/PRD-v1.1.0.md) — V1.1.0 产品需求文档（自定义 AI 模型、Figma MCP 与生成流程）
+- [docs/upgrade-v1.1.0.md](docs/upgrade-v1.1.0.md) — V1.1.0 升级指南（配置、迁移与兼容性）
+- [docs/superpowers/specs/2026-12-15-custom-ai-figma-mcp-design.md](docs/superpowers/specs/2026-12-15-custom-ai-figma-mcp-design.md) — V1.1.0 专项设计文档（模型 registry、协议适配、Figma MCP 与设计快照）
+- [docs/PRD.md](docs/PRD.md) — V1.0.0 历史基线产品需求文档（功能/权限/非功能，按已实现行为撰写）
 - [docs/design-decisions.md](docs/design-decisions.md) — 设计决策记录（选型与语义基线）
-- [CHANGELOG.md](CHANGELOG.md) — V1.0.0 首个正式发布版更新内容
+- [CHANGELOG.md](CHANGELOG.md) — 全版本更新日志
 
 ## 后续规划
 
-以下为非 V1.0.0 范围的候选方向，不构成版本承诺。
+以下为当前版本之后的候选方向，不构成版本承诺。
 
 - 自动化执行：Docker 隔离执行器 + Jenkins 集成（执行结果来源字段已预留）
 - AI 代码分析增强：MR 合并 webhook 自动触发分析、token 用量统计、多模型对比

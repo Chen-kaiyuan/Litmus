@@ -1,6 +1,9 @@
 # Litmus 配置示例：复制为 config.yaml 后按需修改（真实 config.yaml 不入库，仓库零密钥）
-# ai/feishu/gitlab 的连接参数仅作首启种子（导入 settings 表）与兜底：运行期由全局管理员
-# 经「系统设置-系统集成」页面维护（保存即时生效，无需重启）
+# 旧 ai/openai-compatible 完整配置仅在模型 registry 为空时作为首启种子，创建一条启用的默认模型；
+# 后续运行期由全局管理员在「系统设置-AI 模型」维护（保存即时生效，无需重启）。
+# feishu/gitlab 的连接参数仅作首启种子（导入 settings 表）与兜底：运行期由全局管理员
+# 经「系统设置-系统集成」页面维护（保存即时生效，无需重启）。
+# Figma MCP 不通过此静态 YAML 配置；由全局管理员经「系统设置-系统集成」UI 或系统集成 API 管理。
 # 所有字段均可被环境变量覆盖：
 #   LITMUS_SERVER_ADDR / LITMUS_DB_TYPE / LITMUS_DB_SQLITE_PATH / LITMUS_DB_POSTGRES_DSN
 #   LITMUS_AI_TYPE / LITMUS_AI_BASE_URL / LITMUS_AI_API_KEY / LITMUS_AI_MODEL
@@ -18,9 +21,9 @@ database:
   postgres_dsn: "host=127.0.0.1 user=litmus password=CHANGE_ME dbname=litmus port=5432"
 
 ai:
-  # Provider 类型：mock | openai-compatible
+  # 旧单 Provider 类型：mock | openai-compatible
   # mock：本地冒烟/流程测试用，按 mock_responses 依次返回固定响应
-  # openai-compatible：OpenAI 兼容协议（DeepSeek/Qwen/GLM/Kimi 等均兼容）
+  # openai-compatible：OpenAI 兼容协议（DeepSeek/Qwen/GLM/Kimi 等均兼容）；完整配置仅用于空 registry 首启种子
   type: mock
   # type=openai-compatible 时以下三项必填（base_url 填到版本根，不带 /chat/completions）
   # base_url: "https://api.deepseek.com/v1"
@@ -66,6 +69,7 @@ gitlab:
 
 security:
   # 敏感值加密密钥（AES-256-GCM，32 字节的 base64 文本；生成：openssl rand -base64 32）
-  # 未配置不阻塞启动；敏感值功能使用时返回明确错误（M3-3 环境变量功能启用）
+  # 覆盖环境敏感变量、集成凭据、模型 API Key 与 Figma Token；变更密钥会导致既有密文不可解密，
+  # 需重新录入相关敏感值。未配置不阻塞启动，但保存上述敏感值时返回明确错误。
   # 可被环境变量覆盖：LITMUS_ENCRYPTION_KEY
   # encryption_key: "CHANGE_ME"
