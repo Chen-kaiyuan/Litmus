@@ -2,6 +2,7 @@ package service
 
 import (
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -98,6 +99,13 @@ func (s *AgentSessionService) timestamp() time.Time {
 	return time.Now()
 }
 
+func (s *AgentSessionService) transaction(fn func(*gorm.DB) error) error {
+	if s.db.Dialector.Name() == "postgres" {
+		return s.db.Transaction(fn, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+	}
+	return s.db.Transaction(fn)
+}
+
 func normalizeAgentSessionInput(in CreateAgentSessionInput) (CreateAgentSessionInput, error) {
 	if in.AgentID <= 0 || len([]rune(in.ClientRequestID)) < 8 || len([]rune(in.ClientRequestID)) > 128 {
 		return in, fmt.Errorf("%w: agent_id 或 client_request_id 非法", ErrInvalidArgument)
@@ -121,6 +129,17 @@ func normalizeAgentSessionInput(in CreateAgentSessionInput) (CreateAgentSessionI
 		return in, fmt.Errorf("%w: prd_source 非法", ErrInvalidArgument)
 	}
 	return in, nil
+}
+
+func buildExistingAgentSessionView(tx *gorm.DB, row *store.AgentSession, in CreateAgentSessionInput, inputJSON string) (*AgentSessionView, error) {
+	sameEnv := row.EnvID == nil && in.EnvID == nil
+	if row.EnvID != nil && in.EnvID != nil {
+		sameEnv = *row.EnvID == *in.EnvID
+	}
+	if row.AgentID != in.AgentID || !sameEnv || row.InputJSON != inputJSON {
+		return nil, fmt.Errorf("%w: client_request_id 已用于不同的 Session 输入", ErrConflict)
+	}
+	return buildAgentSessionView(tx, row)
 }
 
 func loadAgentSessionByRequest(tx *gorm.DB, projectID, userID int64, requestID string) (*store.AgentSession, error) {
@@ -150,10 +169,17 @@ func buildAgentSessionEnvironment(tx *gorm.DB, projectID int64, envID *int64) (s
 		return "", "", fmt.Errorf("查询 Agent Session 环境: %w", err)
 	}
 	var vars []store.EnvVar
-	if err := tx.Select("key", "value_cipher", "is_sensitive", "remark").
-		Where("env_id = ?", env.ID).Order("key ASC").Order("id ASC").Find(&vars).Error; err != nil {
+	if err := tx.Select("id", "key", "value_cipher", "is_sensitive", "remark").
+		Where("env_id = ?", env.ID).Find(&vars).Error; err != nil {
 		return "", "", fmt.Errorf("读取环境钉版变量: %w", err)
 	}
+	// Go 字符串比较按 UTF-8 字节排序，不受数据库 collation 影响。
+	sort.Slice(vars, func(i, j int) bool {
+		if vars[i].Key == vars[j].Key {
+			return vars[i].ID < vars[j].ID
+		}
+		return vars[i].Key < vars[j].Key
+	})
 	snapshot := agentSessionEnvironmentSnapshot{
 		EnvID: env.ID, EnvName: env.Name, Entries: make([]agentSessionEnvironmentEntry, 0, len(vars)),
 	}
@@ -219,8 +245,15 @@ func (s *AgentSessionService) Create(actor *Identity, in CreateAgentSessionInput
 	if err != nil {
 		return nil, err
 	}
+	canonicalInput, err := json.Marshal(agentSessionInputSnapshot{
+		PRDSource: in.PRDSource, PRDRef: in.PRDRef, PRDContent: in.PRDContent, DesignRef: in.DesignRef,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("规范化 Session 输入: %w", err)
+	}
+	inputJSON := string(canonicalInput)
 	var result *AgentSessionView
-	err = s.db.Transaction(func(tx *gorm.DB) error {
+	err = s.transaction(func(tx *gorm.DB) error {
 		var agent store.Agent
 		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", in.AgentID).Take(&agent).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -238,7 +271,7 @@ func (s *AgentSessionService) Create(actor *Identity, in CreateAgentSessionInput
 			return err
 		}
 		if existing != nil {
-			result, err = buildAgentSessionView(tx, existing)
+			result, err = buildExistingAgentSessionView(tx, existing, in, inputJSON)
 			return err
 		}
 		if !project.CaseDesignerEnabled {
@@ -276,12 +309,6 @@ func (s *AgentSessionService) Create(actor *Identity, in CreateAgentSessionInput
 		if err != nil {
 			return err
 		}
-		inputJSON, err := json.Marshal(agentSessionInputSnapshot{
-			PRDSource: in.PRDSource, PRDRef: in.PRDRef, PRDContent: in.PRDContent, DesignRef: in.DesignRef,
-		})
-		if err != nil {
-			return fmt.Errorf("规范化 Session 输入: %w", err)
-		}
 		now := s.timestamp()
 		row := store.AgentSession{
 			ID: store.NewID(), ProjectID: agent.ProjectID, AgentID: agent.ID, AgentVersionID: version.ID,
@@ -304,7 +331,7 @@ func (s *AgentSessionService) Create(actor *Identity, in CreateAgentSessionInput
 			if existing == nil {
 				return fmt.Errorf("%w: Agent Session 幂等请求冲突", ErrConflict)
 			}
-			result, err = buildAgentSessionView(tx, existing)
+			result, err = buildExistingAgentSessionView(tx, existing, in, inputJSON)
 			return err
 		}
 		result, err = buildAgentSessionView(tx, &row)

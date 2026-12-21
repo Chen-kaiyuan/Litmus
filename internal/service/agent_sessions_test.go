@@ -1,7 +1,10 @@
 package service
 
 import (
+	"context"
 	"crypto/sha256"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -10,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 
 	"github.com/Chen-kaiyuan/Litmus/internal/store"
@@ -162,14 +166,17 @@ func TestAgentSessionIdempotency(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	normalizedRetry := input
+	normalizedRetry.PRDRef = ""
+	normalizedRetry.PRDContent = ""
+	retry, err := svc.Create(agentAdminIdentity(), normalizedRetry)
+	if err != nil || retry.ID != created.ID {
+		t.Fatalf("规范化后相同的输入应幂等成功: view=%+v err=%v", retry, err)
+	}
 	retryInput := input
 	retryInput.AgentID = otherAgent.ID
-	retry, err := svc.Create(agentAdminIdentity(), retryInput)
-	if err != nil {
-		t.Fatalf("同项目唯一请求键重试应命中原 Session: %v", err)
-	}
-	if retry.ID != created.ID || retry.AgentID != agent.ID || retry.AgentVersionID != created.AgentVersionID {
-		t.Fatalf("幂等重试未返回原 Session: %+v", retry)
+	if _, err := svc.Create(agentAdminIdentity(), retryInput); !errors.Is(err, ErrConflict) {
+		t.Fatalf("同键不同 Agent err=%v, want ErrConflict", err)
 	}
 
 	if err := svc.db.Model(&store.AIModel{}).Where("id = ?", v1.ModelID).Update("enabled", false).Error; err != nil {
@@ -196,6 +203,139 @@ func TestAgentSessionIdempotency(t *testing.T) {
 	newInput.ClientRequestID = "request-idem-002"
 	if _, err := svc.Create(agentAdminIdentity(), newInput); !errors.Is(err, ErrConflict) {
 		t.Fatalf("项目开关只应阻止新 Session，err=%v", err)
+	}
+}
+
+func TestAgentSessionIdempotencyInputConflict(t *testing.T) {
+	svc, agentSvc, agent := newAgentSessionFixture(t)
+	v1 := readAgentVersion(t, svc.db, agent.ID, 1)
+	otherAgent, err := agentSvc.CreateAgent(agentAdminIdentity(), AgentInput{
+		ProjectID: agent.ProjectID, Name: "幂等冲突 Agent", Version: validAgentVersionInput(v1.ModelID),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := createAgentSessionEnv(t, svc.db, agent.ProjectID)
+	otherEnv := &store.Env{ID: store.NewID(), Name: "other-env", CreatedBy: 1}
+	if err := svc.db.Create(otherEnv).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.db.Create(&store.EnvProject{EnvID: otherEnv.ID, ProjectID: agent.ProjectID}).Error; err != nil {
+		t.Fatal(err)
+	}
+	input := CreateAgentSessionInput{
+		AgentID: agent.ID, EnvID: &env.ID, ClientRequestID: "request-conflict-1",
+		PRDSource: "text", PRDRef: "original-ref", PRDContent: "original-private-prd", DesignRef: "original-design",
+	}
+	created, err := svc.Create(agentAdminIdentity(), input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name       string
+		mutate     func(*CreateAgentSessionInput)
+		hiddenText string
+	}{
+		{"AgentID", func(in *CreateAgentSessionInput) { in.AgentID = otherAgent.ID }, ""},
+		{"EnvID 从有到无", func(in *CreateAgentSessionInput) { in.EnvID = nil }, ""},
+		{"EnvID 切换", func(in *CreateAgentSessionInput) { in.EnvID = &otherEnv.ID }, ""},
+		{"PRD 正文", func(in *CreateAgentSessionInput) { in.PRDContent = "changed-private-prd" }, "changed-private-prd"},
+		{"PRD 引用", func(in *CreateAgentSessionInput) { in.PRDRef = "changed-private-ref" }, "changed-private-ref"},
+		{"DesignRef", func(in *CreateAgentSessionInput) { in.DesignRef = "changed-private-design" }, "changed-private-design"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			changed := input
+			tt.mutate(&changed)
+			view, err := svc.Create(agentAdminIdentity(), changed)
+			if !errors.Is(err, ErrConflict) {
+				t.Fatalf("同键不同输入 view=%+v err=%v, want ErrConflict", view, err)
+			}
+			if tt.hiddenText != "" && strings.Contains(err.Error(), tt.hiddenText) {
+				t.Fatalf("幂等冲突错误回显了敏感输入: %v", err)
+			}
+		})
+	}
+	unchanged, err := svc.Create(agentAdminIdentity(), input)
+	if err != nil || unchanged.ID != created.ID {
+		t.Fatalf("完全相同输入应返回原 Session: view=%+v err=%v", unchanged, err)
+	}
+
+	// 强制跳过每次 Create 的第一次 Session 预检查，使后续 INSERT 确定性进入 OnConflict。
+	skipPrecheck := false
+	if err := svc.db.Callback().Query().Before("gorm:query").Register("test:force_agent_session_on_conflict", func(db *gorm.DB) {
+		if db.Statement.Table == "agent_sessions" && skipPrecheck {
+			skipPrecheck = false
+			db.Error = gorm.ErrRecordNotFound
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	conflictInput := input
+	conflictInput.PRDContent = "on-conflict-private-prd"
+	skipPrecheck = true
+	if _, err := svc.Create(agentAdminIdentity(), conflictInput); !errors.Is(err, ErrConflict) {
+		t.Fatalf("OnConflict 不同输入 err=%v, want ErrConflict", err)
+	} else if strings.Contains(err.Error(), conflictInput.PRDContent) {
+		t.Fatalf("OnConflict 错误回显敏感输入: %v", err)
+	}
+	skipPrecheck = true
+	unchanged, err = svc.Create(agentAdminIdentity(), input)
+	if err != nil || unchanged.ID != created.ID {
+		t.Fatalf("OnConflict 相同输入应返回原 Session: view=%+v err=%v", unchanged, err)
+	}
+	var count int64
+	if err := svc.db.Model(&store.AgentSession{}).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("冲突请求写入了额外 Session: %d", count)
+	}
+}
+
+func TestAgentSessionEnvironmentCanonicalOrderIndependentOfDatabase(t *testing.T) {
+	svc, _, agent := newAgentSessionFixture(t)
+	env := &store.Env{ID: store.NewID(), Name: "collation-test", CreatedBy: 1}
+	if err := svc.db.Create(env).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.db.Create(&store.EnvProject{EnvID: env.ID, ProjectID: agent.ProjectID}).Error; err != nil {
+		t.Fatal(err)
+	}
+	keys := []string{"é", "a", "中", "A", "ä", "Z", "e", "z"}
+	for _, key := range keys {
+		if err := svc.db.Create(&store.EnvVar{EnvID: env.ID, Key: key, ValueCipher: "stored-" + key}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 模拟采用不同 collation 的数据库：即使 SQL 已排序，也把返回行整体反转。
+	if err := svc.db.Callback().Query().After("gorm:query").Register("test:reverse_agent_session_env_vars", func(db *gorm.DB) {
+		if vars, ok := db.Statement.Dest.(*[]store.EnvVar); ok {
+			for left, right := 0, len(*vars)-1; left < right; left, right = left+1, right-1 {
+				(*vars)[left], (*vars)[right] = (*vars)[right], (*vars)[left]
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	view, err := svc.Create(agentAdminIdentity(), CreateAgentSessionInput{
+		AgentID: agent.ID, EnvID: &env.ID, ClientRequestID: "request-collation", PRDSource: "none",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := readAgentSessionRow(t, svc.db, view.ID)
+	var snapshot agentSessionEnvironmentSnapshot
+	if err := json.Unmarshal([]byte(row.EnvironmentSnapshot), &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"A", "Z", "a", "e", "z", "ä", "é", "中"}
+	got := make([]string, 0, len(snapshot.Entries))
+	for _, entry := range snapshot.Entries {
+		got = append(got, entry.Key)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("canonical key 顺序依赖 DB 返回顺序:\ngot=%q\nwant=%q\nsnapshot=%s", got, want, row.EnvironmentSnapshot)
 	}
 }
 
@@ -276,6 +416,12 @@ func TestAgentSessionLegacyReadOnly(t *testing.T) {
 	}
 	if len(items) != 3 {
 		t.Fatalf("联合列表数量=%d, want 3: %+v", len(items), items)
+	}
+	wantOrder := []int64{real.ID, analysis.ID, generation.ID}
+	for i, wantID := range wantOrder {
+		if items[i].ID != wantID {
+			t.Errorf("联合列表第 %d 项 ID=%d, want %d；完整顺序=%+v", i, items[i].ID, wantID, items)
+		}
 	}
 	seen := map[string]AgentSessionView{}
 	for _, item := range items {
@@ -405,5 +551,56 @@ func TestAgentSessionInputValidationAndAuthorization(t *testing.T) {
 	}
 	if _, err := svc.List(readDenied, agent.ProjectID, true); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("List 缺少 cases:read err=%v", err)
+	}
+}
+
+type agentSessionTxProbeDriver struct {
+	began  bool
+	option driver.TxOptions
+}
+
+type agentSessionTxProbeConn struct{ probe *agentSessionTxProbeDriver }
+
+type agentSessionTxProbeTx struct{}
+
+func (d *agentSessionTxProbeDriver) Open(string) (driver.Conn, error) {
+	return &agentSessionTxProbeConn{probe: d}, nil
+}
+
+func (c *agentSessionTxProbeConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("agent session tx probe: unexpected Prepare")
+}
+func (c *agentSessionTxProbeConn) Close() error { return nil }
+func (c *agentSessionTxProbeConn) Begin() (driver.Tx, error) {
+	return agentSessionTxProbeTx{}, nil
+}
+func (c *agentSessionTxProbeConn) BeginTx(_ context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	c.probe.began = true
+	c.probe.option = opts
+	return agentSessionTxProbeTx{}, nil
+}
+func (agentSessionTxProbeTx) Commit() error   { return nil }
+func (agentSessionTxProbeTx) Rollback() error { return nil }
+
+func TestAgentSessionPostgresTransactionSnapshot(t *testing.T) {
+	probe := &agentSessionTxProbeDriver{}
+	driverName := "agent_session_tx_probe_" + strings.ReplaceAll(t.Name(), "/", "_")
+	sql.Register(driverName, probe)
+	sqlDB, err := sql.Open(driverName, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	db, err := gorm.Open(postgres.New(postgres.Config{Conn: sqlDB}), &gorm.Config{DisableAutomaticPing: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &AgentSessionService{db: db}
+	stop := errors.New("stop after BeginTx")
+	if err := svc.transaction(func(*gorm.DB) error { return stop }); !errors.Is(err, stop) {
+		t.Fatalf("事务探针应只验证 BeginTx 并回滚: %v", err)
+	}
+	if !probe.began || sql.IsolationLevel(probe.option.Isolation) != sql.LevelRepeatableRead {
+		t.Fatalf("Postgres BeginTx options=%+v began=%v, want REPEATABLE READ", probe.option, probe.began)
 	}
 }
