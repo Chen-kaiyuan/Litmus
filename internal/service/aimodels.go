@@ -310,6 +310,12 @@ func (s *SettingsService) DeleteAIModel(actor *Identity, modelID int64) error {
 		if refs > 0 {
 			return fmt.Errorf("%w: AI 模型仍被 %d 个生成会话引用，不能删除", ErrConflict, refs)
 		}
+		if err := tx.Model(&store.AgentVersion{}).Where("model_id = ?", modelID).Count(&refs).Error; err != nil {
+			return fmt.Errorf("统计 Agent 版本模型引用: %w", err)
+		}
+		if refs > 0 {
+			return fmt.Errorf("%w: AI 模型仍被 %d 个 Agent 版本引用，不能删除", ErrConflict, refs)
+		}
 		res := tx.Where("id = ? AND is_default = ?", modelID, false).Delete(&store.AIModel{})
 		if res.Error != nil {
 			return fmt.Errorf("删除 AI 模型: %w", res.Error)
