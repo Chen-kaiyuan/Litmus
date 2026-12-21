@@ -85,8 +85,8 @@ func TestMigrateSQLite(t *testing.T) {
 	if err := db.Raw("SELECT version FROM schema_migrations").Scan(&version).Error; err != nil {
 		t.Fatalf("读取迁移版本失败: %v", err)
 	}
-	if version != 24 {
-		t.Errorf("迁移版本 = %d, 期望 24", version)
+	if version != 25 {
+		t.Errorf("迁移版本 = %d, 期望 25", version)
 	}
 
 	var mode string
@@ -95,6 +95,221 @@ func TestMigrateSQLite(t *testing.T) {
 	}
 	if mode != "wal" {
 		t.Errorf("journal_mode = %q, 期望 wal", mode)
+	}
+}
+
+func TestAgentControlPlaneMigration(t *testing.T) {
+	t.Run("schema and constraints", func(t *testing.T) {
+		db, err := Open(config.DatabaseConfig{Type: "sqlite", SQLitePath: filepath.Join(t.TempDir(), "agent.db")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := Migrate(db); err != nil {
+			t.Fatal(err)
+		}
+
+		var version int
+		if err := db.Raw("SELECT version FROM schema_migrations").Scan(&version).Error; err != nil {
+			t.Fatal(err)
+		}
+		if version != 25 {
+			t.Fatalf("迁移版本 = %d, 期望 25", version)
+		}
+		for _, table := range []string{"agents", "agent_versions", "agent_sessions", "agent_runs", "agent_events", "pending_actions", "agent_session_files"} {
+			if !db.Migrator().HasTable(table) {
+				t.Errorf("000025 后 %s 表应存在", table)
+			}
+		}
+		if !hasTableColumn(t, db, "projects", "case_designer_enabled") {
+			t.Fatal("000025 后 projects.case_designer_enabled 列应存在")
+		}
+		for _, column := range []string{"source", "agent_session_id", "agent_run_id", "origin_pending_action_id"} {
+			requireNullableColumn(t, db, "test_cases", column)
+		}
+		for _, column := range []string{"principal_json", "model_runtime_snapshot", "credential_sha256"} {
+			if !hasTableColumn(t, db, "agent_runs", column) {
+				t.Errorf("agent_runs.%s 列应存在", column)
+			}
+		}
+		requireNullableColumn(t, db, "pending_actions", "decision_principal_json")
+
+		session := insertAgentControlPlaneSessionFixture(t, db)
+		first := AgentRun{
+			SessionID: session.ID, Attempt: 1, Status: "queued", InputJSON: "{}",
+			PrincipalJSON:        `{"user_id":"1","source":"web","session_id":"web-session"}`,
+			ModelRuntimeSnapshot: `{"model_id":"gpt-test"}`, ClientRequestID: "run-1", CreatedBy: session.CreatedBy,
+		}
+		if err := db.Create(&first).Error; err != nil {
+			t.Fatal(err)
+		}
+		second := AgentRun{
+			SessionID: session.ID, Attempt: 1, Status: "queued", InputJSON: "{}",
+			PrincipalJSON:        `{"user_id":"1","source":"web","session_id":"web-session"}`,
+			ModelRuntimeSnapshot: `{"model_id":"gpt-test"}`, ClientRequestID: "run-2", CreatedBy: session.CreatedBy,
+		}
+		if err := db.Create(&second).Error; err == nil {
+			t.Fatal("重复 session_id/attempt 必须失败")
+		}
+	})
+
+	t.Run("legacy case sources stay null", func(t *testing.T) {
+		db, err := Open(config.DatabaseConfig{Type: "sqlite", SQLitePath: filepath.Join(t.TempDir(), "agent.db")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := newMigrator(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Migrate(24); err != nil {
+			t.Fatal(err)
+		}
+		user := User{Username: "legacy-user", PasswordHash: "x", DisplayName: "旧用户"}
+		if err := db.Create(&user).Error; err != nil {
+			t.Fatal(err)
+		}
+		project := Project{Name: "旧项目", Code: "LEGACY", CreatedBy: user.ID}
+		if err := db.Create(&project).Error; err != nil {
+			t.Fatal(err)
+		}
+		module := Module{ProjectID: project.ID, Name: "旧模块", Path: "旧模块", CreatedBy: user.ID}
+		if err := db.Create(&module).Error; err != nil {
+			t.Fatal(err)
+		}
+		caseID := NewID()
+		if err := db.Exec("INSERT INTO test_cases (id, project_id, module_id, case_no, title, priority, created_by) VALUES (?, ?, ?, 'LEGACY-TC-001', '旧用例', 'P1', ?)", caseID, project.ID, module.ID, user.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Up(); err != nil {
+			t.Fatal(err)
+		}
+
+		var row struct {
+			Source                *string
+			AgentSessionID        *int64
+			AgentRunID            *int64
+			OriginPendingActionID *int64
+		}
+		if err := db.Raw("SELECT source, agent_session_id, agent_run_id, origin_pending_action_id FROM test_cases WHERE id = ?", caseID).Scan(&row).Error; err != nil {
+			t.Fatal(err)
+		}
+		if row.Source != nil || row.AgentSessionID != nil || row.AgentRunID != nil || row.OriginPendingActionID != nil {
+			t.Fatalf("旧用例来源必须保持 NULL: %+v", row)
+		}
+		var eventCount int64
+		if err := db.Raw("SELECT count(*) FROM agent_events").Scan(&eventCount).Error; err != nil {
+			t.Fatal(err)
+		}
+		if eventCount != 0 {
+			t.Fatalf("不得为 V1 历史数据回填事件, count=%d", eventCount)
+		}
+	})
+
+	t.Run("down on empty database", func(t *testing.T) {
+		db, err := Open(config.DatabaseConfig{Type: "sqlite", SQLitePath: filepath.Join(t.TempDir(), "agent.db")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := Migrate(db); err != nil {
+			t.Fatal(err)
+		}
+		m, err := newMigrator(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Steps(-1); err != nil {
+			t.Fatal(err)
+		}
+		var version int
+		if err := db.Raw("SELECT version FROM schema_migrations").Scan(&version).Error; err != nil {
+			t.Fatal(err)
+		}
+		if version != 24 {
+			t.Fatalf("回滚版本 = %d, 期望 24", version)
+		}
+		for _, table := range []string{"agents", "agent_versions", "agent_sessions", "agent_runs", "agent_events", "pending_actions", "agent_session_files"} {
+			if db.Migrator().HasTable(table) {
+				t.Errorf("回滚 000025 后 %s 表应删除", table)
+			}
+		}
+		for _, column := range []string{"source", "agent_session_id", "agent_run_id", "origin_pending_action_id"} {
+			if hasTableColumn(t, db, "test_cases", column) {
+				t.Errorf("回滚 000025 后 test_cases.%s 列应删除", column)
+			}
+		}
+		if hasTableColumn(t, db, "projects", "case_designer_enabled") {
+			t.Fatal("回滚 000025 后 projects.case_designer_enabled 列应删除")
+		}
+	})
+}
+
+func TestAgentEventSequenceUnique(t *testing.T) {
+	db, err := Open(config.DatabaseConfig{Type: "sqlite", SQLitePath: filepath.Join(t.TempDir(), "agent.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	session := insertAgentControlPlaneSessionFixture(t, db)
+	first := AgentEvent{SessionID: session.ID, Seq: 1, Type: "run.created", PayloadJSON: "{}"}
+	if err := db.Create(&first).Error; err != nil {
+		t.Fatal(err)
+	}
+	second := AgentEvent{SessionID: session.ID, Seq: 1, Type: "run.started", PayloadJSON: "{}"}
+	if err := db.Create(&second).Error; err == nil {
+		t.Fatal("重复 session_id/seq 必须失败")
+	}
+}
+
+func insertAgentControlPlaneSessionFixture(t *testing.T, db *gorm.DB) AgentSession {
+	t.Helper()
+	user := User{Username: "agent-user", PasswordHash: "x", DisplayName: "Agent 用户"}
+	if err := db.Create(&user).Error; err != nil {
+		t.Fatalf("创建 Agent 用户失败: %v", err)
+	}
+	project := Project{Name: "Agent 项目", Code: "AGENT", CreatedBy: user.ID}
+	if err := db.Create(&project).Error; err != nil {
+		t.Fatalf("创建 Agent 项目失败: %v", err)
+	}
+	model := AIModel{APIFormat: "openai-chat", ModelID: "gpt-test", DisplayName: "测试模型", BaseURL: "https://ai.example.com/v1", APIKeyCiphertext: "encrypted-test-key"}
+	if err := db.Create(&model).Error; err != nil {
+		t.Fatalf("创建 Agent 模型失败: %v", err)
+	}
+	agent := Agent{ProjectID: project.ID, Kind: "case_designer", Name: "用例设计器", CreatedBy: user.ID}
+	if err := db.Create(&agent).Error; err != nil {
+		t.Fatalf("创建 Agent 失败: %v", err)
+	}
+	version := AgentVersion{
+		AgentID: agent.ID, Version: 1, SystemPrompt: "设计测试用例", ModelID: model.ID,
+		ModelSnapshot: `{"model_id":"gpt-test"}`, ToolPolicies: "[]", MaxSteps: 10,
+		MaxInputTokens: 1000, MaxOutputTokens: 1000, ApprovalTimeoutSeconds: 900, CreatedBy: user.ID,
+	}
+	if err := db.Create(&version).Error; err != nil {
+		t.Fatalf("创建 Agent 版本失败: %v", err)
+	}
+	session := AgentSession{
+		ProjectID: project.ID, AgentID: agent.ID, AgentVersionID: version.ID,
+		EnvironmentSnapshot: "{}", InputJSON: "{}", ContextSnapshotJSON: "{}",
+		Status: "idle", ClientRequestID: "fixture-session", CreatedBy: user.ID,
+	}
+	if err := db.Create(&session).Error; err != nil {
+		t.Fatalf("创建 Agent 会话失败: %v", err)
+	}
+	return session
+}
+
+func requireNullableColumn(t *testing.T, db *gorm.DB, table, column string) {
+	t.Helper()
+	if !hasTableColumn(t, db, table, column) {
+		t.Fatalf("%s.%s 列应存在", table, column)
+	}
+	var notNull int
+	if err := db.Raw(`SELECT "notnull" FROM pragma_table_info(?) WHERE name = ?`, table, column).Scan(&notNull).Error; err != nil {
+		t.Fatalf("读取 %s.%s 空值约束失败: %v", table, column, err)
+	}
+	if notNull != 0 {
+		t.Fatalf("%s.%s 应可空", table, column)
 	}
 }
 
@@ -248,6 +463,16 @@ func TestMigrateBackfillsProjectCode(t *testing.T) {
 	err = db.Exec("UPDATE projects SET code = 'P01' WHERE id = 101").Error
 	if err == nil {
 		t.Fatal("code 唯一索引未生效：重复 P01 更新成功")
+	}
+
+	// 回滚 000025：控制面七表删除，再进入既有 000024 回滚验证。
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("回滚 000025 失败: %v", err)
+	}
+	for _, table := range []string{"agents", "agent_versions", "agent_sessions", "agent_runs", "agent_events", "pending_actions", "agent_session_files"} {
+		if db.Migrator().HasTable(table) {
+			t.Fatalf("回滚 000025 后 %s 表应已删除", table)
+		}
 	}
 
 	// 回滚 000024：设计快照表删除，会话保留。
