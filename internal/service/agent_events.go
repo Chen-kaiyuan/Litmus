@@ -87,8 +87,11 @@ func agentEventUniqueConflict(err error) bool {
 
 // Append 只在调用方事务内追加事件；调用方必须在事务成功返回后自行发布返回的事件。
 func (s *AgentEventService) Append(tx *gorm.DB, in AppendEventInput) (*store.AgentEvent, error) {
-	if tx == nil {
+	if tx == nil || tx.Statement == nil || tx.Statement.ConnPool == nil {
 		return nil, fmt.Errorf("%w: 必须提供调用方事务", ErrInvalidArgument)
+	}
+	if _, ok := tx.Statement.ConnPool.(gorm.TxCommitter); !ok {
+		return nil, fmt.Errorf("%w: 必须提供真实事务而非普通数据库连接", ErrInvalidArgument)
 	}
 	payloadJSON, err := normalizeAppendEventInput(in)
 	if err != nil {
@@ -242,12 +245,29 @@ func (s *AgentEventService) removeSubscriptionLocked(sub *AgentEventSubscription
 	}
 }
 
+func cloneAgentEventMessage(message AgentEventMessage) AgentEventMessage {
+	cloned := message
+	if message.Event != nil {
+		event := *message.Event
+		if message.Event.RunID != nil {
+			runID := *message.Event.RunID
+			event.RunID = &runID
+		}
+		cloned.Event = &event
+	}
+	if message.Delta != nil {
+		delta := *message.Delta
+		cloned.Delta = &delta
+	}
+	return cloned
+}
+
 func (s *AgentEventService) publish(sessionID int64, message AgentEventMessage) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for id, sub := range s.subscriptions[sessionID] {
 		select {
-		case sub.events <- message:
+		case sub.events <- cloneAgentEventMessage(message):
 		default:
 			delete(s.subscriptions[sessionID], id)
 			close(sub.events)

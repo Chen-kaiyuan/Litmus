@@ -544,3 +544,127 @@ func TestAgentEventBrokerConcurrentUnsubscribeAndPublish(t *testing.T) {
 		}
 	}
 }
+
+func TestAppendEventRejectsDirectDBWithoutAnyWrites(t *testing.T) {
+	t.Run("正常输入", func(t *testing.T) {
+		svc, session := newEventServiceWithSession(t)
+		run := createAgentRunForEvent(t, svc.db, session.ID)
+		event, err := svc.Append(svc.db, AppendEventInput{
+			SessionID: session.ID, RunID: &run.ID, Type: "run.started", Payload: map[string]any{},
+			SessionStatus: "running", RunStatus: "running",
+		})
+		if event != nil || !errors.Is(err, ErrInvalidArgument) {
+			t.Errorf("直接传 svc.db 应在写入前拒绝: event=%+v err=%v", event, err)
+		}
+		if got := readLastSeq(t, svc.db, session.ID); got != 0 {
+			t.Errorf("非事务调用推进 last_seq=%d", got)
+		}
+		if got := countAgentEvents(t, svc.db, session.ID); got != 0 {
+			t.Errorf("非事务调用写入事件数=%d", got)
+		}
+		var storedSession store.AgentSession
+		var storedRun store.AgentRun
+		if err := svc.db.First(&storedSession, session.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.db.First(&storedRun, run.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if storedSession.Status != "idle" || storedRun.Status != "queued" {
+			t.Errorf("非事务调用修改投影: session=%q run=%q", storedSession.Status, storedRun.Status)
+		}
+	})
+
+	t.Run("预置唯一冲突", func(t *testing.T) {
+		svc, session := newEventServiceWithSession(t)
+		existing := store.AgentEvent{ID: store.NewID(), SessionID: session.ID, Seq: 1, Type: "existing", PayloadJSON: "{}", CreatedAt: time.Now()}
+		if err := svc.db.Create(&existing).Error; err != nil {
+			t.Fatal(err)
+		}
+		event, err := svc.Append(svc.db, AppendEventInput{
+			SessionID: session.ID, Type: "conflicting", Payload: map[string]any{}, SessionStatus: "running",
+		})
+		if event != nil || !errors.Is(err, ErrInvalidArgument) {
+			t.Errorf("唯一冲突前就应拒绝非事务 DB: event=%+v err=%v", event, err)
+		}
+		if got := readLastSeq(t, svc.db, session.ID); got != 0 {
+			t.Errorf("非事务冲突留下 seq 缺口: last_seq=%d", got)
+		}
+		if got := countAgentEvents(t, svc.db, session.ID); got != 1 {
+			t.Errorf("非事务冲突写入或删除事件: count=%d", got)
+		}
+		var stored store.AgentSession
+		if err := svc.db.First(&stored, session.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if stored.Status != "idle" {
+			t.Errorf("非事务冲突修改 SessionStatus=%q", stored.Status)
+		}
+	})
+}
+
+func TestAppendEventAcceptsPreparedStatementTransaction(t *testing.T) {
+	svc, session := newEventServiceWithSession(t)
+	preparedDB := svc.db.Session(&gorm.Session{PrepareStmt: true})
+	if err := preparedDB.Transaction(func(tx *gorm.DB) error {
+		_, err := svc.Append(tx, AppendEventInput{SessionID: session.ID, Type: "run.started", Payload: map[string]any{}})
+		return err
+	}); err != nil {
+		t.Fatalf("prepared statement 合法事务应可用: %v", err)
+	}
+	if got := readLastSeq(t, svc.db, session.ID); got != 1 {
+		t.Fatalf("prepared statement 事务未提交事件序号: %d", got)
+	}
+}
+
+func TestAgentEventBrokerEventMessagesAreIsolated(t *testing.T) {
+	svc, session := newEventServiceWithSession(t)
+	firstSub := svc.Subscribe(session.ID, 1)
+	secondSub := svc.Subscribe(session.ID, 1)
+	defer svc.Unsubscribe(firstSub)
+	defer svc.Unsubscribe(secondSub)
+	runID := int64(42)
+	original := &store.AgentEvent{SessionID: session.ID, RunID: &runID, Type: "original", PayloadJSON: `{"value":"original"}`}
+	svc.PublishCommitted(original)
+	original.Type = "caller-changed"
+	*original.RunID = 100
+	first := <-firstSub.Events
+	second := <-secondSub.Events
+	if first.Event == original || second.Event == original || first.Event == second.Event {
+		t.Fatal("Event 消息与调用方或其他订阅者共享指针")
+	}
+	first.Event.Type = "subscriber-changed"
+	*first.Event.RunID = 200
+	first.Event.PayloadJSON = `{"value":"subscriber-changed"}`
+	if second.Event.Type != "original" || second.Event.RunID == nil || *second.Event.RunID != 42 || second.Event.PayloadJSON != `{"value":"original"}` {
+		t.Fatalf("一个订阅者修改污染另一订阅者: %+v", second.Event)
+	}
+	if original.Type != "caller-changed" || *original.RunID != 100 {
+		t.Fatalf("订阅者修改污染调用方原 Event: %+v", original)
+	}
+}
+
+func TestAgentEventBrokerDeltaMessagesAreIsolated(t *testing.T) {
+	svc, session := newEventServiceWithSession(t)
+	firstSub := svc.Subscribe(session.ID, 1)
+	secondSub := svc.Subscribe(session.ID, 1)
+	defer svc.Unsubscribe(firstSub)
+	defer svc.Unsubscribe(secondSub)
+	original := AgentEventDelta{SessionID: session.ID, RunID: 42, Delta: "original"}
+	svc.PublishDelta(original)
+	original.Delta = "caller-changed"
+	original.RunID = 100
+	first := <-firstSub.Events
+	second := <-secondSub.Events
+	if first.Delta == second.Delta {
+		t.Fatal("Delta 消息在订阅者之间共享指针")
+	}
+	first.Delta.Delta = "subscriber-changed"
+	first.Delta.RunID = 200
+	if second.Delta.Delta != "original" || second.Delta.RunID != 42 {
+		t.Fatalf("一个订阅者修改污染另一订阅者: %+v", second.Delta)
+	}
+	if original.Delta != "caller-changed" || original.RunID != 100 {
+		t.Fatalf("订阅者修改污染调用方原 Delta: %+v", original)
+	}
+}
