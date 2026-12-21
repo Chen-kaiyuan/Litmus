@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -43,7 +44,14 @@ func authorizeAgentWrite(actor *Identity) error {
 	if actor == nil || actor.UserID <= 0 {
 		return ErrForbidden
 	}
-	if actor.Source == SourceAPI && (len(actor.Scopes) == 0 || !CheckScope(actor.Scopes, ResCases, ScopeWrite)) {
+	switch actor.Source {
+	case SourceWeb:
+		// Web Session 只受当前身份权限约束，不应用 PAT scopes。
+	case SourceAPI:
+		if len(actor.Scopes) == 0 || !CheckScope(actor.Scopes, ResCases, ScopeWrite) {
+			return ErrForbidden
+		}
+	default:
 		return ErrForbidden
 	}
 	if !identityAllows(actor, ResCases, ScopeWrite) {
@@ -98,14 +106,27 @@ func loadAgentProject(tx *gorm.DB, projectID int64) (*agentProjectState, error) 
 func buildAgentVersion(tx *gorm.DB, agentID int64, version int, createdBy int64, in AgentVersionInput, now time.Time) (*store.AgentVersion, error) {
 	// 只读取快照需要的非敏感列，API Key 密文不会进入版本构造过程。
 	var model store.AIModel
-	err := tx.Model(&store.AIModel{}).
+	query := tx.Model(&store.AIModel{}).
 		Select("id", "api_format", "model_id", "display_name", "base_url", "temperature", "vision_enabled").
-		Where("id = ?", in.ModelID).First(&model).Error
+		Where("id = ?", in.ModelID)
+	// PostgreSQL 的 KEY SHARE 与 DeleteAIModel 的 FOR UPDATE 互斥：删除先提交时
+	// 此处看到记录不存在，快照先持锁时删除随后会观察到 AgentVersion 引用。
+	if tx.Dialector.Name() == "postgres" {
+		query = query.Clauses(clause.Locking{Strength: "KEY SHARE"})
+	}
+	err := query.First(&model).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, fmt.Errorf("%w: AI 模型不存在", ErrInvalidArgument)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("查询 Agent 模型: %w", err)
+	}
+	baseURL, err := url.Parse(model.BaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("%w: 模型 Base URL 无法安全解析", ErrInvalidArgument)
+	}
+	if baseURL.User != nil {
+		return nil, fmt.Errorf("%w: 模型 Base URL 不得包含 userinfo", ErrInvalidArgument)
 	}
 	snapshot, err := json.Marshal(agentModelSnapshot{
 		APIFormat: model.APIFormat, BaseURL: model.BaseURL, DisplayName: model.DisplayName,

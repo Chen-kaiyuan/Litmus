@@ -1,13 +1,17 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 
 	"github.com/Chen-kaiyuan/Litmus/internal/config"
 	"github.com/Chen-kaiyuan/Litmus/internal/store"
@@ -39,6 +43,12 @@ func newAgentServiceFixture(t *testing.T) (*AgentService, *store.Project, *store
 	return NewAgentService(db), &project, &model
 }
 
+func agentAdminIdentity() *Identity {
+	actor := adminIdentity()
+	actor.Source = SourceWeb
+	return actor
+}
+
 func validAgentVersionInput(modelID int64) AgentVersionInput {
 	return AgentVersionInput{
 		SystemPrompt: "v1", ModelID: modelID,
@@ -50,7 +60,7 @@ func validAgentVersionInput(modelID int64) AgentVersionInput {
 func newAgentServiceWithV1(t *testing.T) (*AgentService, *store.Agent) {
 	t.Helper()
 	svc, project, model := newAgentServiceFixture(t)
-	agent, err := svc.CreateAgent(adminIdentity(), AgentInput{ProjectID: project.ID, Name: "Case Designer", Description: "测试 Agent", Version: validAgentVersionInput(model.ID)})
+	agent, err := svc.CreateAgent(agentAdminIdentity(), AgentInput{ProjectID: project.ID, Name: "Case Designer", Description: "测试 Agent", Version: validAgentVersionInput(model.ID)})
 	if err != nil {
 		t.Fatalf("创建 v1 Agent: %v", err)
 	}
@@ -103,7 +113,7 @@ func TestAgentCreateWritesVersionOneAtomically(t *testing.T) {
 	other, project, otherModel := newAgentServiceFixture(t)
 	input := AgentInput{ProjectID: project.ID, Name: "不能部分创建", Version: validAgentVersionInput(otherModel.ID)}
 	input.Version.ModelID++
-	if _, err := other.CreateAgent(adminIdentity(), input); !errors.Is(err, ErrInvalidArgument) {
+	if _, err := other.CreateAgent(agentAdminIdentity(), input); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("非法模型 err=%v, want ErrInvalidArgument", err)
 	}
 	var agents, versions int64
@@ -121,7 +131,7 @@ func TestAgentCreateWritesVersionOneAtomically(t *testing.T) {
 func TestPublishAgentVersionKeepsOriginalImmutable(t *testing.T) {
 	svc, agent := newAgentServiceWithV1(t)
 	before := readAgentVersion(t, svc.db, agent.ID, 1)
-	v2, err := svc.PublishVersion(adminIdentity(), agent.ID, AgentVersionInput{
+	v2, err := svc.PublishVersion(agentAdminIdentity(), agent.ID, AgentVersionInput{
 		SystemPrompt: "v2", ModelID: before.ModelID, ToolPolicies: map[string]ToolPolicy{"create_case": PolicyAsk},
 		MaxSteps: 12, MaxInputTokens: 32000, MaxOutputTokens: 4096,
 	})
@@ -155,7 +165,7 @@ func TestAgentPublishVersionConflict(t *testing.T) {
 	}
 	input := validAgentVersionInput(conflict.ModelID)
 	input.SystemPrompt = "不能覆盖并发版本"
-	if _, err := svc.PublishVersion(adminIdentity(), agent.ID, input); !errors.Is(err, ErrConflict) {
+	if _, err := svc.PublishVersion(agentAdminIdentity(), agent.ID, input); !errors.Is(err, ErrConflict) {
 		t.Fatalf("版本号冲突 err=%v, want ErrConflict", err)
 	}
 	var count int64
@@ -195,7 +205,7 @@ func TestAgentRejectsInvalidVersionInput(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			input := base
 			tc.mutate(&input)
-			if _, err := svc.PublishVersion(adminIdentity(), agent.ID, input); !errors.Is(err, ErrInvalidArgument) {
+			if _, err := svc.PublishVersion(agentAdminIdentity(), agent.ID, input); !errors.Is(err, ErrInvalidArgument) {
 				t.Fatalf("err=%v, want ErrInvalidArgument", err)
 			}
 		})
@@ -242,12 +252,12 @@ func TestAgentAuthorizationAndProjectSwitch(t *testing.T) {
 	}
 	disabledInput := newInput()
 	disabledInput.Name = "开关关闭"
-	if _, err := svc.CreateAgent(adminIdentity(), disabledInput); !errors.Is(err, ErrConflict) {
+	if _, err := svc.CreateAgent(agentAdminIdentity(), disabledInput); !errors.Is(err, ErrConflict) {
 		t.Fatalf("项目开关关闭 err=%v, want ErrConflict", err)
 	}
 	missing := newInput()
 	missing.ProjectID = store.NewID()
-	if _, err := svc.CreateAgent(adminIdentity(), missing); !errors.Is(err, ErrNotFound) {
+	if _, err := svc.CreateAgent(agentAdminIdentity(), missing); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("项目不存在 err=%v, want ErrNotFound", err)
 	}
 }
@@ -327,7 +337,7 @@ func TestAgentVersionExplicitApprovalTimeout(t *testing.T) {
 	input := validAgentVersionInput(readAgentVersion(t, svc.db, agent.ID, 1).ModelID)
 	input.ApprovalTimeoutSeconds = 60
 	input.SystemPrompt = "explicit timeout"
-	v2, err := svc.PublishVersion(adminIdentity(), agent.ID, input)
+	v2, err := svc.PublishVersion(agentAdminIdentity(), agent.ID, input)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -346,12 +356,133 @@ func TestAgentAcceptsOpenAPIBoundaryValues(t *testing.T) {
 			MaxInputTokens: 1000000, MaxOutputTokens: 1000000, ApprovalTimeoutSeconds: 86400,
 		},
 	}
-	agent, err := svc.CreateAgent(adminIdentity(), input)
+	agent, err := svc.CreateAgent(agentAdminIdentity(), input)
 	if err != nil {
 		t.Fatalf("OpenAPI 允许的上界应可创建: %v", err)
 	}
 	v1 := readAgentVersion(t, svc.db, agent.ID, 1)
 	if v1.MaxSteps != 100 || v1.MaxInputTokens != 1000000 || v1.MaxOutputTokens != 1000000 || v1.ApprovalTimeoutSeconds != 86400 {
 		t.Fatalf("边界值写入异常: %+v", v1)
+	}
+}
+
+func TestAgentRejectsInvalidSource(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		source string
+	}{
+		{name: "empty", source: ""},
+		{name: "unknown", source: "session"},
+	} {
+		for _, operation := range []string{"create", "publish"} {
+			t.Run(tc.name+"/"+operation, func(t *testing.T) {
+				svc, project, model := newAgentServiceFixture(t)
+				actor := &Identity{UserID: 1, IsAdmin: true, Source: tc.source}
+				input := AgentInput{ProjectID: project.ID, Name: "合法 Agent", Version: validAgentVersionInput(model.ID)}
+				if operation == "create" {
+					if _, err := svc.CreateAgent(actor, input); !errors.Is(err, ErrForbidden) {
+						t.Fatalf("空或未知 Source 创建 Agent err=%v, want ErrForbidden", err)
+					}
+					return
+				}
+				agent, err := svc.CreateAgent(agentAdminIdentity(), input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := svc.PublishVersion(actor, agent.ID, validAgentVersionInput(model.ID)); !errors.Is(err, ErrForbidden) {
+					t.Fatalf("空或未知 Source 发布版本 err=%v, want ErrForbidden", err)
+				}
+			})
+		}
+	}
+}
+
+func TestAgentRejectsModelBaseURLUserinfo(t *testing.T) {
+	svc, project, _ := newAgentServiceFixture(t)
+	const password = "snapshot-password-must-not-leak"
+	model := store.AIModel{
+		ID: store.NewID(), APIFormat: "openai-chat", ModelID: "unsafe-model", DisplayName: "直接插入模型",
+		BaseURL:          "https://snapshot-user:" + password + "@example.com/v1",
+		APIKeyCiphertext: "ciphertext", Temperature: 0.2, Enabled: true,
+	}
+	// 直接插入绕过 V1 UpdateAIModel/CreateAIModel 校验，验证 Agent 快照的独立防线。
+	if err := svc.db.Create(&model).Error; err != nil {
+		t.Fatal(err)
+	}
+	_, err := svc.CreateAgent(agentAdminIdentity(), AgentInput{
+		ProjectID: project.ID, Name: "拒绝 userinfo", Version: validAgentVersionInput(model.ID),
+	})
+	if !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("带 userinfo 的模型 BaseURL err=%v, want ErrInvalidArgument", err)
+	}
+	if strings.Contains(err.Error(), password) || strings.Contains(err.Error(), "snapshot-user") {
+		t.Fatalf("错误文本泄露 BaseURL userinfo: %v", err)
+	}
+	var versions int64
+	if err := svc.db.Model(&store.AgentVersion{}).Count(&versions).Error; err != nil {
+		t.Fatal(err)
+	}
+	if versions != 0 {
+		t.Fatalf("带秘密的 URL 不应生成快照，版本数=%d", versions)
+	}
+}
+
+type agentSQLCapture struct {
+	statements []string
+}
+
+func (c *agentSQLCapture) LogMode(logger.LogLevel) logger.Interface      { return c }
+func (c *agentSQLCapture) Info(context.Context, string, ...interface{})  {}
+func (c *agentSQLCapture) Warn(context.Context, string, ...interface{})  {}
+func (c *agentSQLCapture) Error(context.Context, string, ...interface{}) {}
+func (c *agentSQLCapture) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
+	statement, _ := fc()
+	c.statements = append(c.statements, statement)
+}
+
+func TestAgentModelSnapshotLockSQLByDialect(t *testing.T) {
+	tests := []struct {
+		name         string
+		open         func(*testing.T, *agentSQLCapture) *gorm.DB
+		wantKeyShare bool
+	}{
+		{
+			name: "postgres dry run",
+			open: func(t *testing.T, capture *agentSQLCapture) *gorm.DB {
+				t.Helper()
+				db, err := gorm.Open(postgres.New(postgres.Config{
+					DSN: "host=localhost user=litmus dbname=litmus sslmode=disable", PreferSimpleProtocol: true,
+				}), &gorm.Config{DryRun: true, DisableAutomaticPing: true, Logger: capture})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return db
+			},
+			wantKeyShare: true,
+		},
+		{
+			name: "sqlite dry run",
+			open: func(t *testing.T, capture *agentSQLCapture) *gorm.DB {
+				t.Helper()
+				return newTestDB(t).Session(&gorm.Session{DryRun: true, Logger: capture})
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			capture := &agentSQLCapture{}
+			db := tc.open(t, capture)
+			_, err := buildAgentVersion(db, 1, 1, 1, validAgentVersionInput(1), time.Now())
+			if err != nil && !errors.Is(err, ErrInvalidArgument) {
+				t.Fatalf("DryRun 构造快照查询失败: %v", err)
+			}
+			statements := strings.Join(capture.statements, "\n")
+			if got := strings.Contains(statements, "FOR KEY SHARE"); got != tc.wantKeyShare {
+				t.Fatalf("KEY SHARE=%v, want %v; SQL:\n%s", got, tc.wantKeyShare, statements)
+			}
+			if !tc.wantKeyShare && strings.Contains(statements, "FOR UPDATE") {
+				t.Fatalf("SQLite 不应生成行锁 SQL:\n%s", statements)
+			}
+		})
 	}
 }
