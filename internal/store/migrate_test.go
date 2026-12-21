@@ -243,6 +243,118 @@ func TestAgentControlPlaneMigration(t *testing.T) {
 	})
 }
 
+func TestAgentControlPlaneGORMDefaults(t *testing.T) {
+	db := openMigratedAgentDB(t)
+	session := insertAgentControlPlaneSessionFixture(t, db)
+
+	var agent Agent
+	if err := db.First(&agent, session.AgentID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if agent.Kind != "case_designer" {
+		t.Errorf("Agent.Kind = %q, 期望 case_designer", agent.Kind)
+	}
+	var version AgentVersion
+	if err := db.First(&version, session.AgentVersionID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if version.ApprovalTimeoutSeconds != 900 {
+		t.Errorf("AgentVersion.ApprovalTimeoutSeconds = %d, 期望 900", version.ApprovalTimeoutSeconds)
+	}
+	run := insertAgentControlPlaneRunFixture(t, db, session, 1, "default-run")
+	var stored AgentRun
+	if err := db.First(&stored, run.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if stored.FencingToken != 1 {
+		t.Errorf("AgentRun.FencingToken = %d, 期望 1", stored.FencingToken)
+	}
+}
+
+func TestAgentControlPlaneIdempotency(t *testing.T) {
+	t.Run("test case origin pending action", func(t *testing.T) {
+		db := openMigratedAgentDB(t)
+		session := insertAgentControlPlaneSessionFixture(t, db)
+		run := insertAgentControlPlaneRunFixture(t, db, session, 1, "case-origin-run")
+		action := PendingAction{
+			RunID: run.ID, ToolCallID: "call-1", Revision: 1, ToolName: "create_case",
+			ArgsJSON: "{}", ArgsSHA256: "args-sha", Status: "pending", RequestSnapshotJSON: "{}",
+		}
+		if err := db.Create(&action).Error; err != nil {
+			t.Fatal(err)
+		}
+		module := Module{ProjectID: session.ProjectID, Name: "来源模块", Path: "来源模块", CreatedBy: session.CreatedBy}
+		if err := db.Create(&module).Error; err != nil {
+			t.Fatal(err)
+		}
+		newCase := func(caseNo string, originPendingActionID *int64) TestCase {
+			return TestCase{
+				ProjectID: session.ProjectID, ModuleID: module.ID, CaseNo: caseNo, Title: "来源用例",
+				Priority: "P1", Tags: TagList{}, Steps: StepList{}, Version: 1,
+				OriginPendingActionID: originPendingActionID, CreatedBy: session.CreatedBy,
+			}
+		}
+		first := newCase("AGENT-TC-001", &action.ID)
+		if err := db.Create(&first).Error; err != nil {
+			t.Fatalf("首个非空来源用例应写入成功: %v", err)
+		}
+		duplicate := newCase("AGENT-TC-002", &action.ID)
+		requireUniqueViolation(t, db.Create(&duplicate).Error, "test_cases.origin_pending_action_id")
+		for _, caseNo := range []string{"AGENT-TC-003", "AGENT-TC-004"} {
+			withoutOrigin := newCase(caseNo, nil)
+			if err := db.Create(&withoutOrigin).Error; err != nil {
+				t.Fatalf("多个 NULL 来源用例应写入成功: %v", err)
+			}
+		}
+	})
+
+	t.Run("agent session file artifact", func(t *testing.T) {
+		db := openMigratedAgentDB(t)
+		session := insertAgentControlPlaneSessionFixture(t, db)
+		run := insertAgentControlPlaneRunFixture(t, db, session, 1, "artifact-run")
+		newFile := func(kind string) AgentSessionFile {
+			return AgentSessionFile{
+				SessionID: session.ID, RunID: &run.ID, Kind: kind, FileName: "result.txt",
+				Size: 1, ContentType: "text/plain", SHA256: "same-sha", StoragePath: "agent/result.txt",
+				UploadedBy: session.CreatedBy,
+			}
+		}
+		first := newFile("artifact")
+		if err := db.Create(&first).Error; err != nil {
+			t.Fatalf("首个 artifact 应写入成功: %v", err)
+		}
+		duplicate := newFile("artifact")
+		requireUniqueViolation(t, db.Create(&duplicate).Error, "agent_session_files.run_id, agent_session_files.kind, agent_session_files.sha256")
+		outsidePredicate := newFile("input")
+		if err := db.Create(&outsidePredicate).Error; err != nil {
+			t.Fatalf("谓词之外的非 artifact 记录应写入成功: %v", err)
+		}
+	})
+
+	t.Run("agent session client request", func(t *testing.T) {
+		db := openMigratedAgentDB(t)
+		session := insertAgentControlPlaneSessionFixture(t, db)
+		duplicate := AgentSession{
+			ProjectID: session.ProjectID, AgentID: session.AgentID, AgentVersionID: session.AgentVersionID,
+			EnvironmentSnapshot: "{}", InputJSON: "{}", ContextSnapshotJSON: "{}", Status: "idle",
+			ClientRequestID: session.ClientRequestID, CreatedBy: session.CreatedBy,
+		}
+		requireUniqueViolation(t, db.Create(&duplicate).Error, "agent_sessions.project_id, agent_sessions.created_by, agent_sessions.client_request_id")
+	})
+
+	t.Run("agent run client request", func(t *testing.T) {
+		db := openMigratedAgentDB(t)
+		session := insertAgentControlPlaneSessionFixture(t, db)
+		insertAgentControlPlaneRunFixture(t, db, session, 1, "same-client-request")
+		duplicate := AgentRun{
+			SessionID: session.ID, Attempt: 2, Status: "queued", InputJSON: "{}",
+			PrincipalJSON:        `{"user_id":"1","source":"web","session_id":"web-session"}`,
+			ModelRuntimeSnapshot: `{"model_id":"gpt-test"}`, ClientRequestID: "same-client-request", CreatedBy: session.CreatedBy,
+		}
+		requireUniqueViolation(t, db.Create(&duplicate).Error, "agent_runs.session_id, agent_runs.client_request_id")
+	})
+}
+
 func TestAgentEventSequenceUnique(t *testing.T) {
 	db, err := Open(config.DatabaseConfig{Type: "sqlite", SQLitePath: filepath.Join(t.TempDir(), "agent.db")})
 	if err != nil {
@@ -262,6 +374,41 @@ func TestAgentEventSequenceUnique(t *testing.T) {
 	}
 }
 
+func openMigratedAgentDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	db, err := Open(config.DatabaseConfig{Type: "sqlite", SQLitePath: filepath.Join(t.TempDir(), "agent.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+func insertAgentControlPlaneRunFixture(t *testing.T, db *gorm.DB, session AgentSession, attempt int, clientRequestID string) AgentRun {
+	t.Helper()
+	run := AgentRun{
+		SessionID: session.ID, Attempt: attempt, Status: "queued", InputJSON: "{}",
+		PrincipalJSON:        `{"user_id":"1","source":"web","session_id":"web-session"}`,
+		ModelRuntimeSnapshot: `{"model_id":"gpt-test"}`, ClientRequestID: clientRequestID, CreatedBy: session.CreatedBy,
+	}
+	if err := db.Create(&run).Error; err != nil {
+		t.Fatalf("创建 Agent 运行失败: %v", err)
+	}
+	return run
+}
+
+func requireUniqueViolation(t *testing.T, err error, target string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("目标唯一约束 %s 必须拒绝重复记录", target)
+	}
+	if !strings.Contains(err.Error(), "UNIQUE constraint failed") || !strings.Contains(err.Error(), target) {
+		t.Fatalf("错误应由目标唯一约束 %s 导致，实际为: %v", target, err)
+	}
+}
+
 func insertAgentControlPlaneSessionFixture(t *testing.T, db *gorm.DB) AgentSession {
 	t.Helper()
 	user := User{Username: "agent-user", PasswordHash: "x", DisplayName: "Agent 用户"}
@@ -276,14 +423,14 @@ func insertAgentControlPlaneSessionFixture(t *testing.T, db *gorm.DB) AgentSessi
 	if err := db.Create(&model).Error; err != nil {
 		t.Fatalf("创建 Agent 模型失败: %v", err)
 	}
-	agent := Agent{ProjectID: project.ID, Kind: "case_designer", Name: "用例设计器", CreatedBy: user.ID}
+	agent := Agent{ProjectID: project.ID, Name: "用例设计器", CreatedBy: user.ID}
 	if err := db.Create(&agent).Error; err != nil {
 		t.Fatalf("创建 Agent 失败: %v", err)
 	}
 	version := AgentVersion{
 		AgentID: agent.ID, Version: 1, SystemPrompt: "设计测试用例", ModelID: model.ID,
 		ModelSnapshot: `{"model_id":"gpt-test"}`, ToolPolicies: "[]", MaxSteps: 10,
-		MaxInputTokens: 1000, MaxOutputTokens: 1000, ApprovalTimeoutSeconds: 900, CreatedBy: user.ID,
+		MaxInputTokens: 1000, MaxOutputTokens: 1000, CreatedBy: user.ID,
 	}
 	if err := db.Create(&version).Error; err != nil {
 		t.Fatalf("创建 Agent 版本失败: %v", err)

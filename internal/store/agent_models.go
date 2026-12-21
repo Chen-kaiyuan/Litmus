@@ -10,7 +10,7 @@ import (
 type Agent struct {
 	ID            int64 `gorm:"primaryKey"`
 	ProjectID     int64
-	Kind          string
+	Kind          string `gorm:"default:case_designer"`
 	Name          string
 	Description   string
 	LatestVersion int
@@ -39,7 +39,7 @@ type AgentVersion struct {
 	MaxSteps               int
 	MaxInputTokens         int
 	MaxOutputTokens        int
-	ApprovalTimeoutSeconds int
+	ApprovalTimeoutSeconds int `gorm:"default:900"`
 	CreatedBy              int64
 	CreatedAt              time.Time
 }
@@ -97,7 +97,7 @@ type AgentRun struct {
 	LeaseOwner           string
 	LeaseExpiresAt       *time.Time
 	HeartbeatAt          *time.Time
-	FencingToken         int64
+	FencingToken         int64 `gorm:"default:1"`
 	CancelRequested      bool
 	ErrorCode            string
 	ErrorMessage         string
