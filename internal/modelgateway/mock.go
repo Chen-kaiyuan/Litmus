@@ -25,6 +25,9 @@ func (m *Mock) Stream(ctx context.Context, req Request, emit func(StreamEvent) e
 	if err := req.Validate(); err != nil {
 		return err
 	}
+	if emit == nil {
+		return errors.New("modelgateway: nil emit callback")
+	}
 	m.mu.Lock()
 	if m.next >= len(m.scripts) {
 		m.mu.Unlock()
@@ -34,6 +37,9 @@ func (m *Mock) Stream(ctx context.Context, req Request, emit func(StreamEvent) e
 	m.next++
 	m.requests = append(m.requests, cloneRequest(req))
 	m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	for _, event := range script.Events {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -44,6 +50,9 @@ func (m *Mock) Stream(ctx context.Context, req Request, emit func(StreamEvent) e
 		if err := emit(cloneStreamEvent(event)); err != nil {
 			return err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return script.Err
 }

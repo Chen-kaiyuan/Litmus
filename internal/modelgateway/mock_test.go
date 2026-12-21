@@ -91,6 +91,71 @@ func TestMockStopsWhenContextIsCanceled(t *testing.T) {
 	}
 }
 
+func TestMockReturnsCancellationForPreCanceledEmptyScript(t *testing.T) {
+	for _, withScriptErr := range []bool{false, true} {
+		name := "without script error"
+		if withScriptErr {
+			name = "with script error"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			scriptErr := errors.New("injected script error")
+			script := Script{}
+			if withScriptErr {
+				script.Err = scriptErr
+			}
+			mock := NewMock([]Script{script})
+			err := mock.Stream(ctx, Request{Model: "mock"}, func(StreamEvent) error {
+				t.Fatal("emit must not be called for an empty script")
+				return nil
+			})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Stream() error = %v, want context.Canceled", err)
+			}
+			if errors.Is(err, scriptErr) {
+				t.Fatalf("Stream() error = %v, script error must not override cancellation", err)
+			}
+			if len(mock.Requests()) != 1 {
+				t.Fatal("valid canceled Stream call must still record its request")
+			}
+		})
+	}
+}
+
+func TestMockReturnsCancellationAfterLastEmit(t *testing.T) {
+	for _, withScriptErr := range []bool{false, true} {
+		name := "without script error"
+		if withScriptErr {
+			name = "with script error"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			scriptErr := errors.New("injected script error")
+			script := Script{Events: []StreamEvent{{Type: StreamTextDelta, Text: "last"}}}
+			if withScriptErr {
+				script.Err = scriptErr
+			}
+			mock := NewMock([]Script{script})
+			var emitted int
+			err := mock.Stream(ctx, Request{Model: "mock"}, func(StreamEvent) error {
+				emitted++
+				cancel()
+				return nil
+			})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Stream() error = %v, want context.Canceled", err)
+			}
+			if errors.Is(err, scriptErr) {
+				t.Fatalf("Stream() error = %v, script error must not override cancellation", err)
+			}
+			if emitted != 1 {
+				t.Fatalf("emit calls = %d, want 1", emitted)
+			}
+		})
+	}
+}
+
 func TestMockReturnsExplicitErrorWhenScriptsAreExhausted(t *testing.T) {
 	mock := NewMock([]Script{{Events: []StreamEvent{{Type: StreamTextDelta, Text: "only"}}}})
 	emit := func(StreamEvent) error { return nil }
@@ -331,6 +396,36 @@ func TestRuntimeSnapshotJSONContainsNoCredentials(t *testing.T) {
 		if strings.Contains(got, forbidden) {
 			t.Fatalf("RuntimeSnapshot JSON contains %q: %s", forbidden, got)
 		}
+	}
+}
+
+func TestMockRejectsNilEmitWithoutConsumingScript(t *testing.T) {
+	mock := NewMock([]Script{{Events: []StreamEvent{{Type: StreamTextDelta, Text: "original"}}}})
+	var err error
+	func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				t.Errorf("Stream() panicked with nil emit: %v", recovered)
+			}
+		}()
+		err = mock.Stream(context.Background(), Request{Model: "nil-emit"}, nil)
+	}()
+	if err == nil || err.Error() != "modelgateway: nil emit callback" {
+		t.Errorf("Stream() error = %v, want explicit nil emit error", err)
+	}
+	if requests := mock.Requests(); len(requests) != 0 {
+		t.Errorf("nil emit recorded requests: %+v", requests)
+	}
+
+	var got []StreamEvent
+	if err := mock.Stream(context.Background(), Request{Model: "valid"}, func(event StreamEvent) error {
+		got = append(got, event)
+		return nil
+	}); err != nil {
+		t.Fatalf("Stream() after nil emit error = %v, original script must remain", err)
+	}
+	if len(got) != 1 || got[0].Text != "original" {
+		t.Fatalf("events after nil emit = %v, want original script", got)
 	}
 }
 
