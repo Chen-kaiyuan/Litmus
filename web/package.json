@@ -9,7 +9,7 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
-    "generate:api": "npx --yes --package=openapi-typescript@8.4.0 openapi-typescript ../api/openapi.yaml -o src/api/schema.ts"
+    "generate:api": "npx --yes --package=openapi-typescript@7.13.0 openapi-typescript ../api/openapi.yaml -o src/api/schema.ts"
   },
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.2",
