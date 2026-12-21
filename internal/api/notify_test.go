@@ -158,6 +158,26 @@ func waitForText(t *testing.T, f *fakeFeishu, want string) string {
 	return ""
 }
 
+// waitForNotifySuccessAudit 等待指定事件的成功审计落库，并返回审计条数。
+func waitForNotifySuccessAudit(t *testing.T, db *gorm.DB, event string) int64 {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	var n int64
+	for time.Now().Before(deadline) {
+		db.Model(&store.AuditLog{}).
+			Where("action = ? AND path = ?", "feishu.notify.success", event).Count(&n)
+		if n > 0 {
+			return n
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var actual []string
+	db.Model(&store.AuditLog{}).
+		Where("action = ?", "feishu.notify.success").Pluck("path", &actual)
+	t.Fatalf("等待成功审计事件 %s 落库超时（实际成功审计事件: %v）", event, actual)
+	return 0
+}
+
 // assertNoNewMessages 等待一段静默期后断言消息条数保持 baseline（异步通知未新增）。
 func assertNoNewMessages(t *testing.T, f *fakeFeishu, baseline int) {
 	t.Helper()
@@ -277,17 +297,12 @@ func TestNotifyDefectEvents(t *testing.T) {
 
 	// 成功审计：各事件类型留痕（Path 记事件类型）
 	for _, event := range []string{"notify:defect.create", "notify:defect.status", "notify:defect.assignee"} {
-		var n int64
-		db.Model(&store.AuditLog{}).
-			Where("action = ? AND path = ?", "feishu.notify.success", event).Count(&n)
-		if n == 0 {
-			t.Fatalf("成功审计缺少事件 %s", event)
-		}
+		waitForNotifySuccessAudit(t, db, event)
 	}
 }
 
 // TestNotifyPlanCompleted 计划 completed 触发：两项结果全部提交后收到汇总
-//（名称/总数/通过/失败/阻塞/跳过）；重复提交最后一项不重复通知；未完成（还有 pending）不通知。
+// （名称/总数/通过/失败/阻塞/跳过）；重复提交最后一项不重复通知；未完成（还有 pending）不通知。
 func TestNotifyPlanCompleted(t *testing.T) {
 	engine, _, db, fake, pm, _, project := notifyFixture(t)
 	patchProjectChatID(t, engine, loginAdmin(t, engine), project.Id, `{"feishu_chat_id":"`+feishuNotifyChatID+`"}`)
@@ -324,10 +339,7 @@ func TestNotifyPlanCompleted(t *testing.T) {
 		`{"steps":[{"no":1,"result":"passed"}]}`)
 	assertNoNewMessages(t, fake, base)
 
-	var n int64
-	db.Model(&store.AuditLog{}).
-		Where("action = ? AND path = ?", "feishu.notify.success", "notify:plan.completed").Count(&n)
-	if n != 1 {
+	if n := waitForNotifySuccessAudit(t, db, "notify:plan.completed"); n != 1 {
 		t.Fatalf("计划完成成功审计 = %d, 期望 1", n)
 	}
 }
@@ -359,7 +371,7 @@ func TestNotifyDegradedNoCredentials(t *testing.T) {
 }
 
 // TestNotifyDegradedNoChatID 项目未配 chat_id（client 已配）：建缺陷 201 + 假飞书零请求
-//（项目层降级；配置前的缺陷已在 TestNotifyDefectEvents 覆盖，此处单测独立断言）。
+// （项目层降级；配置前的缺陷已在 TestNotifyDefectEvents 覆盖，此处单测独立断言）。
 func TestNotifyDegradedNoChatID(t *testing.T) {
 	engine, _, _, fake, _, tster, project := notifyFixture(t)
 
