@@ -221,20 +221,24 @@ type CaseStep struct {
 // Version 当前版本号（乐观锁基准）：创建即 1，每次保存成功 +1；迁移前的存量用例为 0
 // （尚未进入版本链，首次保存时由应用层补写 v1 快照——见 migrations/000005）。
 type TestCase struct {
-	ID           int64  `gorm:"primaryKey"`
-	ProjectID    int64  `gorm:"uniqueIndex:idx_test_cases_project_no,priority:1;index"`
-	ModuleID     int64  `gorm:"index"`
-	CaseNo       string `gorm:"uniqueIndex:idx_test_cases_project_no,priority:2"`
-	Title        string
-	Precondition string
-	Priority     string
-	Tags         TagList
-	Requirement  string
-	Steps        StepList
-	Version      int
-	CreatedBy    int64 `gorm:"index"`
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	ID                    int64  `gorm:"primaryKey"`
+	ProjectID             int64  `gorm:"uniqueIndex:idx_test_cases_project_no,priority:1;index"`
+	ModuleID              int64  `gorm:"index"`
+	CaseNo                string `gorm:"uniqueIndex:idx_test_cases_project_no,priority:2"`
+	Title                 string
+	Precondition          string
+	Priority              string
+	Tags                  TagList
+	Requirement           string
+	Steps                 StepList
+	Version               int
+	Source                *string
+	AgentSessionID        *int64
+	AgentRunID            *int64
+	OriginPendingActionID *int64
+	CreatedBy             int64 `gorm:"index"`
+	CreatedAt             time.Time
+	UpdatedAt             time.Time
 }
 
 // BeforeCreate 应用层生成主键（同 User）。
