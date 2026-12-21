@@ -114,12 +114,15 @@ type recordedChatRequest struct {
 	Path          string
 	Authorization string
 	Body          struct {
-		Model       string  `json:"model"`
-		Stream      bool    `json:"stream"`
-		ToolChoice  string  `json:"tool_choice"`
-		Temperature float64 `json:"temperature"`
-		MaxTokens   int     `json:"max_tokens"`
-		Messages    []struct {
+		Model         string  `json:"model"`
+		Stream        bool    `json:"stream"`
+		ToolChoice    string  `json:"tool_choice"`
+		Temperature   float64 `json:"temperature"`
+		MaxTokens     int     `json:"max_tokens"`
+		StreamOptions struct {
+			IncludeUsage bool `json:"include_usage"`
+		} `json:"stream_options"`
+		Messages []struct {
 			Role       string          `json:"role"`
 			Content    json.RawMessage `json:"content"`
 			ToolCallID string          `json:"tool_call_id"`
@@ -181,6 +184,9 @@ func TestOpenAIChatStreamsTypedRequestAndAggregatesToolCalls(t *testing.T) {
 	body := record.Body
 	if body.Model != "gpt-pinned" || !body.Stream || body.ToolChoice != "required" || body.Temperature != 0.25 || body.MaxTokens != 123 {
 		t.Fatalf("请求基础字段异常: %+v", body)
+	}
+	if !body.StreamOptions.IncludeUsage {
+		t.Fatal("OpenAI Chat 流式请求必须设置 stream_options.include_usage=true")
 	}
 	if len(body.Tools) != 1 || body.Tools[0].Type != "function" || body.Tools[0].Function.Name != "get_weather" || body.Tools[0].Function.Description != "Read weather" || !json.Valid(body.Tools[0].Function.Parameters) {
 		t.Fatalf("tools 编码异常: %+v", body.Tools)
@@ -249,6 +255,66 @@ func TestOpenAIChatRedactsSecretOnHTTPError(t *testing.T) {
 	if !strings.Contains(err.Error(), "401") {
 		t.Fatalf("错误缺少安全状态摘要: %v", err)
 	}
+}
+
+func TestOpenAIChatRedactsSecretOnStreamError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeSSE(w, "data: {\"error\":{\"message\":\"bad sk-chat-stream-secret\"}}\n\n")
+	}))
+	defer srv.Close()
+	gateway, err := mg.NewOpenAIChat(mg.Config{APIFormat: "openai-chat", Model: "gpt", BaseURL: srv.URL, APIKey: "sk-chat-stream-secret"}, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = runStream(t, gateway, mg.Request{Model: "gpt"})
+	assertSecretAbsent(t, err, "sk-chat-stream-secret")
+}
+
+func TestOpenAIChatParsesDataLineSplitAcrossNetworkWrites(t *testing.T) {
+	testDataLineSplitAcrossNetworkWrites(t, func(config mg.Config, client *http.Client) (mg.Gateway, error) {
+		return mg.NewOpenAIChat(config, client)
+	}, "openai-chat", "gpt", "data: {\"choices\":[{\"delta\":{\"content\":\"split\"}}]}\n\n")
+}
+
+func TestOpenAIChatRejectsOversizedSSELine(t *testing.T) {
+	testOversizedSSELine(t, func(config mg.Config, client *http.Client) (mg.Gateway, error) {
+		return mg.NewOpenAIChat(config, client)
+	}, "openai-chat", "gpt")
+}
+
+func testDataLineSplitAcrossNetworkWrites(t *testing.T, construct gatewayConstructor, format, model, payload string) {
+	t.Helper()
+	split := len(payload) / 2
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeSSE(w, payload[:split], payload[split:])
+	}))
+	defer srv.Close()
+	gateway, err := construct(mg.Config{APIFormat: format, Model: model, BaseURL: srv.URL, APIKey: "sk-split"}, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, err := runStream(t, gateway, mg.Request{Model: model})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []mg.StreamEvent{{Type: mg.StreamTextDelta, Text: "split"}}
+	if !reflect.DeepEqual(events, want) {
+		t.Fatalf("网络写 chunk 内拆分 data 行解析异常: %+v", events)
+	}
+}
+
+func testOversizedSSELine(t *testing.T, construct gatewayConstructor, format, model string) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeSSE(w, "data: "+strings.Repeat("x", (1<<20)+1)+"\n\n")
+	}))
+	defer srv.Close()
+	gateway, err := construct(mg.Config{APIFormat: format, Model: model, BaseURL: srv.URL, APIKey: "sk-oversized"}, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = runStream(t, gateway, mg.Request{Model: model})
+	assertSecretAbsent(t, err, "sk-oversized")
 }
 
 func TestOpenAIChatStopsOnEmitError(t *testing.T) {

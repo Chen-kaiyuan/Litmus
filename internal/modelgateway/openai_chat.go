@@ -57,14 +57,18 @@ func (g *openAIChatGateway) Stream(ctx context.Context, request Request, emit fu
 		})
 	}
 	body := struct {
-		Model       string           `json:"model"`
-		Messages    []map[string]any `json:"messages"`
-		Tools       []map[string]any `json:"tools,omitempty"`
-		ToolChoice  string           `json:"tool_choice,omitempty"`
-		Temperature float64          `json:"temperature"`
-		MaxTokens   int              `json:"max_tokens,omitempty"`
-		Stream      bool             `json:"stream"`
-	}{request.Model, messages, tools, request.ToolChoice, request.Temperature, request.MaxTokens, true}
+		Model         string           `json:"model"`
+		Messages      []map[string]any `json:"messages"`
+		Tools         []map[string]any `json:"tools,omitempty"`
+		ToolChoice    string           `json:"tool_choice,omitempty"`
+		Temperature   float64          `json:"temperature"`
+		MaxTokens     int              `json:"max_tokens,omitempty"`
+		Stream        bool             `json:"stream"`
+		StreamOptions struct {
+			IncludeUsage bool `json:"include_usage"`
+		} `json:"stream_options"`
+	}{Model: request.Model, Messages: messages, Tools: tools, ToolChoice: request.ToolChoice, Temperature: request.Temperature, MaxTokens: request.MaxTokens, Stream: true}
+	body.StreamOptions.IncludeUsage = true
 	response, err := openStreamingResponse(ctx, g.client, g.config.BaseURL+"/chat/completions", body,
 		map[string]string{"Authorization": "Bearer " + g.config.APIKey}, g.config.APIKey)
 	if err != nil {

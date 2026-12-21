@@ -176,6 +176,18 @@ func TestAnthropicRedactsSecretOnStreamError(t *testing.T) {
 	assertSecretAbsent(t, err, "sk-stream-secret")
 }
 
+func TestAnthropicParsesDataLineSplitAcrossNetworkWrites(t *testing.T) {
+	testDataLineSplitAcrossNetworkWrites(t, func(config mg.Config, client *http.Client) (mg.Gateway, error) {
+		return mg.NewAnthropic(config, client)
+	}, "anthropic-messages", "claude", "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"split\"}}\n\n")
+}
+
+func TestAnthropicRejectsOversizedSSELine(t *testing.T) {
+	testOversizedSSELine(t, func(config mg.Config, client *http.Client) (mg.Gateway, error) {
+		return mg.NewAnthropic(config, client)
+	}, "anthropic-messages", "claude")
+}
+
 func TestAnthropicStopsOnEmitError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		writeSSE(w, "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"first\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"second\"}}\n\n")

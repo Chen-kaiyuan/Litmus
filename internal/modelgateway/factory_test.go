@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Chen-kaiyuan/Litmus/internal/ai"
 	"github.com/Chen-kaiyuan/Litmus/internal/config"
 	mg "github.com/Chen-kaiyuan/Litmus/internal/modelgateway"
 	"github.com/Chen-kaiyuan/Litmus/internal/service"
@@ -181,11 +183,42 @@ func TestAIModelGatewayDisableRetainsPinnedCredential(t *testing.T) {
 	if holders.ModelGateway == nil {
 		t.Fatal("SettingsService 未将 Gateway Factory 接入 IntegrationHolders")
 	}
+	if err := service.EnsureAdmin(db, "root", "root-pass"); err != nil {
+		t.Fatal(err)
+	}
+	var admin store.User
+	if err := db.Where("username = ?", "root").First(&admin).Error; err != nil {
+		t.Fatal(err)
+	}
+	project := store.Project{Name: "Pinned Runtime", Code: "PINNED", CreatedBy: admin.ID}
+	if err := db.Create(&project).Error; err != nil {
+		t.Fatal(err)
+	}
+	agent := store.Agent{ProjectID: project.ID, Kind: "case_designer", Name: "pinned-agent", LatestVersion: 1, CreatedBy: admin.ID}
+	if err := db.Create(&agent).Error; err != nil {
+		t.Fatal(err)
+	}
 	snapshot := mg.RuntimeSnapshot{ModelID: created.ID, APIFormat: created.APIFormat, Model: created.ModelID, BaseURL: created.BaseURL, Temperature: created.Temperature}
+	modelSnapshot, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version := store.AgentVersion{
+		AgentID: agent.ID, Version: 1, SystemPrompt: "historical pinned prompt",
+		ModelID: created.ID, ModelSnapshot: string(modelSnapshot), ToolPolicies: "[]",
+		MaxSteps: 5, MaxInputTokens: 4096, MaxOutputTokens: 1024,
+		ApprovalTimeoutSeconds: 900, CreatedBy: admin.ID,
+	}
+	if err := db.Create(&version).Error; err != nil {
+		t.Fatalf("建立真实 AgentVersion 外键关联失败: %v", err)
+	}
 	format, model, enabled := "anthropic-messages", "claude-current", false
 	baseURL, key := newServer.URL, "stored-new"
 	if _, err := svc.UpdateAIModel(actor, created.ID, service.AIModelPatch{APIFormat: &format, ModelID: &model, BaseURL: &baseURL, APIKey: &key, Enabled: &enabled}); err != nil {
 		t.Fatal(err)
+	}
+	if err := svc.DeleteAIModel(actor, created.ID); !errors.Is(err, service.ErrConflict) {
+		t.Fatalf("真实 AgentVersion 引用的删除保护回归: %v", err)
 	}
 	var row store.AIModel
 	if err := db.First(&row, created.ID).Error; err != nil {
@@ -231,12 +264,30 @@ func TestAIModelGatewayPrepareFailureKeepsBothRuntimes(t *testing.T) {
 		t.Fatal(err)
 	}
 	oldRuntime := holders.AI.Get()
-	if err := db.Create(&store.AIModel{APIFormat: "openai-chat", ModelID: "broken", BaseURL: "https://example.com/v1", APIKeyCiphertext: "corrupt", Enabled: true}).Error; err != nil {
+	invalidURL := "https://user:pass@example.com/v1"
+	if _, err := ai.NewOpenAICompat(invalidURL, "valid-secret", "broken"); err != nil {
+		t.Fatalf("前置条件失败：旧 ai.Provider 必须接受 userinfo BaseURL: %v", err)
+	}
+	keyBytes, err := base64.StdEncoding.DecodeString(security.EncryptionKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ciphertext, err := store.Encrypt(keyBytes, []byte("valid-secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	invalid := store.AIModel{APIFormat: "openai-chat", ModelID: "broken", BaseURL: invalidURL, APIKeyCiphertext: ciphertext, Enabled: true}
+	if err := db.Create(&invalid).Error; err != nil {
 		t.Fatal(err)
 	}
 	displayName := "must-rollback"
-	if _, err := svc.UpdateAIModel(actor, created.ID, service.AIModelPatch{DisplayName: &displayName}); err == nil {
-		t.Fatal("损坏密文应导致 Prepare/事务失败")
+	_, err = svc.UpdateAIModel(actor, created.ID, service.AIModelPatch{DisplayName: &displayName})
+	if err == nil || !strings.Contains(err.Error(), "Gateway Prepare") {
+		t.Fatalf("失败必须明确来自 modelgateway.Prepare，而不是解密或旧 Provider: %v", err)
+	}
+	assertSecretAbsent(t, err, "valid-secret")
+	if _, resolveErr := holders.ModelGateway.Resolve(invalid.ID); resolveErr == nil {
+		t.Fatal("Prepare 失败的候选模型被发布")
 	}
 	currentGateway, err := holders.ModelGateway.Resolve(created.ID)
 	if err != nil || currentGateway != oldGateway {

@@ -25,7 +25,7 @@ func (g *openAIResponsesGateway) Stream(ctx context.Context, request Request, em
 	if err := validateStreamRequest(request, emit); err != nil {
 		return err
 	}
-	input, err := encodeOpenAIResponsesInput(request.Messages)
+	input, instructions, err := encodeOpenAIResponsesInput(request.Messages)
 	if err != nil {
 		return err
 	}
@@ -37,13 +37,14 @@ func (g *openAIResponsesGateway) Stream(ctx context.Context, request Request, em
 	}
 	body := struct {
 		Model           string           `json:"model"`
+		Instructions    string           `json:"instructions,omitempty"`
 		Input           []map[string]any `json:"input"`
 		Tools           []map[string]any `json:"tools,omitempty"`
 		ToolChoice      string           `json:"tool_choice,omitempty"`
 		Temperature     float64          `json:"temperature"`
 		MaxOutputTokens int              `json:"max_output_tokens,omitempty"`
 		Stream          bool             `json:"stream"`
-	}{request.Model, input, tools, request.ToolChoice, request.Temperature, request.MaxTokens, true}
+	}{request.Model, instructions, input, tools, request.ToolChoice, request.Temperature, request.MaxTokens, true}
 	response, err := openStreamingResponse(ctx, g.client, g.config.BaseURL+"/responses", body,
 		map[string]string{"Authorization": "Bearer " + g.config.APIKey}, g.config.APIKey)
 	if err != nil {
@@ -184,9 +185,19 @@ func (g *openAIResponsesGateway) Stream(ctx context.Context, request Request, em
 	return nil
 }
 
-func encodeOpenAIResponsesInput(messages []Message) ([]map[string]any, error) {
+func encodeOpenAIResponsesInput(messages []Message) ([]map[string]any, string, error) {
 	input := make([]map[string]any, 0, len(messages))
+	var systemParts []string
 	for _, message := range messages {
+		if message.Role == RoleSystem {
+			for _, part := range message.Content {
+				if !isTextPart(part) {
+					return nil, "", fmt.Errorf("modelgateway: unsupported system content part type %q", part.Type)
+				}
+				systemParts = append(systemParts, part.Text)
+			}
+			continue
+		}
 		if message.ToolResult != nil {
 			input = append(input, map[string]any{
 				"type": "function_call_output", "call_id": message.ToolResult.ToolCallID, "output": message.ToolResult.Content,
@@ -206,7 +217,7 @@ func encodeOpenAIResponsesInput(messages []Message) ([]map[string]any, error) {
 				case isImagePart(part):
 					parts = append(parts, map[string]any{"type": "input_image", "image_url": dataURL(part)})
 				default:
-					return nil, fmt.Errorf("modelgateway: unsupported content part type %q", part.Type)
+					return nil, "", fmt.Errorf("modelgateway: unsupported content part type %q", part.Type)
 				}
 			}
 			input = append(input, map[string]any{"role": message.Role, "content": parts})
@@ -217,5 +228,5 @@ func encodeOpenAIResponsesInput(messages []Message) ([]map[string]any, error) {
 			})
 		}
 	}
-	return input, nil
+	return input, strings.Join(systemParts, "\n\n"), nil
 }

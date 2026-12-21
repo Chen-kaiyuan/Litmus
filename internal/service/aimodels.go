@@ -452,7 +452,7 @@ func (s *SettingsService) buildAIModelRuntime(tx *gorm.DB, snap IntegrationsSnap
 	if s.modelFactory != nil {
 		prepared, err := modelgateway.Prepare(configs)
 		if err != nil {
-			return AIRuntime{}, nil, fmt.Errorf("构造 AI Gateway 注册表: %w", err)
+			return AIRuntime{}, nil, fmt.Errorf("AI Gateway Prepare: %w", err)
 		}
 		publish = func() { s.modelFactory.Publish(prepared) }
 	}
