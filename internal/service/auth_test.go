@@ -122,3 +122,21 @@ func TestNewIDUniqueAndOrdered(t *testing.T) {
 		prev = id
 	}
 }
+
+func TestResolvePATPopulatesPATID(t *testing.T) {
+	f := newIdentityResolverFixture(t)
+	identity, err := f.auth.ResolvePAT(f.token)
+	if err != nil || identity == nil {
+		t.Fatalf("ResolvePAT = (%+v, %v)", identity, err)
+	}
+	if identity.PATID != f.pat.ID || identity.Source != SourceAPI {
+		t.Fatalf("PAT 身份未保留当前凭据引用: %+v", identity)
+	}
+	ref, err := PrincipalRefFromIdentity(identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ref.PATID != f.pat.ID || ref.UserID != f.user.ID || ref.SessionID != "" {
+		t.Fatalf("PAT PrincipalRef 异常: %+v", ref)
+	}
+}

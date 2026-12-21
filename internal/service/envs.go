@@ -278,6 +278,13 @@ func (s *EnvService) DeleteEnv(id *Identity, envID int64) error {
 		return err
 	}
 	return s.db.Transaction(func(tx *gorm.DB) error {
+		var refs int64
+		if err := tx.Model(&store.AgentSession{}).Where("env_id = ?", envID).Count(&refs).Error; err != nil {
+			return fmt.Errorf("统计 Agent 会话环境引用: %w", err)
+		}
+		if refs > 0 {
+			return fmt.Errorf("%w: 环境仍被 %d 个 Agent 会话引用，不能删除", ErrConflict, refs)
+		}
 		if err := tx.Where("env_id = ?", envID).Delete(&store.EnvVar{}).Error; err != nil {
 			return fmt.Errorf("级联删除环境变量: %w", err)
 		}

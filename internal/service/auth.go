@@ -57,6 +57,8 @@ type Identity struct {
 	// SessionID 当前 web 会话的行 ID（token 的 SHA-256 十六进制）：会话来源时填、PAT 来源留空；
 	// 会话管理（ListSessions 的 is_current 判定、DeleteSession 的当前会话保护）使用。
 	SessionID string
+	// PATID 当前 PAT 的行 ID：PAT 来源时填、Web Session 来源留空，供无秘密 PrincipalRef 恢复身份。
+	PATID int64
 }
 
 // AuthService 账号认证服务。
@@ -273,7 +275,12 @@ func (s *AuthService) ResolvePAT(token string) (*Identity, error) {
 	if err != nil || u == nil {
 		return nil, err
 	}
-	return s.buildIdentity(u, SourceAPI, []string(pat.Scopes))
+	identity, err := s.buildIdentity(u, SourceAPI, []string(pat.Scopes))
+	if err != nil {
+		return nil, err
+	}
+	identity.PATID = pat.ID
+	return identity, nil
 }
 
 // CreatePAT 为用户签发 PAT：生成明文 token（仅返回本次），库内存 SHA-256 哈希。
