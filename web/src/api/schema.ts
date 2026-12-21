@@ -1785,7 +1785,7 @@ export interface paths {
         };
         /**
          * Agent Session 分页列表
-         * @description 返回项目内 Agent Session；历史资源在项目开关关闭后仍只读可见
+         * @description 返回项目内 Agent Session；include_legacy=true 时合并 Legacy 生成与代码分析只读映射，历史资源在项目开关关闭后仍只读可见
          */
         get: operations["ListAgentSessions"];
         put?: never;
@@ -1812,7 +1812,7 @@ export interface paths {
         };
         /**
          * Agent Session 详情
-         * @description 返回安全引用、上下文摘要和当前投影，不返回环境值、环境密文或凭据摘要
+         * @description 返回安全引用、上下文摘要和当前投影；仅接受真实 Agent Session，不映射 Legacy ID，不返回环境值、环境密文或凭据摘要
          */
         get: operations["GetAgentSession"];
         put?: never;
@@ -2352,7 +2352,7 @@ export interface components {
             temperature: number;
             vision_enabled: boolean;
         };
-        /** @description 新不可变 AgentVersion 的配置输入 */
+        /** @description 新不可变 AgentVersion 的配置输入；输入与输出预算必须分别显式提供，不得合并或复制为单一预算 */
         AgentVersionInput: {
             model_id: components["schemas"]["Id"];
             /** @description Case Designer system prompt */
@@ -2363,8 +2363,10 @@ export interface components {
              * @default 20
              */
             max_steps: number;
-            /** @description 单次 Run token 预算，耗尽返回 422 */
-            max_tokens: number;
+            /** @description 单次 Run 输入 token 独立预算，与输出预算分别配置，耗尽返回 422 */
+            max_input_tokens: number;
+            /** @description 单次 Run 输出 token 独立预算，与输入预算分别配置，耗尽返回 422 */
+            max_output_tokens: number;
             /**
              * @description 写动作审批超时秒数（缺省 900，即 15 分钟）
              * @default 900
@@ -2403,7 +2405,10 @@ export interface components {
             system_prompt: string;
             tool_policies: components["schemas"]["AgentToolPolicies"];
             max_steps: number;
-            max_tokens: number;
+            /** @description 已发布版本的输入 token 独立预算 */
+            max_input_tokens: number;
+            /** @description 已发布版本的输出 token 独立预算 */
+            max_output_tokens: number;
             approval_timeout_seconds: number;
             created_by: components["schemas"]["Id"];
             /** Format: date-time */
@@ -2430,9 +2435,14 @@ export interface components {
             is_sensitive: boolean;
             remark: string;
         };
-        /** @description 钉版 Session 安全视图；只含 PRD/Design 引用、上下文与环境快照摘要及非敏感元数据 */
+        /** @description 钉版 Session 安全视图；source=agent 可用于列表联合判别，只含 PRD/Design 引用、上下文与环境快照摘要及非敏感元数据 */
         AgentSessionInfo: {
             id: components["schemas"]["Id"];
+            /**
+             * @description 真实 Agent Session 列表项判别值 (enum property replaced by openapi-typescript)
+             * @enum {string}
+             */
+            source: "agent";
             project_id: components["schemas"]["Id"];
             agent_id: components["schemas"]["Id"];
             agent_version_id: components["schemas"]["Id"];
@@ -2467,8 +2477,58 @@ export interface components {
             /** Format: date-time */
             updated_at: string;
         };
+        /** @description Legacy AI 生成记录的只读 Session 列表映射；legacy_id 用于现有 generation review API，不包含前端 route */
+        LegacyGenerationSessionInfo: {
+            /** @description 只读映射项 ID */
+            id: components["schemas"]["Id"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            source: "generation";
+            project_id: components["schemas"]["Id"];
+            /** @description 映射到统一列表投影的只读状态 */
+            status: components["schemas"]["AgentSessionStatus"];
+            active_run_id: components["schemas"]["Id"] | null;
+            last_run_id: components["schemas"]["Id"] | null;
+            /** Format: int64 */
+            last_seq: number;
+            created_by: components["schemas"]["Id"];
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+            /** @description 现有 generation 资源 ID；客户端据此调用 generations/{id}/review */
+            legacy_id: components["schemas"]["Id"];
+        };
+        /** @description Legacy 代码分析记录的只读 Session 列表映射；legacy_id 为 reportId，用于现有报告 API，不包含前端 route */
+        LegacyCodeAnalysisSessionInfo: {
+            /** @description 只读映射项 ID */
+            id: components["schemas"]["Id"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            source: "code_analysis";
+            project_id: components["schemas"]["Id"];
+            /** @description 映射到统一列表投影的只读状态 */
+            status: components["schemas"]["AgentSessionStatus"];
+            active_run_id: components["schemas"]["Id"] | null;
+            last_run_id: components["schemas"]["Id"] | null;
+            /** Format: int64 */
+            last_seq: number;
+            created_by: components["schemas"]["Id"];
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+            /** @description 现有代码分析报告 reportId；客户端据此调用 code-analysis/{id}/reports/{reportId} */
+            legacy_id: components["schemas"]["Id"];
+        };
+        /** @description Session 列表项；Agent 详情与 Legacy 只读映射通过 source 严格判别 */
+        AgentSessionListItem: components["schemas"]["AgentSessionInfo"] | components["schemas"]["LegacyGenerationSessionInfo"] | components["schemas"]["LegacyCodeAnalysisSessionInfo"];
         AgentSessionListResponse: {
-            items: components["schemas"]["AgentSessionInfo"][];
+            items: components["schemas"]["AgentSessionListItem"][];
             /** @description 过滤条件命中的总数（分页前） */
             total: number;
         };
@@ -2514,6 +2574,11 @@ export interface components {
         };
         /** @description 已提交持久语义事件；seq 在 Session 内连续且唯一，SSE id 使用此序号。assistant.delta 不使用本结构 */
         AgentEventInfo: {
+            /**
+             * @description 持久语义事件判别值 (enum property replaced by openapi-typescript)
+             * @enum {string}
+             */
+            kind: "agent_event";
             id: components["schemas"]["Id"];
             session_id: components["schemas"]["Id"];
             run_id: components["schemas"]["Id"] | null;
@@ -2531,8 +2596,13 @@ export interface components {
             /** Format: date-time */
             created_at: string;
         };
-        /** @description 仅用于实时渲染的瞬时 token delta；不占持久 seq，不进入 JSON 事件重放，SSE 无持久事件 id */
-        AssistantDeltaEvent: {
+        /** @description 仅用于实时渲染的瞬时 token delta；kind=assistant_delta，不占持久 seq，不进入 JSON 事件重放，SSE 无持久事件 id */
+        AssistantDeltaInfo: {
+            /**
+             * @description 瞬时 delta 判别值 (enum property replaced by openapi-typescript)
+             * @enum {string}
+             */
+            kind: "assistant_delta";
             session_id: components["schemas"]["Id"];
             run_id: components["schemas"]["Id"];
             /** @enum {string} */
@@ -2542,8 +2612,8 @@ export interface components {
             /** Format: date-time */
             created_at: string;
         };
-        /** @description SSE data 的 JSON 负载。持久事件含 id/seq 可重放；assistant.delta 仅瞬时展示且没有 id/seq */
-        AgentStreamEvent: components["schemas"]["AgentEventInfo"] | components["schemas"]["AssistantDeltaEvent"];
+        /** @description SSE data 的 JSON 负载。kind 用于严格判别：agent_event 含 id/seq 可重放；assistant_delta 仅瞬时展示且没有 id/seq */
+        AgentStreamEvent: components["schemas"]["AgentEventInfo"] | components["schemas"]["AssistantDeltaInfo"];
         AgentEventListResponse: {
             /** @description 按 seq 升序排列的持久语义事件，不含 assistant.delta */
             items: components["schemas"]["AgentEventInfo"][];
@@ -2643,8 +2713,10 @@ export interface components {
              */
             code?: string;
         };
-        /** @description 至少提供 name / description / code / impact_ends / feishu_chat_id 之一 */
+        /** @description 至少提供 name / description / code / impact_ends / feishu_chat_id / gitlab_project_id / case_designer_enabled 之一；仅全局管理员可更新 */
         UpdateProjectRequest: {
+            /** @description 是否开放 Case Designer 新入口和新建 Session/Run；缺省保持不变，关闭不影响历史只读和 V1 功能 */
+            case_designer_enabled?: boolean;
             /** @description 新项目名 */
             name?: string;
             /** @description 新项目描述 */
@@ -11127,6 +11199,8 @@ export interface operations {
     ListAgentSessions: {
         parameters: {
             query?: {
+                /** @description 是否合并 Legacy generation/code_analysis 只读列表项；默认 true */
+                include_legacy?: boolean;
                 /** @description 按当前投影状态过滤 */
                 status?: components["schemas"]["AgentSessionStatus"];
                 /** @description 每页数量（默认 20，上限 100） */

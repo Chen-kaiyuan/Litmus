@@ -5048,9 +5048,15 @@ paths:
     get:
       operationId: ListAgentSessions
       summary: Agent Session 分页列表
-      description: 返回项目内 Agent Session；历史资源在项目开关关闭后仍只读可见
+      description: 返回项目内 Agent Session；include_legacy=true 时合并 Legacy 生成与代码分析只读映射，历史资源在项目开关关闭后仍只读可见
       tags: ["Case Designer"]
       parameters:
+        - name: include_legacy
+          in: query
+          schema:
+            type: boolean
+            default: true
+          description: 是否合并 Legacy generation/code_analysis 只读列表项；默认 true
         - name: status
           in: query
           schema:
@@ -5111,7 +5117,7 @@ paths:
     get:
       operationId: GetAgentSession
       summary: Agent Session 详情
-      description: 返回安全引用、上下文摘要和当前投影，不返回环境值、环境密文或凭据摘要
+      description: 返回安全引用、上下文摘要和当前投影；仅接受真实 Agent Session，不映射 Legacy ID，不返回环境值、环境密文或凭据摘要
       tags: ["Case Designer"]
       responses:
         "200":
@@ -5883,9 +5889,9 @@ components:
           type: boolean
     AgentVersionInput:
       type: object
-      description: 新不可变 AgentVersion 的配置输入
+      description: 新不可变 AgentVersion 的配置输入；输入与输出预算必须分别显式提供，不得合并或复制为单一预算
       additionalProperties: false
-      required: [model_id, system_prompt, tool_policies, max_steps, max_tokens]
+      required: [model_id, system_prompt, tool_policies, max_steps, max_input_tokens, max_output_tokens]
       properties:
         model_id:
           $ref: "#/components/schemas/Id"
@@ -5902,11 +5908,16 @@ components:
           maximum: 100
           default: 20
           description: 单次 Run 最大模型/工具循环步数
-        max_tokens:
+        max_input_tokens:
           type: integer
           minimum: 1
           maximum: 1000000
-          description: 单次 Run token 预算，耗尽返回 422
+          description: 单次 Run 输入 token 独立预算，与输出预算分别配置，耗尽返回 422
+        max_output_tokens:
+          type: integer
+          minimum: 1
+          maximum: 1000000
+          description: 单次 Run 输出 token 独立预算，与输入预算分别配置，耗尽返回 422
         approval_timeout_seconds:
           type: integer
           minimum: 60
@@ -5959,7 +5970,7 @@ components:
     AgentVersionInfo:
       type: object
       description: 已发布不可变版本；model_snapshot 仅含非敏感模型配置
-      required: [id, agent_id, version, model_id, model_snapshot, system_prompt, tool_policies, max_steps, max_tokens, approval_timeout_seconds, created_by, created_at]
+      required: [id, agent_id, version, model_id, model_snapshot, system_prompt, tool_policies, max_steps, max_input_tokens, max_output_tokens, approval_timeout_seconds, created_by, created_at]
       properties:
         id:
           $ref: "#/components/schemas/Id"
@@ -5980,10 +5991,16 @@ components:
           type: integer
           minimum: 1
           maximum: 100
-        max_tokens:
+        max_input_tokens:
           type: integer
           minimum: 1
           maximum: 1000000
+          description: 已发布版本的输入 token 独立预算
+        max_output_tokens:
+          type: integer
+          minimum: 1
+          maximum: 1000000
+          description: 已发布版本的输出 token 独立预算
         approval_timeout_seconds:
           type: integer
           minimum: 60
@@ -6024,11 +6041,15 @@ components:
           maxLength: 1024
     AgentSessionInfo:
       type: object
-      description: 钉版 Session 安全视图；只含 PRD/Design 引用、上下文与环境快照摘要及非敏感元数据
-      required: [id, project_id, agent_id, agent_version_id, agent_version, env_id, env_snapshot, env_snapshot_sha256, prd_source, prd_ref, design_ref, context_snapshotted, context_snapshot_sha256, status, active_run_id, last_run_id, last_seq, created_by, created_at, updated_at]
+      description: 钉版 Session 安全视图；source=agent 可用于列表联合判别，只含 PRD/Design 引用、上下文与环境快照摘要及非敏感元数据
+      required: [id, source, project_id, agent_id, agent_version_id, agent_version, env_id, env_snapshot, env_snapshot_sha256, prd_source, prd_ref, design_ref, context_snapshotted, context_snapshot_sha256, status, active_run_id, last_run_id, last_seq, created_by, created_at, updated_at]
       properties:
         id:
           $ref: "#/components/schemas/Id"
+        source:
+          type: string
+          enum: [agent]
+          description: 真实 Agent Session 列表项判别值
         project_id:
           $ref: "#/components/schemas/Id"
         agent_id:
@@ -6097,6 +6118,98 @@ components:
         updated_at:
           type: string
           format: date-time
+    LegacyGenerationSessionInfo:
+      type: object
+      description: Legacy AI 生成记录的只读 Session 列表映射；legacy_id 用于现有 generation review API，不包含前端 route
+      additionalProperties: false
+      required: [id, source, project_id, status, active_run_id, last_run_id, last_seq, created_by, created_at, updated_at, legacy_id]
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+          description: 只读映射项 ID
+        source:
+          type: string
+          enum: [generation]
+        project_id:
+          $ref: "#/components/schemas/Id"
+        status:
+          $ref: "#/components/schemas/AgentSessionStatus"
+          description: 映射到统一列表投影的只读状态
+        active_run_id:
+          allOf:
+            - $ref: "#/components/schemas/Id"
+          nullable: true
+        last_run_id:
+          allOf:
+            - $ref: "#/components/schemas/Id"
+          nullable: true
+        last_seq:
+          type: integer
+          format: int64
+          minimum: 0
+        created_by:
+          $ref: "#/components/schemas/Id"
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        legacy_id:
+          $ref: "#/components/schemas/Id"
+          description: 现有 generation 资源 ID；客户端据此调用 generations/{id}/review
+    LegacyCodeAnalysisSessionInfo:
+      type: object
+      description: Legacy 代码分析记录的只读 Session 列表映射；legacy_id 为 reportId，用于现有报告 API，不包含前端 route
+      additionalProperties: false
+      required: [id, source, project_id, status, active_run_id, last_run_id, last_seq, created_by, created_at, updated_at, legacy_id]
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+          description: 只读映射项 ID
+        source:
+          type: string
+          enum: [code_analysis]
+        project_id:
+          $ref: "#/components/schemas/Id"
+        status:
+          $ref: "#/components/schemas/AgentSessionStatus"
+          description: 映射到统一列表投影的只读状态
+        active_run_id:
+          allOf:
+            - $ref: "#/components/schemas/Id"
+          nullable: true
+        last_run_id:
+          allOf:
+            - $ref: "#/components/schemas/Id"
+          nullable: true
+        last_seq:
+          type: integer
+          format: int64
+          minimum: 0
+        created_by:
+          $ref: "#/components/schemas/Id"
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        legacy_id:
+          $ref: "#/components/schemas/Id"
+          description: 现有代码分析报告 reportId；客户端据此调用 code-analysis/{id}/reports/{reportId}
+    AgentSessionListItem:
+      description: Session 列表项；Agent 详情与 Legacy 只读映射通过 source 严格判别
+      oneOf:
+        - $ref: "#/components/schemas/AgentSessionInfo"
+        - $ref: "#/components/schemas/LegacyGenerationSessionInfo"
+        - $ref: "#/components/schemas/LegacyCodeAnalysisSessionInfo"
+      discriminator:
+        propertyName: source
+        mapping:
+          agent: "#/components/schemas/AgentSessionInfo"
+          generation: "#/components/schemas/LegacyGenerationSessionInfo"
+          code_analysis: "#/components/schemas/LegacyCodeAnalysisSessionInfo"
     AgentSessionListResponse:
       type: object
       required: [items, total]
@@ -6104,7 +6217,7 @@ components:
         items:
           type: array
           items:
-            $ref: "#/components/schemas/AgentSessionInfo"
+            $ref: "#/components/schemas/AgentSessionListItem"
         total:
           type: integer
           minimum: 0
@@ -6184,8 +6297,12 @@ components:
     AgentEventInfo:
       type: object
       description: 已提交持久语义事件；seq 在 Session 内连续且唯一，SSE id 使用此序号。assistant.delta 不使用本结构
-      required: [id, session_id, run_id, seq, type, payload, created_at]
+      required: [kind, id, session_id, run_id, seq, type, payload, created_at]
       properties:
+        kind:
+          type: string
+          enum: [agent_event]
+          description: 持久语义事件判别值
         id:
           $ref: "#/components/schemas/Id"
         session_id:
@@ -6211,12 +6328,16 @@ components:
         created_at:
           type: string
           format: date-time
-    AssistantDeltaEvent:
+    AssistantDeltaInfo:
       type: object
-      description: 仅用于实时渲染的瞬时 token delta；不占持久 seq，不进入 JSON 事件重放，SSE 无持久事件 id
+      description: 仅用于实时渲染的瞬时 token delta；kind=assistant_delta，不占持久 seq，不进入 JSON 事件重放，SSE 无持久事件 id
       additionalProperties: false
-      required: [session_id, run_id, type, delta, created_at]
+      required: [kind, session_id, run_id, type, delta, created_at]
       properties:
+        kind:
+          type: string
+          enum: [assistant_delta]
+          description: 瞬时 delta 判别值
         session_id:
           $ref: "#/components/schemas/Id"
         run_id:
@@ -6231,10 +6352,15 @@ components:
           type: string
           format: date-time
     AgentStreamEvent:
-      description: SSE data 的 JSON 负载。持久事件含 id/seq 可重放；assistant.delta 仅瞬时展示且没有 id/seq
+      description: SSE data 的 JSON 负载。kind 用于严格判别：agent_event 含 id/seq 可重放；assistant_delta 仅瞬时展示且没有 id/seq
       oneOf:
         - $ref: "#/components/schemas/AgentEventInfo"
-        - $ref: "#/components/schemas/AssistantDeltaEvent"
+        - $ref: "#/components/schemas/AssistantDeltaInfo"
+      discriminator:
+        propertyName: kind
+        mapping:
+          agent_event: "#/components/schemas/AgentEventInfo"
+          assistant_delta: "#/components/schemas/AssistantDeltaInfo"
     AgentEventListResponse:
       type: object
       required: [items]
@@ -6401,8 +6527,11 @@ components:
           example: Litmus
     UpdateProjectRequest:
       type: object
-      description: 至少提供 name / description / code / impact_ends / feishu_chat_id 之一
+      description: 至少提供 name / description / code / impact_ends / feishu_chat_id / gitlab_project_id / case_designer_enabled 之一；仅全局管理员可更新
       properties:
+        case_designer_enabled:
+          type: boolean
+          description: 是否开放 Case Designer 新入口和新建 Session/Run；缺省保持不变，关闭不影响历史只读和 V1 功能
         name:
           type: string
           minLength: 1
