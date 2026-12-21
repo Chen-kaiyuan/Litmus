@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -15,6 +17,7 @@ import (
 	"gorm.io/gorm/clause"
 
 	"github.com/Chen-kaiyuan/Litmus/internal/ai"
+	"github.com/Chen-kaiyuan/Litmus/internal/modelgateway"
 	"github.com/Chen-kaiyuan/Litmus/internal/store"
 )
 
@@ -335,14 +338,18 @@ func (s *SettingsService) commitAIModelChange(change func(*gorm.DB) error) error
 		return err
 	}
 	var candidate AIRuntime
+	var publishGateways func()
 	if err := s.db.Transaction(func(tx *gorm.DB) error {
 		if err := change(tx); err != nil {
 			return err
 		}
-		candidate, err = s.buildAIModelRuntime(tx, snap)
+		candidate, publishGateways, err = s.buildAIModelRuntime(tx, snap)
 		return err
 	}); err != nil {
 		return err
+	}
+	if publishGateways != nil {
+		publishGateways()
 	}
 	if s.holders != nil {
 		s.holders.AI.Set(candidate)
@@ -393,29 +400,36 @@ func (s *SettingsService) TestAIModel(actor *Identity, savedModelID int64, in AI
 
 // buildAIModelRuntime 使用调用方事务装配全新模型 map；存在默认模型时先清除 legacy
 // 对外 Provider，只有启用默认才填入具体 Provider，异常停用默认也不会静默回退。
-func (s *SettingsService) buildAIModelRuntime(tx *gorm.DB, snap IntegrationsSnapshot) (AIRuntime, error) {
+// 返回的发布函数只能在事务提交后调用；Gateway Prepare 与 Provider 构造均不做网络 IO。
+func (s *SettingsService) buildAIModelRuntime(tx *gorm.DB, snap IntegrationsSnapshot) (AIRuntime, func(), error) {
 	if err := s.seedLegacyAIModel(tx, snap); err != nil {
-		return AIRuntime{}, err
+		return AIRuntime{}, nil, err
 	}
 	rt, err := buildAIRuntime(s.cfg, snap)
 	if err != nil {
-		return AIRuntime{}, err
+		return AIRuntime{}, nil, err
 	}
 	var rows []store.AIModel
 	if err := tx.Order("id").Find(&rows).Error; err != nil {
-		return AIRuntime{}, fmt.Errorf("查询 AI 模型注册表: %w", err)
+		return AIRuntime{}, nil, fmt.Errorf("查询 AI 模型注册表: %w", err)
 	}
 	rt.Models = make(map[int64]AIModelRuntime, len(rows))
+	configs := make(map[int64]modelgateway.Config, len(rows))
 	rt.DefaultModelID = 0
 	rt.DefaultVision = false
 	for _, row := range rows {
 		plain, err := s.decryptAIModelKey(row)
 		if err != nil {
-			return AIRuntime{}, err
+			return AIRuntime{}, nil, err
 		}
 		provider, err := newAIModelProvider(row.APIFormat, row.ModelID, row.BaseURL, plain, row.Temperature)
 		if err != nil {
-			return AIRuntime{}, fmt.Errorf("构造 AI 模型 %d 的 Provider: %w", row.ID, err)
+			return AIRuntime{}, nil, fmt.Errorf("构造 AI 模型 %d 的 Provider: %w", row.ID, err)
+		}
+		credentialSHA := sha256.Sum256([]byte(row.APIKeyCiphertext))
+		configs[row.ID] = modelgateway.Config{
+			APIFormat: row.APIFormat, Model: row.ModelID, BaseURL: row.BaseURL, APIKey: plain,
+			Temperature: row.Temperature, CredentialSHA256: hex.EncodeToString(credentialSHA[:]),
 		}
 		rt.Models[row.ID] = AIModelRuntime{
 			ID: row.ID, DisplayName: row.DisplayName, Provider: provider, Type: row.APIFormat,
@@ -434,7 +448,15 @@ func (s *SettingsService) buildAIModelRuntime(tx *gorm.DB, snap IntegrationsSnap
 			}
 		}
 	}
-	return rt, nil
+	var publish func()
+	if s.modelFactory != nil {
+		prepared, err := modelgateway.Prepare(configs)
+		if err != nil {
+			return AIRuntime{}, nil, fmt.Errorf("构造 AI Gateway 注册表: %w", err)
+		}
+		publish = func() { s.modelFactory.Publish(prepared) }
+	}
+	return rt, publish, nil
 }
 
 // seedLegacyAIModel 仅在空表且旧 OpenAI 兼容配置完整时种子一条默认业务模型。

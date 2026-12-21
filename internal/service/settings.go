@@ -40,6 +40,7 @@ import (
 	"github.com/Chen-kaiyuan/Litmus/internal/feishu"
 	"github.com/Chen-kaiyuan/Litmus/internal/figma"
 	"github.com/Chen-kaiyuan/Litmus/internal/gitlab"
+	"github.com/Chen-kaiyuan/Litmus/internal/modelgateway"
 	"github.com/Chen-kaiyuan/Litmus/internal/store"
 )
 
@@ -133,6 +134,7 @@ func (r AIRuntime) Resolve(id int64) (AIModelRuntime, error) {
 //   - Gitlab：GitlabSyncService 出向客户端（nil=未配置，出向跳过）。
 type IntegrationHolders struct {
 	AI           *Holder[AIRuntime]
+	ModelGateway *modelgateway.Factory
 	FeishuFetch  *Holder[FeishuFetcher]
 	FeishuClient *Holder[*feishu.Client]
 	Gitlab       *Holder[*gitlab.Client]
@@ -144,6 +146,7 @@ type IntegrationHolders struct {
 func NewIntegrationHolders() *IntegrationHolders {
 	return &IntegrationHolders{
 		AI:           NewHolder(AIRuntime{}),
+		ModelGateway: modelgateway.NewFactory(),
 		FeishuFetch:  NewHolder[FeishuFetcher](nil),
 		FeishuClient: NewHolder[*feishu.Client](nil),
 		Gitlab:       NewHolder[*gitlab.Client](nil),
@@ -213,6 +216,8 @@ type SettingsService struct {
 	cfg *config.Config
 	// holders 热重建容器（nil=纯 KV 用途，如测试：仅迁移模型，不发布运行时）。
 	holders *IntegrationHolders
+	// modelFactory 保存当前模型凭据，并为钉版 Run 构造使用最新凭据的 Gateway。
+	modelFactory *modelgateway.Factory
 
 	// modelMu 串行化模型变更、legacy 种子与运行时重建，防止空表并发迁移和默认切换竞争。
 	modelMu sync.Mutex
@@ -223,11 +228,22 @@ type SettingsService struct {
 }
 
 // NewSettingsService 构造集成配置服务；holders 可为 nil（不挂载热重建，仅 KV 读写）。
-func NewSettingsService(db *gorm.DB, sec config.SecurityConfig, cfg *config.Config, holders *IntegrationHolders) *SettingsService {
+// 可选 factory 供 Agent Runner 与 Settings 共用；缺省复用/创建 holders.ModelGateway。
+func NewSettingsService(db *gorm.DB, sec config.SecurityConfig, cfg *config.Config, holders *IntegrationHolders, factories ...*modelgateway.Factory) *SettingsService {
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	return &SettingsService{db: db, sec: sec, cfg: cfg, holders: holders, cache: map[string]settingCacheEntry{}}
+	factory := modelgateway.NewFactory()
+	if holders != nil && holders.ModelGateway != nil {
+		factory = holders.ModelGateway
+	}
+	if len(factories) > 0 && factories[0] != nil {
+		factory = factories[0]
+	}
+	if holders != nil {
+		holders.ModelGateway = factory
+	}
+	return &SettingsService{db: db, sec: sec, cfg: cfg, holders: holders, modelFactory: factory, cache: map[string]settingCacheEntry{}}
 }
 
 // EnsureSettings 首启种子：把 config 的集成凭据幂等导入 settings 表（DB 有值不覆盖，
@@ -515,12 +531,16 @@ func (s *SettingsService) rebuild() error {
 		return err
 	}
 	var rt AIRuntime
+	var publishGateways func()
 	if err := s.db.Transaction(func(tx *gorm.DB) error {
 		var err error
-		rt, err = s.buildAIModelRuntime(tx, snap)
+		rt, publishGateways, err = s.buildAIModelRuntime(tx, snap)
 		return err
 	}); err != nil {
 		return err
+	}
+	if publishGateways != nil {
+		publishGateways()
 	}
 	if s.holders == nil {
 		return nil // 未挂载热重建（纯 KV 用途），legacy 模型迁移仍已完成
