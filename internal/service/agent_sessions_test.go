@@ -8,8 +8,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -293,6 +295,31 @@ func TestAgentSessionIdempotencyInputConflict(t *testing.T) {
 	}
 }
 
+func TestAgentSessionSQLiteInvisibleConflictRemainsConflict(t *testing.T) {
+	svc, _, agent := newAgentSessionFixture(t)
+	input := CreateAgentSessionInput{AgentID: agent.ID, ClientRequestID: "request-sqlite-conflict", PRDSource: "none"}
+	created, err := svc.Create(agentAdminIdentity(), input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queries := 0
+	if err := svc.db.Callback().Query().Before("gorm:query").Register("test:sqlite_invisible_agent_session", func(db *gorm.DB) {
+		if db.Statement.Table == "agent_sessions" {
+			queries++
+			db.Error = gorm.ErrRecordNotFound
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.Create(agentAdminIdentity(), input)
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("SQLite 不应暴露 PG 重试信号: created=%d err=%v", created.ID, err)
+	}
+	if queries != 2 {
+		t.Fatalf("SQLite 应保持单次事务原路径，Session 查询次数=%d, want 2", queries)
+	}
+}
+
 func TestAgentSessionEnvironmentCanonicalOrderIndependentOfDatabase(t *testing.T) {
 	svc, _, agent := newAgentSessionFixture(t)
 	env := &store.Env{ID: store.NewID(), Name: "collation-test", CreatedBy: 1}
@@ -555,13 +582,14 @@ func TestAgentSessionInputValidationAndAuthorization(t *testing.T) {
 }
 
 type agentSessionTxProbeDriver struct {
-	began  bool
-	option driver.TxOptions
+	options   []driver.TxOptions
+	commits   int
+	rollbacks int
 }
 
 type agentSessionTxProbeConn struct{ probe *agentSessionTxProbeDriver }
 
-type agentSessionTxProbeTx struct{}
+type agentSessionTxProbeTx struct{ probe *agentSessionTxProbeDriver }
 
 func (d *agentSessionTxProbeDriver) Open(string) (driver.Conn, error) {
 	return &agentSessionTxProbeConn{probe: d}, nil
@@ -572,19 +600,27 @@ func (c *agentSessionTxProbeConn) Prepare(string) (driver.Stmt, error) {
 }
 func (c *agentSessionTxProbeConn) Close() error { return nil }
 func (c *agentSessionTxProbeConn) Begin() (driver.Tx, error) {
-	return agentSessionTxProbeTx{}, nil
+	return &agentSessionTxProbeTx{probe: c.probe}, nil
 }
 func (c *agentSessionTxProbeConn) BeginTx(_ context.Context, opts driver.TxOptions) (driver.Tx, error) {
-	c.probe.began = true
-	c.probe.option = opts
-	return agentSessionTxProbeTx{}, nil
+	c.probe.options = append(c.probe.options, opts)
+	return &agentSessionTxProbeTx{probe: c.probe}, nil
 }
-func (agentSessionTxProbeTx) Commit() error   { return nil }
-func (agentSessionTxProbeTx) Rollback() error { return nil }
+func (tx *agentSessionTxProbeTx) Commit() error {
+	tx.probe.commits++
+	return nil
+}
+func (tx *agentSessionTxProbeTx) Rollback() error {
+	tx.probe.rollbacks++
+	return nil
+}
 
-func TestAgentSessionPostgresTransactionSnapshot(t *testing.T) {
+var agentSessionTxProbeSequence atomic.Uint64
+
+func newAgentSessionTxProbe(t *testing.T) (*gorm.DB, *agentSessionTxProbeDriver) {
+	t.Helper()
 	probe := &agentSessionTxProbeDriver{}
-	driverName := "agent_session_tx_probe_" + strings.ReplaceAll(t.Name(), "/", "_")
+	driverName := fmt.Sprintf("agent_session_tx_probe_%d", agentSessionTxProbeSequence.Add(1))
 	sql.Register(driverName, probe)
 	sqlDB, err := sql.Open(driverName, "")
 	if err != nil {
@@ -595,12 +631,118 @@ func TestAgentSessionPostgresTransactionSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return db, probe
+}
+
+type agentSessionSQLStateError struct{ state string }
+
+func (e agentSessionSQLStateError) Error() string    { return "driver transaction failure" }
+func (e agentSessionSQLStateError) SQLState() string { return e.state }
+
+func TestAgentSessionPostgresTransactionSnapshot(t *testing.T) {
+	db, probe := newAgentSessionTxProbe(t)
 	svc := &AgentSessionService{db: db}
 	stop := errors.New("stop after BeginTx")
 	if err := svc.transaction(func(*gorm.DB) error { return stop }); !errors.Is(err, stop) {
 		t.Fatalf("事务探针应只验证 BeginTx 并回滚: %v", err)
 	}
-	if !probe.began || sql.IsolationLevel(probe.option.Isolation) != sql.LevelRepeatableRead {
-		t.Fatalf("Postgres BeginTx options=%+v began=%v, want REPEATABLE READ", probe.option, probe.began)
+	if len(probe.options) != 1 || sql.IsolationLevel(probe.options[0].Isolation) != sql.LevelRepeatableRead {
+		t.Fatalf("Postgres BeginTx options=%+v, want 一次 REPEATABLE READ", probe.options)
+	}
+	if probe.rollbacks != 1 || probe.commits != 0 {
+		t.Fatalf("普通错误事务生命周期 commits=%d rollbacks=%d", probe.commits, probe.rollbacks)
+	}
+}
+
+func TestAgentSessionPostgresTransactionRetriesSerialization(t *testing.T) {
+	db, probe := newAgentSessionTxProbe(t)
+	svc := &AgentSessionService{db: db}
+	attempts := 0
+	err := svc.transaction(func(tx *gorm.DB) error {
+		attempts++
+		if tx == nil {
+			t.Fatal("重试未提供新事务")
+		}
+		if attempts <= 2 {
+			return fmt.Errorf("读取钉版版本: %w", agentSessionSQLStateError{state: "40001"})
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("前两次 40001 后应完整重试成功: %v", err)
+	}
+	if attempts != 3 || len(probe.options) != 3 || probe.rollbacks != 2 || probe.commits != 1 {
+		t.Fatalf("40001 重试生命周期异常: attempts=%d begins=%d rollbacks=%d commits=%d", attempts, len(probe.options), probe.rollbacks, probe.commits)
+	}
+	for i, option := range probe.options {
+		if sql.IsolationLevel(option.Isolation) != sql.LevelRepeatableRead {
+			t.Errorf("第 %d 次重试未使用新 RR 快照: %+v", i+1, option)
+		}
+	}
+}
+
+func TestAgentSessionPostgresTransactionRetriesInvisibleConflict(t *testing.T) {
+	db, probe := newAgentSessionTxProbe(t)
+	svc := &AgentSessionService{db: db}
+	attempts := 0
+	err := svc.transaction(func(*gorm.DB) error {
+		attempts++
+		if attempts == 1 {
+			return errAgentSessionSnapshotConflict
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("旧快照临时不可见冲突应在新事务成功: %v", err)
+	}
+	if attempts != 2 || len(probe.options) != 2 || probe.rollbacks != 1 || probe.commits != 1 {
+		t.Fatalf("临时不可见冲突重试异常: attempts=%d begins=%d rollbacks=%d commits=%d", attempts, len(probe.options), probe.rollbacks, probe.commits)
+	}
+}
+
+func TestAgentSessionPostgresTransactionDoesNotRetryPermanentErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{"参数校验", ErrInvalidArgument},
+		{"上下文取消", context.Canceled},
+		{"普通唯一冲突", agentSessionSQLStateError{state: "23505"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db, probe := newAgentSessionTxProbe(t)
+			svc := &AgentSessionService{db: db}
+			attempts := 0
+			err := svc.transaction(func(*gorm.DB) error {
+				attempts++
+				return tt.err
+			})
+			if !errors.Is(err, tt.err) && err.Error() != tt.err.Error() {
+				t.Fatalf("普通错误被替换: %v", err)
+			}
+			if attempts != 1 || len(probe.options) != 1 || probe.rollbacks != 1 || probe.commits != 0 {
+				t.Fatalf("普通错误不应重试: attempts=%d begins=%d rollbacks=%d commits=%d", attempts, len(probe.options), probe.rollbacks, probe.commits)
+			}
+		})
+	}
+}
+
+func TestAgentSessionPostgresTransactionRetryIsBounded(t *testing.T) {
+	db, probe := newAgentSessionTxProbe(t)
+	svc := &AgentSessionService{db: db}
+	attempts := 0
+	err := svc.transaction(func(*gorm.DB) error {
+		attempts++
+		return agentSessionSQLStateError{state: "40001"}
+	})
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("重试耗尽 err=%v, want ErrConflict", err)
+	}
+	if strings.Contains(err.Error(), "40001") {
+		t.Fatalf("重试耗尽泄露底层错误: %v", err)
+	}
+	if attempts != 3 || len(probe.options) != 3 || probe.rollbacks != 3 || probe.commits != 0 {
+		t.Fatalf("重试必须有界且每次回滚: attempts=%d begins=%d rollbacks=%d commits=%d", attempts, len(probe.options), probe.rollbacks, probe.commits)
 	}
 }

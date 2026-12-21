@@ -99,11 +99,33 @@ func (s *AgentSessionService) timestamp() time.Time {
 	return time.Now()
 }
 
-func (s *AgentSessionService) transaction(fn func(*gorm.DB) error) error {
-	if s.db.Dialector.Name() == "postgres" {
-		return s.db.Transaction(fn, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+const agentSessionMaxTransactionAttempts = 3
+
+var errAgentSessionSnapshotConflict = errors.New("agent session snapshot conflict: retry with a new transaction")
+
+type sqlStateError interface {
+	SQLState() string
+}
+
+func agentSessionTransactionRetryable(err error) bool {
+	if errors.Is(err, errAgentSessionSnapshotConflict) {
+		return true
 	}
-	return s.db.Transaction(fn)
+	var stateErr sqlStateError
+	return errors.As(err, &stateErr) && stateErr.SQLState() == "40001"
+}
+
+func (s *AgentSessionService) transaction(fn func(*gorm.DB) error) error {
+	if s.db.Dialector.Name() != "postgres" {
+		return s.db.Transaction(fn)
+	}
+	for attempt := 0; attempt < agentSessionMaxTransactionAttempts; attempt++ {
+		err := s.db.Transaction(fn, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+		if err == nil || !agentSessionTransactionRetryable(err) {
+			return err
+		}
+	}
+	return fmt.Errorf("%w: Agent Session 并发事务重试耗尽，请重试", ErrConflict)
 }
 
 func normalizeAgentSessionInput(in CreateAgentSessionInput) (CreateAgentSessionInput, error) {
@@ -254,6 +276,7 @@ func (s *AgentSessionService) Create(actor *Identity, in CreateAgentSessionInput
 	inputJSON := string(canonicalInput)
 	var result *AgentSessionView
 	err = s.transaction(func(tx *gorm.DB) error {
+		result = nil
 		var agent store.Agent
 		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", in.AgentID).Take(&agent).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -329,7 +352,11 @@ func (s *AgentSessionService) Create(actor *Identity, in CreateAgentSessionInput
 				return err
 			}
 			if existing == nil {
-				return fmt.Errorf("%w: Agent Session 幂等请求冲突", ErrConflict)
+				if tx.Dialector.Name() != "postgres" {
+					return fmt.Errorf("%w: Agent Session 幂等请求冲突", ErrConflict)
+				}
+				// RR 快照可能仍看不到 ON CONFLICT 所命中的已提交行；回滚后以新快照完整重试。
+				return errAgentSessionSnapshotConflict
 			}
 			result, err = buildExistingAgentSessionView(tx, existing, in, inputJSON)
 			return err
