@@ -116,14 +116,14 @@ Session 可跨多次执行保持稳定上下文，Run 可独立恢复和审计�
 
 版本和环境定义可核对且秘密边界不扩大。运维仍须将数据库与 `security.encryption_key` 成套备份；钉版不是把密文视为可公开内容。
 
-## 7. ADR-05：单活动 Run + 持久 fencing
+## 7. ADR-05：单活动 Run、持久 fencing 与身份恢复
 
 - **状态**：Accepted
-- **对应 Task**：7、11、12、15、20
+- **对应 Task**：4、7、10–12、15、20
 
 ### 背景
 
-租约到期、进程恢复或重复调度可能让旧执行者与新执行者同时存在。仅比较 owner 或在内存中去重，无法阻止旧协程在恢复后继续写完成状态。
+租约到期、进程恢复或重复调度可能让旧执行者与新执行者同时存在。仅比较 owner 或在内存中去重，无法阻止旧协程在恢复后继续写完成状态。异步 Run、审批后执行和进程重启也不能持有原始 Cookie/PAT，或把创建 Run 时的 scopes 当作永久授权；仅保存 UserID 会丢失 Web Session/PAT 的撤销与过期语义，保存完整 Identity 又会冻结 scopes 和身份权限。
 
 ### 决策
 
@@ -133,10 +133,16 @@ Session 可跨多次执行保持稳定上下文，Run 可独立恢复和审计�
 - 工具执行前、执行后及审批后的业务执行均重新检查 fencing；stale writer 不得改变 Run、Session、PendingAction 或 TestCase。
 - 所有 Run/action 组合写事务采用统一锁顺序 **Run → PendingAction**。approved 未执行 action 的执行必须先锁定二者并联合验证状态、取消标记、fencing 和 lease；dispatcher 扫描命中不等于获得执行资格。
 - waiting_approval 不依赖内存驻留；启动恢复先处理持久取消和终态关闭，再 requeue 过期租约，并扫描 queued、approved 未执行和已到期 pending。恢复前重新解析身份，终态 Run 的任何 pending/approved action 都不得执行。
+- 后续 auth 基础工作（Task 4）给 `Identity` 增加 `PATID`，`ResolvePAT` 命中后填充该 ID；Web 身份继续使用现有 `SessionID`。
+- 定义无秘密 `PrincipalRef{UserID, Source, SessionID, PATID}`。`Source=web` 使用现有 Web SessionID，`Source=api` 使用 PATID；不保存 Cookie、PAT 明文、API Key、scopes、身份权限或用户资料快照。
+- `agent_runs.principal_json` 固定原请求者引用，`pending_actions.decision_principal_json` 固定实际决策者引用；两个字段均为 canonical JSON，仅进入控制面表，不作为公开秘密或新身份表。
+- 新增 `IdentityResolver.Resolve(ctx, ref)`：每次工具执行、审批决策、Run 启动/恢复和 approved action 执行时，按引用重新加载用户启用状态；Web 校验 Session 存在、未撤销且未过期，PAT 校验该 PATID 属于同一用户且未撤销，再构造包含**当前** scopes 和当前身份权限的 Identity。引用不完整、来源不匹配或凭证失效均拒绝。
+- Run 工具只用原请求者 Identity；Decide 只用当前审批者 Identity；ExecuteApproved* 必须分别 Resolve 原请求者和审批者，并复查双方当前权限。approved 状态不豁免任何一方。
+- 补充“PAT 撤销后重启，再恢复 approved action 被拒绝且零业务写入”测试；另覆盖 Web Session 撤销/过期、用户停用、PAT scopes 收窄、身份权限收窄及审批者撤权。
 
 ### 后果
 
-V2.0 即使在单进程内运行，也具备跨重启的旧写者隔离。该设计不是外部 Worker 协议；PostgreSQL 下必须实测竞争 Claim、审批与 fencing，不能只验证 SQLite。
+V2.0 即使在单进程内运行，也具备跨重启的旧写者隔离。恢复不再依赖进程内身份或旧权限，凭据撤销能可靠阻止后续工具和业务副作用；控制面只保存可定位凭证的无秘密引用，不扩大令牌存储面。该设计不是外部 Worker 协议；PostgreSQL 下必须实测竞争 Claim、审批、身份撤销恢复与 fencing，不能只验证 SQLite。
 
 ## 8. ADR-06：两阶段原子审批与执行
 
@@ -207,29 +213,7 @@ V2.0 的目标是稳定控制面与 Case Designer 垂直切片，而非同时交
 
 部署拓扑与 V1 兼容，灰度和回退边界较小。单进程设计不代表可以省略持久取消、fencing、关闭等待或 PostgreSQL 并发验收。
 
-## 11. ADR-09：PrincipalRef 与每次执行的身份恢复
-
-- **状态**：Accepted
-- **对应 Task**：4、7、10–12、15、20
-
-### 背景
-
-异步 Run、审批后执行和进程重启都不能持有原始 Cookie/PAT，也不能把创建 Run 时的 scopes 当作永久授权。仅保存 UserID 会丢失 Web Session/PAT 的撤销与过期语义；保存完整 Identity 又会冻结 scopes 和身份权限。
-
-### 决策
-
-- 后续 auth 基础工作（Task 4）给 `Identity` 增加 `PATID`，`ResolvePAT` 命中后填充该 ID；Web 身份继续使用现有 `SessionID`。
-- 定义无秘密 `PrincipalRef{UserID, Source, SessionID, PATID}`。`Source=web` 使用现有 Web SessionID，`Source=api` 使用 PATID；不保存 Cookie、PAT 明文、API Key、scopes、身份权限或用户资料快照。
-- `agent_runs.principal_json` 固定原请求者引用，`pending_actions.decision_principal_json` 固定实际决策者引用；两个字段均为 canonical JSON，仅进入控制面表，不作为公开秘密或新身份表。
-- 新增 `IdentityResolver.Resolve(ctx, ref)`：每次工具执行、审批决策、Run 启动/恢复和 approved action 执行时，按引用重新加载用户启用状态；Web 校验 Session 存在、未撤销且未过期，PAT 校验该 PATID 属于同一用户且未撤销，再构造包含**当前** scopes 和当前身份权限的 Identity。引用不完整、来源不匹配或凭证失效均拒绝。
-- Run 工具只用原请求者 Identity；Decide 只用当前审批者 Identity；ExecuteApproved* 必须分别 Resolve 原请求者和审批者，并复查双方当前权限。approved 状态不豁免任何一方。
-- 补充“PAT 撤销后重启，再恢复 approved action 被拒绝且零业务写入”测试；另覆盖 Web Session 撤销/过期、用户停用、PAT scopes 收窄、身份权限收窄及审批者撤权。
-
-### 后果
-
-恢复不再依赖进程内身份或旧权限，但凭据撤销能可靠阻止后续工具和业务副作用。控制面只保存可定位凭证的无秘密引用，不扩大令牌存储面。
-
-## 12. 横向安全与兼容设计
+## 11. 横向安全与兼容设计
 
 - 工具执行必须携带 Resolve 后的真实 Identity，`nil Actor` 拒绝；不新增项目 ACL。每次调用重新校验项目存在性、当前身份权限、PAT 当前 scope 与资源归属，审批通过不冻结授权结果。
 - 项目开关仅全局管理员可修改；Agent 管理要求 `cases:write` 和当前身份权限；知识检索要求 `knowledge:read`、当前身份权限与项目存在性，只查当前项目。
@@ -239,7 +223,7 @@ V2.0 的目标是稳定控制面与 Case Designer 垂直切片，而非同时交
 - `projects.case_designer_enabled` 默认 false，由全局管理员按项目开放新入口和新 Session/Run；关闭后历史只读，旧入口不受影响。
 - 结构化日志可包含 session/run/attempt/fencing/seq/tool/revision/dry-run/latency/usage/error_class，但不得包含秘密或完整敏感参数。
 
-## 13. 验证与文档演进
+## 12. 验证与文档演进
 
 - Task 2–18 按总计划逐层实现，并先用失败测试证明行为缺口；Task 17/18 不添加 `data-testid`，Task 19 先取得 Playwright 定位缺失 RED，再添加稳定定位并提供确定性浏览器证据。
 - Task 20 必须实际通过 PostgreSQL 专用库、三种真实模型、V1 回归、race、生成物一致性和备份/回滚演练；任何 SKIP 都不能充当发布通过。
