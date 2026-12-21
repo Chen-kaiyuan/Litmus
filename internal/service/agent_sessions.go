@@ -235,6 +235,12 @@ func buildAgentSessionView(tx *gorm.DB, row *store.AgentSession) (*AgentSessionV
 		Status: row.Status, LastRunID: row.LatestRunID, LastSeq: row.LastSeq,
 		CreatedBy: row.CreatedBy, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
 	}
+	if row.LatestRunID != nil {
+		switch row.Status {
+		case "queued", "running", "waiting_approval", "cancelling":
+			view.ActiveRunID = row.LatestRunID
+		}
+	}
 	if row.EnvID != nil {
 		var snapshot agentSessionEnvironmentSnapshot
 		if err := json.Unmarshal([]byte(row.EnvironmentSnapshot), &snapshot); err != nil {

@@ -213,6 +213,60 @@ func TestAgentRunCreatePersistsPinnedSnapshotsAndSafePrincipal(t *testing.T) {
 	}
 }
 
+func TestAgentRunCreateExposesActiveRunInSessionGetAndList(t *testing.T) {
+	svc, session := newAgentRunFixture(t)
+	run := createQueuedRunForSession(t, svc, session.ID, "run-projection-0001", "验证 Session 公开投影")
+	sessionSvc := NewAgentSessionService(svc.db)
+	actor := agentRunActor()
+
+	assertProjection := func(view AgentSessionView, active bool) {
+		t.Helper()
+		if view.LastRunID == nil || *view.LastRunID != run.ID {
+			t.Fatalf("Session status=%q last_run_id=%v, want %d", view.Status, view.LastRunID, run.ID)
+		}
+		if active {
+			if view.ActiveRunID == nil || *view.ActiveRunID != run.ID {
+				t.Fatalf("Session status=%q active_run_id=%v, want %d", view.Status, view.ActiveRunID, run.ID)
+			}
+		} else if view.ActiveRunID != nil {
+			t.Fatalf("Session status=%q active_run_id=%d, want nil", view.Status, *view.ActiveRunID)
+		}
+	}
+	get, err := sessionSvc.Get(actor, session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertProjection(*get, true)
+
+	listed, err := sessionSvc.List(actor, session.ProjectID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, view := range listed {
+		if view.Source == "agent" && view.ID == session.ID {
+			assertProjection(view, true)
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("List 未返回 Session %d", session.ID)
+	}
+
+	for _, status := range []string{"running", "waiting_approval", "cancelling", "idle", "completed", "failed", "cancelled"} {
+		t.Run(status, func(t *testing.T) {
+			if err := svc.db.Model(&store.AgentSession{}).Where("id = ?", session.ID).Update("status", status).Error; err != nil {
+				t.Fatal(err)
+			}
+			view, err := sessionSvc.Get(actor, session.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertProjection(*view, status == "running" || status == "waiting_approval" || status == "cancelling")
+		})
+	}
+}
+
 func TestAgentRunAttemptAndClientRequestID(t *testing.T) {
 	svc, run := newQueuedRun(t)
 	input := CreateAgentRunInput{SessionID: run.SessionID, Input: "请生成测试用例", ClientRequestID: "run-request-0001"}
