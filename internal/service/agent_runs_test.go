@@ -267,6 +267,62 @@ func TestAgentRunCreateExposesActiveRunInSessionGetAndList(t *testing.T) {
 	}
 }
 
+func TestAgentRunTerminalLatestRunClearsActiveRunProjection(t *testing.T) {
+	svc, run := newQueuedRun(t)
+	events := NewAgentEventService(svc.db)
+	var committed *store.AgentEvent
+	err := svc.db.Transaction(func(tx *gorm.DB) error {
+		var err error
+		committed, err = events.Append(tx, AppendEventInput{
+			SessionID: run.SessionID, RunID: &run.ID, Type: "run.succeeded", RunStatus: "succeeded",
+			Payload: map[string]any{},
+		})
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	events.PublishCommitted(committed)
+	if got := readRunStatus(t, svc.db, run.ID); got != "succeeded" {
+		t.Fatalf("latest Run status=%q, want succeeded", got)
+	}
+	if got := readAgentSessionRow(t, svc.db, run.SessionID).Status; got != "queued" {
+		t.Fatalf("Session 显式投影应保持 queued, got %q", got)
+	}
+
+	sessionSvc := NewAgentSessionService(svc.db)
+	actor := agentRunActor()
+	get, err := sessionSvc.Get(actor, run.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed, err := sessionSvc.List(actor, readAgentSessionRow(t, svc.db, run.SessionID).ProjectID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fromList *AgentSessionView
+	for i := range listed {
+		if listed[i].Source == "agent" && listed[i].ID == run.SessionID {
+			fromList = &listed[i]
+			break
+		}
+	}
+	if fromList == nil {
+		t.Fatalf("List 未返回 Session %d", run.SessionID)
+	}
+	for _, item := range []struct {
+		name string
+		view *AgentSessionView
+	}{{"Get", get}, {"List", fromList}} {
+		if item.view.LastRunID == nil || *item.view.LastRunID != run.ID {
+			t.Errorf("%s last_run_id=%v, want %d", item.name, item.view.LastRunID, run.ID)
+		}
+		if item.view.ActiveRunID != nil {
+			t.Errorf("%s 在 latest Run 已终态时 active_run_id=%d, want nil", item.name, *item.view.ActiveRunID)
+		}
+	}
+}
+
 func TestAgentRunAttemptAndClientRequestID(t *testing.T) {
 	svc, run := newQueuedRun(t)
 	input := CreateAgentRunInput{SessionID: run.SessionID, Input: "请生成测试用例", ClientRequestID: "run-request-0001"}
@@ -379,6 +435,38 @@ func TestAgentRunLeaseRecoveryAndUnexpiredProtection(t *testing.T) {
 	}
 	if err := svc.Heartbeat(run.ID, "owner-a", claimed.FencingToken, now.Add(3*time.Minute)); !errors.Is(err, ErrConflict) {
 		t.Fatalf("旧 fencing heartbeat err=%v, want ErrConflict", err)
+	}
+}
+
+func TestAgentRunHeartbeatRejectsExpiredLease(t *testing.T) {
+	svc, run := newQueuedRun(t)
+	now := time.Now()
+	claimed, err := svc.Claim(run.SessionID, "owner-a", now, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := readAgentRunRow(t, svc.db, run.ID)
+	if before.LeaseExpiresAt == nil {
+		t.Fatal("Claim 未持久化租约过期时间")
+	}
+	originalExpiry := *before.LeaseExpiresAt
+	svc.now = func() time.Time { return now.Add(2 * time.Minute) }
+
+	err = svc.Heartbeat(run.ID, "owner-a", claimed.FencingToken, now.Add(3*time.Minute))
+	if !errors.Is(err, ErrConflict) {
+		t.Errorf("过期租约 Heartbeat err=%v, want ErrConflict", err)
+	}
+	after := readAgentRunRow(t, svc.db, run.ID)
+	if after.LeaseExpiresAt == nil || !after.LeaseExpiresAt.Equal(originalExpiry) {
+		t.Errorf("过期 Heartbeat 延长了租约: before=%v after=%v", originalExpiry, after.LeaseExpiresAt)
+	}
+	ids, err := svc.RequeueExpired(now.Add(2 * time.Minute))
+	if err != nil || len(ids) != 1 || ids[0] != run.ID {
+		t.Fatalf("过期 Heartbeat 后恢复 ids=%v err=%v", ids, err)
+	}
+	requeued := readAgentRunRow(t, svc.db, run.ID)
+	if requeued.FencingToken != claimed.FencingToken+1 {
+		t.Fatalf("恢复后 fencing=%d, want %d", requeued.FencingToken, claimed.FencingToken+1)
 	}
 }
 

@@ -235,9 +235,13 @@ func buildAgentSessionView(tx *gorm.DB, row *store.AgentSession) (*AgentSessionV
 		Status: row.Status, LastRunID: row.LatestRunID, LastSeq: row.LastSeq,
 		CreatedBy: row.CreatedBy, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
 	}
-	if row.LatestRunID != nil {
-		switch row.Status {
-		case "queued", "running", "waiting_approval", "cancelling":
+	if row.LatestRunID != nil && containsAgentRunStatus(agentRunActiveStatuses, row.Status) {
+		var run store.AgentRun
+		err := tx.Select("status").Where("id = ? AND session_id = ?", *row.LatestRunID, row.ID).Take(&run).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, fmt.Errorf("读取 Session 当前 Run: %w", err)
+		}
+		if err == nil && containsAgentRunStatus(agentRunActiveStatuses, run.Status) {
 			view.ActiveRunID = row.LatestRunID
 		}
 	}

@@ -415,6 +415,7 @@ func (s *AgentRunService) Heartbeat(runID int64, owner string, fencing int64, ex
 	now := s.timestamp()
 	res := s.db.Model(&store.AgentRun{}).
 		Where("id = ? AND fencing_token = ? AND lease_owner = ? AND status IN ?", runID, fencing, owner, agentRunLeasedStatuses).
+		Where("lease_expires_at IS NOT NULL AND lease_expires_at > ?", now).
 		Updates(map[string]any{"lease_expires_at": &expiresAt, "heartbeat_at": &now, "updated_at": now})
 	if res.Error != nil {
 		return fmt.Errorf("更新 Agent Run 租约心跳: %w", res.Error)
