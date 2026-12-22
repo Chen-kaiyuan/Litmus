@@ -89,6 +89,38 @@ func newSessionFileTxConn(pool gorm.ConnPool, committer gorm.TxCommitter, dialec
 	return conn
 }
 
+// sessionFilePreparedStmtTxConn 在 PreparedStmtTX 外观察事务控制语句。
+// PreparedStmtTX 自身会直接 prepare 后经内部 Tx.StmtContext 执行，绕过 ConnPool.ExecContext。
+type sessionFilePreparedStmtTxConn struct {
+	*gorm.PreparedStmtTX
+	tracker *sessionFileTxConn
+}
+
+func (c *sessionFilePreparedStmtTxConn) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	_, _, ok := parseSessionFileSavePointOperation(query, c.tracker.dialect)
+	if !ok || len(args) > 0 {
+		return c.PreparedStmtTX.ExecContext(ctx, query, args...)
+	}
+	return c.tracker.ExecContext(ctx, query, args...)
+}
+
+func (c *sessionFilePreparedStmtTxConn) Commit() error {
+	return c.tracker.Commit()
+}
+
+func (c *sessionFilePreparedStmtTxConn) Rollback() error {
+	return c.tracker.Rollback()
+}
+
+func (c *sessionFilePreparedStmtTxConn) StmtContext(ctx context.Context, stmt *sql.Stmt) *sql.Stmt {
+	return c.tracker.StmtContext(ctx, stmt)
+}
+
+func wrapSessionFilePreparedStmtTx(prepared *gorm.PreparedStmtTX, tracker *sessionFileTxConn) *sessionFilePreparedStmtTxConn {
+	prepared.Tx = tracker
+	return &sessionFilePreparedStmtTxConn{PreparedStmtTX: prepared, tracker: tracker}
+}
+
 func trackSessionFileTransaction(tx *gorm.DB) (*sessionFileTxConn, error) {
 	if tx == nil || tx.Statement == nil {
 		return nil, gorm.ErrInvalidTransaction
@@ -100,15 +132,22 @@ func trackSessionFileTransaction(tx *gorm.DB) (*sessionFileTxConn, error) {
 	switch pool := tx.Statement.ConnPool.(type) {
 	case *sessionFileTxConn:
 		return pool, nil
+	case *sessionFilePreparedStmtTxConn:
+		return pool.tracker, nil
 	case *gorm.PreparedStmtTX:
 		if pool == nil || pool.Tx == nil {
 			return nil, gorm.ErrInvalidTransaction
 		}
-		if conn, ok := pool.Tx.(*sessionFileTxConn); ok {
-			return conn, nil
+		// GORM 再次 Session(PrepareStmt:true) 可能包住已有 wrapper；还原到它，避免双 tracker。
+		if existing, ok := pool.Tx.(*sessionFilePreparedStmtTxConn); ok {
+			tx.Statement.ConnPool = existing
+			return existing.tracker, nil
 		}
-		conn := newSessionFileTxConn(pool.Tx, pool.Tx, dialect)
-		pool.Tx = conn
+		conn, ok := pool.Tx.(*sessionFileTxConn)
+		if !ok {
+			conn = newSessionFileTxConn(pool.Tx, pool.Tx, dialect)
+		}
+		tx.Statement.ConnPool = wrapSessionFilePreparedStmtTx(pool, conn)
 		return conn, nil
 	default:
 		committer, ok := pool.(gorm.TxCommitter)

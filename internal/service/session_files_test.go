@@ -674,6 +674,146 @@ func TestSessionFileSavePointUnquotedIdentifierIsCaseInsensitive(t *testing.T) {
 	}
 }
 
+func newSessionFilePreparedStmtFixture(t *testing.T) *sessionFileTestFixture {
+	t.Helper()
+	f := newSessionFileTestFixture(t, false)
+	db := f.db.Session(&gorm.Session{PrepareStmt: true})
+	f.db = db
+	f.events = NewAgentEventService(db)
+	f.svc = NewSessionFileService(db, f.root, f.events)
+	return f
+}
+
+func TestSessionFilePreparedStmtMixedCaseRollback(t *testing.T) {
+	f := newSessionFilePreparedStmtFixture(t)
+	before := sessionFileTestReadState(t, f)
+	var outerID int64
+	err := f.db.Transaction(func(tx *gorm.DB) error {
+		if _, ok := tx.Statement.ConnPool.(*gorm.PreparedStmtTX); !ok {
+			t.Fatalf("测试必须走 PreparedStmtTX，实际 %T", tx.Statement.ConnPool)
+		}
+		outer := f.input("prepared-outer.txt", []byte("outer survives prepared rollback"))
+		outer.RunID = &f.run.ID
+		created, err := f.svc.saveArtifact(tx, f.actor, f.session.ID, outer)
+		if err != nil {
+			return err
+		}
+		outerID = created.ID
+		if err := tx.SavePoint("MixedCase").Error; err != nil {
+			return err
+		}
+		inner := f.input("prepared-inner.json", []byte(`{"prepared":true}`))
+		inner.RunID = &f.run.ID
+		if _, err := f.svc.saveContextSnapshot(tx, f.actor, f.session.ID, inner); err != nil {
+			return err
+		}
+		return tx.RollbackTo("mixedcase").Error
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := sessionFileTestReadState(t, f)
+	if after.disk != before.disk+1 || after.metadata != before.metadata+1 || after.events != before.events+1 || after.lastSeq != before.lastSeq+1 {
+		t.Fatalf("PreparedStmt MixedCase 回滚应只提交 outer: before=%+v after=%+v", before, after)
+	}
+	_, file, err := f.svc.Open(f.actor, outerID)
+	if err != nil {
+		t.Fatalf("PreparedStmt outer 应可 Open: %v", err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSessionFilePreparedStmtExplicitRollback(t *testing.T) {
+	f := newSessionFilePreparedStmtFixture(t)
+	before := sessionFileTestReadState(t, f)
+	var outerID int64
+	err := f.db.Transaction(func(tx *gorm.DB) error {
+		outer := f.input("prepared-explicit-outer.txt", []byte("outer survives explicit rollback"))
+		outer.RunID = &f.run.ID
+		created, err := f.svc.saveArtifact(tx, f.actor, f.session.ID, outer)
+		if err != nil {
+			return err
+		}
+		outerID = created.ID
+		if err := tx.SavePoint("explicit_prepared").Error; err != nil {
+			return err
+		}
+		inner := f.input("prepared-explicit-inner.json", []byte(`{"discard":true}`))
+		inner.RunID = &f.run.ID
+		if _, err := f.svc.saveContextSnapshot(tx, f.actor, f.session.ID, inner); err != nil {
+			return err
+		}
+		return tx.RollbackTo("explicit_prepared").Error
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := sessionFileTestReadState(t, f)
+	if after.disk != before.disk+1 || after.metadata != before.metadata+1 || after.events != before.events+1 || after.lastSeq != before.lastSeq+1 {
+		t.Fatalf("PreparedStmt 显式回滚应保持 DB/磁盘一致: before=%+v after=%+v", before, after)
+	}
+	_, file, err := f.svc.Open(f.actor, outerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSessionFilePreparedStmtReleaseSavePoint(t *testing.T) {
+	f := newSessionFilePreparedStmtFixture(t)
+	before := sessionFileTestReadState(t, f)
+	var outerID int64
+	err := f.db.Transaction(func(tx *gorm.DB) error {
+		artifact := func(name, content string) (*store.AgentSessionFile, error) {
+			in := f.input(name, []byte(content))
+			in.RunID = &f.run.ID
+			return f.svc.saveArtifact(tx, f.actor, f.session.ID, in)
+		}
+		outer, err := artifact("prepared-release-outer.txt", "outer survives")
+		if err != nil {
+			return err
+		}
+		outerID = outer.ID
+		if err := tx.SavePoint("prepared_duplicate").Error; err != nil {
+			return err
+		}
+		if _, err := artifact("prepared-release-a.txt", "A discarded"); err != nil {
+			return err
+		}
+		if err := tx.SavePoint("prepared_duplicate").Error; err != nil {
+			return err
+		}
+		if _, err := artifact("prepared-release-b.txt", "B discarded"); err != nil {
+			return err
+		}
+		if err := tx.Exec("release PREPARED_DUPLICATE").Error; err != nil {
+			return err
+		}
+		if _, err := artifact("prepared-release-c.txt", "C discarded"); err != nil {
+			return err
+		}
+		return tx.RollbackTo("prepared_duplicate").Error
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := sessionFileTestReadState(t, f)
+	if after.disk != before.disk+1 || after.metadata != before.metadata+1 || after.events != before.events+1 || after.lastSeq != before.lastSeq+1 {
+		t.Fatalf("PreparedStmt RELEASE 序列应只保留 outer: before=%+v after=%+v", before, after)
+	}
+	_, file, err := f.svc.Open(f.actor, outerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSessionFileUnknownSavePointFailureKeepsOuterFile(t *testing.T) {
 	f := newSessionFileTestFixture(t, false)
 	before := sessionFileTestReadState(t, f)
