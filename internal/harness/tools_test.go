@@ -98,7 +98,7 @@ func testMCPDefinitions() []mcp.ToolDefinition {
 		testDefinition("create_case", service.ResCases, service.ScopeWrite),
 		// MCP 中存在的其他工具不得因传入完整目录而暴露给 Agent。
 		testDefinition("list_envs", service.ResEnvs, service.ScopeRead),
-		testDefinition("create_env_var", service.ResEnvs, service.ScopeWrite),
+		testDefinition("create_defect", service.ResDefects, service.ScopeWrite),
 	}
 }
 
@@ -146,7 +146,7 @@ func TestToolRegistryDefaultsAndWhitelist(t *testing.T) {
 			t.Errorf("Policy(%q) = %q, want ask", name, got)
 		}
 	}
-	for _, name := range []string{"create_env_var", "list_envs", "unknown"} {
+	for _, name := range []string{"create_env_var", "create_defect", "list_envs", "unknown"} {
 		if got := registry.Policy(name); got != service.PolicyDeny {
 			t.Errorf("Policy(%q) = %q, want deny", name, got)
 		}
@@ -330,6 +330,13 @@ func TestToolRegistryRejectsMalformedCatalogEntry(t *testing.T) {
 	}
 }
 
+func TestToolRegistryRejectsUnknownCatalogEntry(t *testing.T) {
+	definitions := append(testMCPDefinitions(), testDefinition("unknown_catalog_tool", service.ResCases, service.ScopeRead))
+	if _, err := NewToolRegistry(definitions); err == nil {
+		t.Fatal("未知 MCP 目录项必须导致注册失败")
+	}
+}
+
 func TestToolRegistryResolverErrorIsNotIgnored(t *testing.T) {
 	resolveErr := fmt.Errorf("%w: PAT 已撤销", service.ErrUnauthenticated)
 	registry := newTestRegistry(t, &fakeIdentityResolver{errs: []error{resolveErr}})
@@ -340,17 +347,18 @@ func TestToolRegistryResolverErrorIsNotIgnored(t *testing.T) {
 }
 
 type toolIntegrationFixture struct {
-	db        *gorm.DB
-	registry  *ToolRegistry
-	auth      *service.AuthService
-	user      *store.User
-	pat       *store.PersonalAccessToken
-	sessionID string
-	project   *store.Project
-	module    *store.Module
-	caseRow   *store.TestCase
-	other     *store.Project
-	otherMod  *store.Module
+	db           *gorm.DB
+	registry     *ToolRegistry
+	auth         *service.AuthService
+	user         *store.User
+	pat          *store.PersonalAccessToken
+	sessionID    string
+	project      *store.Project
+	module       *store.Module
+	caseRow      *store.TestCase
+	other        *store.Project
+	otherMod     *store.Module
+	agentSession *store.AgentSession
 }
 
 func newToolIntegrationFixture(t *testing.T) *toolIntegrationFixture {
@@ -439,10 +447,13 @@ func newToolIntegrationFixture(t *testing.T) *toolIntegrationFixture {
 		t.Fatal(err)
 	}
 	registry.identities = service.NewIdentityResolver(db)
-	return &toolIntegrationFixture{
+	fixture := &toolIntegrationFixture{
 		db: db, registry: registry, auth: auth, user: user, pat: pat, sessionID: sessionID,
 		project: project, module: module, caseRow: caseRow, other: other, otherMod: otherMod,
 	}
+	fixture.agentSession = fixture.newAgentSession(t,
+		`{"project_id":"`+fmt.Sprint(project.ID)+`","prd_source":"text","prd_content":"PRD"}`, `{}`)
+	return fixture
 }
 
 func (f *toolIntegrationFixture) principal() service.PrincipalRef {
@@ -450,9 +461,32 @@ func (f *toolIntegrationFixture) principal() service.PrincipalRef {
 }
 
 func (f *toolIntegrationFixture) execute(name, args string, dryRun bool) (ToolResult, error) {
-	return f.registry.Execute(context.Background(), CallContext{Principal: f.principal(), DryRun: dryRun}, modelgateway.ToolCall{
+	return f.registry.Execute(context.Background(), CallContext{
+		Principal: f.principal(), SessionID: f.agentSession.ID, DryRun: dryRun,
+	}, modelgateway.ToolCall{
 		ID: "integration-call", Name: name, Arguments: json.RawMessage(args),
 	})
+}
+
+func TestToolRegistryCreateCaseDryRunNeverAttemptsWrites(t *testing.T) {
+	f := newToolIntegrationFixture(t)
+	for _, statement := range []string{
+		`CREATE TRIGGER tool_test_reject_case_insert BEFORE INSERT ON test_cases BEGIN SELECT RAISE(FAIL, 'dry-run attempted test_cases INSERT'); END`,
+		`CREATE TRIGGER tool_test_reject_version_insert BEFORE INSERT ON test_case_versions BEGIN SELECT RAISE(FAIL, 'dry-run attempted test_case_versions INSERT'); END`,
+	} {
+		if err := f.db.Exec(statement).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	session := f.newAgentSession(t,
+		`{"project_id":"`+fmt.Sprint(f.project.ID)+`","prd_source":"text","prd_content":"PRD"}`, `{}`)
+	args := fmt.Sprintf(`{"project_id":"%d","module_id":"%d","title":"纯模拟","priority":"P1","steps":[{"step":"操作","expected":"结果"}]}`, f.project.ID, f.module.ID)
+	result, err := f.registry.Execute(context.Background(), CallContext{
+		Principal: f.principal(), SessionID: session.ID, DryRun: true,
+	}, modelgateway.ToolCall{ID: "no-write", Name: "create_case", Arguments: json.RawMessage(args)})
+	if err != nil || result.IsError || !result.Simulated {
+		t.Fatalf("dry-run 不得进入 INSERT 路径: result=%+v err=%v", result, err)
+	}
 }
 
 func TestToolRegistryRealServicesDryRunDoesNotWriteAndChecksProject(t *testing.T) {
@@ -588,7 +622,7 @@ func (f *toolIntegrationFixture) newAgentSession(t *testing.T, input, snapshot s
 	if err := f.db.Create(model).Error; err != nil {
 		t.Fatal(err)
 	}
-	agent := &store.Agent{ProjectID: f.project.ID, Kind: "case_designer", Name: "设计器", LatestVersion: 1, CreatedBy: f.user.ID}
+	agent := &store.Agent{ProjectID: f.project.ID, Kind: "case_designer", Name: fmt.Sprintf("设计器-%d", model.ID), LatestVersion: 1, CreatedBy: f.user.ID}
 	if err := f.db.Create(agent).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -607,6 +641,7 @@ func (f *toolIntegrationFixture) newAgentSession(t *testing.T, input, snapshot s
 	session := &store.AgentSession{
 		ProjectID: f.project.ID, AgentID: agent.ID, AgentVersionID: version.ID,
 		InputJSON: input, ContextSnapshotJSON: snapshot, Status: "running", CreatedBy: f.user.ID,
+		ClientRequestID: fmt.Sprintf("tool-session-%d", model.ID),
 	}
 	if err := f.db.Create(session).Error; err != nil {
 		t.Fatal(err)
@@ -661,6 +696,35 @@ func TestToolRegistryRealServicesAcceptNumericPagination(t *testing.T) {
 	result, err := f.execute("list_cases", args, false)
 	if err != nil || result.IsError || !strings.Contains(result.Content, "已有用例") {
 		t.Fatalf("数字分页参数 result=%+v err=%v", result, err)
+	}
+}
+
+func TestToolRegistrySessionRequiredForProjectBoundTools(t *testing.T) {
+	f := newToolIntegrationFixture(t)
+	for _, tc := range []struct {
+		name string
+		tool string
+		args string
+	}{
+		{
+			name: "current project still requires session",
+			tool: "list_modules",
+			args: fmt.Sprintf(`{"project_id":"%d"}`, f.project.ID),
+		},
+		{
+			name: "other project cannot bypass session binding",
+			tool: "list_cases",
+			args: fmt.Sprintf(`{"project_id":"%d"}`, f.other.ID),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := f.registry.Execute(context.Background(), CallContext{
+				Principal: f.principal(), SessionID: 0,
+			}, modelgateway.ToolCall{ID: "missing-session", Name: tc.tool, Arguments: json.RawMessage(tc.args)})
+			if !errors.Is(err, service.ErrInvalidArgument) || !result.IsError {
+				t.Fatalf("result=%+v err=%v, want ErrInvalidArgument", result, err)
+			}
+		})
 	}
 }
 

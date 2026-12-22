@@ -58,6 +58,22 @@ func executionFromContext(ctx context.Context) ExecutionContext {
 	return execution
 }
 
+var knownToolNames = func() map[string]struct{} {
+	server := &Server{}
+	definitions := append(server.buildTools(), server.buildAgentTools()...)
+	names := make(map[string]struct{}, len(definitions))
+	for _, definition := range definitions {
+		names[definition.Name] = struct{}{}
+	}
+	return names
+}()
+
+// IsKnownTool 判定名称是否属于现有 MCP 或 Agent 适配目录。
+func IsKnownTool(name string) bool {
+	_, ok := knownToolNames[name]
+	return ok
+}
+
 // buildTools 构建工具注册表（New 时调用一次）。
 func (s *Server) buildTools() []ToolDefinition {
 	return []ToolDefinition{
@@ -209,7 +225,7 @@ func (s *Server) buildTools() []ToolDefinition {
 					return nil, err
 				}
 				if executionFromContext(ctx).DryRun {
-					return s.simulateCreateCase(id, projectID, in)
+					return s.simulateCreateCase(projectID, in)
 				}
 				tc, err := s.cases.CreateCase(id, projectID, in)
 				if err != nil {
@@ -474,7 +490,7 @@ func (s *Server) buildAgentCatalog() []ToolDefinition {
 func (s *Server) checkAgentToolProject(ctx context.Context, name string, args ToolArgs) error {
 	sessionID := executionFromContext(ctx).SessionID
 	if sessionID <= 0 {
-		return nil
+		return fmt.Errorf("%w: 工具 %s 缺少有效 Agent Session", service.ErrInvalidArgument, name)
 	}
 	var session store.AgentSession
 	if err := s.db.Select("id", "project_id").First(&session, sessionID).Error; err != nil {
@@ -502,6 +518,13 @@ func (s *Server) checkAgentToolProject(ctx context.Context, name string, args To
 		projectID, err = args.idValue("project_id")
 		if err != nil {
 			return err
+		}
+		var project store.Project
+		if err := s.db.Select("id").First(&project, projectID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return service.ErrNotFound
+			}
+			return fmt.Errorf("查询工具项目: %w", err)
 		}
 	}
 	if projectID != session.ProjectID {

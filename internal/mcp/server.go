@@ -99,25 +99,32 @@ func (s *Server) Definitions() []ToolDefinition {
 	return append([]ToolDefinition(nil), s.catalog...)
 }
 
-var errDryRunRollback = errors.New("dry-run rollback")
-
-func (s *Server) simulateCreateCase(id *service.Identity, projectID int64, input service.CaseInput) (any, error) {
+func (s *Server) simulateCreateCase(projectID int64, input service.CaseInput) (any, error) {
 	if s.db == nil {
 		return nil, fmt.Errorf("%w: dry-run 未配置数据库", service.ErrInvalidArgument)
 	}
-	var result any
-	err := s.db.Transaction(func(tx *gorm.DB) error {
-		created, err := service.NewCaseService(tx).CreateCase(id, projectID, input)
-		if err != nil {
-			return err
+	var project store.Project
+	if err := s.db.Select("id").First(&project, projectID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, service.ErrNotFound
 		}
-		result = map[string]any{"case": caseInfoOf(created), "dry_run": true}
-		return errDryRunRollback
-	})
-	if errors.Is(err, errDryRunRollback) {
-		return result, nil
+		return nil, fmt.Errorf("查询项目: %w", err)
 	}
-	return nil, err
+	var module store.Module
+	if err := s.db.Select("id").Where("id = ? AND project_id = ?", input.ModuleID, projectID).First(&module).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, service.ErrNotFound
+		}
+		return nil, fmt.Errorf("查询模块: %w", err)
+	}
+	return map[string]any{
+		"case": map[string]any{
+			"project_id": store.ID(projectID), "module_id": store.ID(input.ModuleID),
+			"title": input.Title, "precondition": input.Precondition, "priority": input.Priority,
+			"tags": input.Tags, "requirement": input.Requirement, "steps": input.Steps,
+		},
+		"dry_run": true,
+	}, nil
 }
 
 // GinHandler 返回 /api/v1/mcp 的 gin 处理器。鉴权中间件（middleware.Auth，PAT 优先）

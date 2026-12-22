@@ -57,6 +57,9 @@ func NewToolRegistry(catalog []mcp.ToolDefinition) (*ToolRegistry, error) {
 	}
 	for _, definition := range catalog {
 		if _, allowed := agentToolPolicies[definition.Name]; !allowed {
+			if !mcp.IsKnownTool(definition.Name) {
+				return nil, fmt.Errorf("%w: 未知 MCP 工具 %q", service.ErrInvalidArgument, definition.Name)
+			}
 			continue
 		}
 		if definition.Run == nil {
