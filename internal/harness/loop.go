@@ -1,0 +1,626 @@
+package harness
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+
+	"github.com/Chen-kaiyuan/Litmus/internal/modelgateway"
+	"github.com/Chen-kaiyuan/Litmus/internal/service"
+	"github.com/Chen-kaiyuan/Litmus/internal/store"
+)
+
+type loopState struct {
+	runner    *Runner
+	run       *store.AgentRun
+	session   *store.AgentSession
+	version   *store.AgentVersion
+	actor     *service.Identity
+	principal service.PrincipalRef
+	runtime   modelgateway.ResolvedRuntime
+	steps     int
+}
+
+type assistantEventPayload struct {
+	Content   []modelgateway.ContentPart `json:"content"`
+	ToolCalls []modelgateway.ToolCall    `json:"tool_calls,omitempty"`
+}
+
+type toolEventPayload struct {
+	ToolCallID string                  `json:"tool_call_id"`
+	ToolName   string                  `json:"tool_name"`
+	Result     modelgateway.ToolResult `json:"result"`
+}
+
+type runInput struct {
+	Input              string `json:"input"`
+	DryRun             bool   `json:"dry_run"`
+	RevisionOfActionID *int64 `json:"revision_of_action_id"`
+}
+
+func (s *loopState) execute(ctx context.Context) error {
+	if err := s.runner.cases.EnsureContextSnapshot(ctx, s.session.ID, s.run.FencingToken); err != nil {
+		return err
+	}
+	if err := s.runner.db.WithContext(ctx).First(s.session, s.session.ID).Error; err != nil {
+		return err
+	}
+	var assistantMessages int64
+	if err := s.runner.db.WithContext(ctx).Model(&store.AgentEvent{}).
+		Where("run_id = ? AND type = ?", s.run.ID, "assistant.message").Count(&assistantMessages).Error; err != nil {
+		return err
+	}
+	s.steps = int(assistantMessages)
+
+	for {
+		if err := s.validateActive(ctx); err != nil {
+			return err
+		}
+		if s.version.MaxSteps > 0 && s.steps >= s.version.MaxSteps {
+			return errBudgetExceeded
+		}
+		messages, err := s.rebuildMessages(ctx)
+		if err != nil {
+			return err
+		}
+		request := modelgateway.Request{
+			Model: s.runtime.Snapshot.Model, Messages: messages, Tools: s.runner.tools.Specs(),
+			ToolChoice: "auto", Temperature: s.runtime.Snapshot.Temperature, MaxTokens: s.version.MaxOutputTokens,
+		}
+		var text strings.Builder
+		var calls []modelgateway.ToolCall
+		var usage modelgateway.Usage
+		err = s.runtime.Gateway.Stream(ctx, request, func(event modelgateway.StreamEvent) error {
+			switch event.Type {
+			case modelgateway.StreamTextDelta:
+				text.WriteString(event.Text)
+				s.runner.events.PublishDelta(service.AgentEventDelta{
+					SessionID: s.session.ID, RunID: s.run.ID, Delta: event.Text, CreatedAt: time.Now(),
+				})
+			case modelgateway.StreamToolCall:
+				if event.ToolCall == nil {
+					return errors.New("harness: nil tool call")
+				}
+				call := *event.ToolCall
+				call.Arguments = append(json.RawMessage(nil), event.ToolCall.Arguments...)
+				calls = append(calls, call)
+			case modelgateway.StreamUsage:
+				if event.Usage == nil {
+					return errors.New("harness: nil usage")
+				}
+				usage.InputTokens += event.Usage.InputTokens
+				usage.OutputTokens += event.Usage.OutputTokens
+				usage.TotalTokens += event.Usage.TotalTokens
+			}
+			return nil
+		})
+		if err != nil {
+			if usage.InputTokens != 0 || usage.OutputTokens != 0 {
+				_ = s.persistUsage(usage)
+			}
+			return err
+		}
+		if err := s.persistAssistant(text.String(), calls, usage); err != nil {
+			return err
+		}
+		s.steps++
+		if s.version.MaxInputTokens > 0 && s.run.InputTokens > int64(s.version.MaxInputTokens) {
+			return errBudgetExceeded
+		}
+		if s.version.MaxOutputTokens > 0 && s.run.OutputTokens > int64(s.version.MaxOutputTokens) {
+			return errBudgetExceeded
+		}
+		paused, err := s.processToolCalls(ctx, calls)
+		if err != nil {
+			return err
+		}
+		if paused {
+			return errWaitingApproval
+		}
+		if len(calls) == 0 {
+			return nil
+		}
+	}
+}
+
+func (s *loopState) validateActive(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var current store.AgentRun
+	if err := s.runner.db.WithContext(ctx).First(&current, s.run.ID).Error; err != nil {
+		return err
+	}
+	if current.CancelRequested || current.Status == "cancelling" {
+		return errRunCancelled
+	}
+	if current.FencingToken != s.run.FencingToken || current.LeaseOwner != s.runner.ownerID() ||
+		(current.Status != "running" && current.Status != "waiting_approval") ||
+		current.LeaseExpiresAt == nil || !current.LeaseExpiresAt.After(time.Now()) {
+		return fmt.Errorf("%w: 模型循环 Run fencing、状态或租约失效", service.ErrConflict)
+	}
+	*s.run = current
+	return nil
+}
+
+func (s *loopState) rebuildMessages(ctx context.Context) ([]modelgateway.Message, error) {
+	messages := []modelgateway.Message{
+		{Role: modelgateway.RoleSystem, Content: []modelgateway.ContentPart{{Type: "text", Text: s.version.SystemPrompt}}},
+	}
+	if s.session.ContextSnapshotJSON != "" && s.session.ContextSnapshotJSON != "{}" {
+		messages = append(messages, modelgateway.Message{
+			Role:    modelgateway.RoleSystem,
+			Content: []modelgateway.ContentPart{{Type: "text", Text: s.session.ContextSnapshotJSON}},
+		})
+	}
+	var events []store.AgentEvent
+	if err := s.runner.db.WithContext(ctx).Where("session_id = ?", s.session.ID).Order("seq ASC").Find(&events).Error; err != nil {
+		return nil, err
+	}
+	for _, event := range events {
+		switch event.Type {
+		case "message.user":
+			var input runInput
+			if err := json.Unmarshal([]byte(event.PayloadJSON), &input); err != nil {
+				return nil, fmt.Errorf("重建用户消息: %w", err)
+			}
+			if input.Input != "" {
+				messages = append(messages, modelgateway.Message{
+					Role: modelgateway.RoleUser, Content: []modelgateway.ContentPart{{Type: "text", Text: input.Input}},
+				})
+			}
+		case "assistant.message":
+			var payload assistantEventPayload
+			if err := json.Unmarshal([]byte(event.PayloadJSON), &payload); err != nil {
+				return nil, fmt.Errorf("重建助手消息: %w", err)
+			}
+			messages = append(messages, modelgateway.Message{
+				Role: modelgateway.RoleAssistant, Content: payload.Content, ToolCalls: payload.ToolCalls,
+			})
+		case "tool.completed", "tool.failed", "tool.simulated":
+			var payload toolEventPayload
+			if err := json.Unmarshal([]byte(event.PayloadJSON), &payload); err != nil {
+				return nil, fmt.Errorf("重建工具结果: %w", err)
+			}
+			result := payload.Result
+			messages = append(messages, modelgateway.Message{Role: modelgateway.RoleTool, ToolResult: &result})
+		}
+	}
+	return messages, nil
+}
+
+func (s *loopState) persistAssistant(text string, calls []modelgateway.ToolCall, usage modelgateway.Usage) error {
+	content := []modelgateway.ContentPart{}
+	if text != "" {
+		content = append(content, modelgateway.ContentPart{Type: "text", Text: text})
+	}
+	var committed *store.AgentEvent
+	err := s.runner.db.Transaction(func(tx *gorm.DB) error {
+		if err := validateRunForEvent(tx, s.run); err != nil {
+			return err
+		}
+		inputTokens := s.run.InputTokens + int64(usage.InputTokens)
+		outputTokens := s.run.OutputTokens + int64(usage.OutputTokens)
+		result := tx.Model(&store.AgentRun{}).
+			Where("id = ? AND fencing_token = ? AND lease_owner = ? AND status IN ?", s.run.ID, s.run.FencingToken, s.runner.ownerID(), []string{"running", "waiting_approval"}).
+			Updates(map[string]any{"input_tokens": inputTokens, "output_tokens": outputTokens, "updated_at": time.Now()})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return fmt.Errorf("%w: usage 写入时 Run 已变化", service.ErrConflict)
+		}
+		runID := s.run.ID
+		var err error
+		committed, err = s.runner.events.Append(tx, service.AppendEventInput{
+			SessionID: s.session.ID, RunID: &runID, Type: "assistant.message",
+			Payload: assistantEventPayload{Content: content, ToolCalls: calls},
+		})
+		if err == nil {
+			s.run.InputTokens = inputTokens
+			s.run.OutputTokens = outputTokens
+		}
+		return err
+	})
+	if err == nil {
+		s.runner.events.PublishCommitted(committed)
+	}
+	return err
+}
+
+func (s *loopState) persistUsage(usage modelgateway.Usage) error {
+	return s.runner.db.Transaction(func(tx *gorm.DB) error {
+		if err := validateRunForEvent(tx, s.run); err != nil {
+			return err
+		}
+		inputTokens := s.run.InputTokens + int64(usage.InputTokens)
+		outputTokens := s.run.OutputTokens + int64(usage.OutputTokens)
+		result := tx.Model(&store.AgentRun{}).
+			Where("id = ? AND fencing_token = ? AND status IN ?", s.run.ID, s.run.FencingToken, []string{"running", "waiting_approval"}).
+			Updates(map[string]any{"input_tokens": inputTokens, "output_tokens": outputTokens})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return service.ErrConflict
+		}
+		s.run.InputTokens = inputTokens
+		s.run.OutputTokens = outputTokens
+		return nil
+	})
+}
+
+func validateRunForEvent(tx *gorm.DB, run *store.AgentRun) error {
+	var current store.AgentRun
+	if err := tx.First(&current, run.ID).Error; err != nil {
+		return err
+	}
+	if current.FencingToken != run.FencingToken || current.CancelRequested ||
+		(current.Status != "running" && current.Status != "waiting_approval") {
+		return fmt.Errorf("%w: 事件写入时 Run 已变化", service.ErrConflict)
+	}
+	return nil
+}
+
+func (s *loopState) appendToolEvent(eventType string, call modelgateway.ToolCall, result modelgateway.ToolResult) error {
+	var committed *store.AgentEvent
+	err := s.runner.db.Transaction(func(tx *gorm.DB) error {
+		if err := validateRunForEvent(tx, s.run); err != nil {
+			return err
+		}
+		runID := s.run.ID
+		var err error
+		committed, err = s.runner.events.Append(tx, service.AppendEventInput{
+			SessionID: s.session.ID, RunID: &runID, Type: eventType,
+			Payload: toolEventPayload{ToolCallID: call.ID, ToolName: call.Name, Result: result},
+		})
+		return err
+	})
+	if err == nil {
+		s.runner.events.PublishCommitted(committed)
+	}
+	return err
+}
+
+func (s *loopState) policy(name string) service.ToolPolicy {
+	policy := s.runner.tools.Policy(name)
+	var pinned map[string]service.ToolPolicy
+	if err := json.Unmarshal([]byte(s.version.ToolPolicies), &pinned); err == nil {
+		if configured, ok := pinned[name]; ok {
+			policy = configured
+		}
+	}
+	return policy
+}
+
+func (s *loopState) processToolCalls(ctx context.Context, calls []modelgateway.ToolCall) (bool, error) {
+	paused := false
+	for _, call := range calls {
+		if err := s.validateActive(ctx); err != nil {
+			return false, err
+		}
+		policy := s.policy(call.Name)
+		if policy == service.PolicyDeny {
+			result := modelgateway.ToolResult{
+				ToolCallID: call.ID, IsError: true,
+				Content: fmt.Sprintf("Agent 策略已拒绝工具 %s", call.Name),
+			}
+			if err := s.appendToolEvent("tool.failed", call, result); err != nil {
+				return false, err
+			}
+			continue
+		}
+		if policy == service.PolicyAsk && !s.run.DryRun {
+			if call.Name == "create_case" {
+				scoped, err := scopeCreateCall(call, s.session.ProjectID)
+				if err != nil {
+					result := modelgateway.ToolResult{ToolCallID: call.ID, IsError: true, Content: errorMessage(err)}
+					if eventErr := s.appendToolEvent("tool.failed", call, result); eventErr != nil {
+						return false, eventErr
+					}
+					continue
+				}
+				call = scoped
+				if err := s.runner.cases.AssertPlanApproved(ctx, s.session.ID); err != nil {
+					result := modelgateway.ToolResult{
+						ToolCallID: call.ID, IsError: true,
+						Content: "create_case requires an executed propose_plan: " + errorMessage(err),
+					}
+					if err := s.appendToolEvent("tool.failed", call, result); err != nil {
+						return false, err
+					}
+					continue
+				}
+			}
+			action, err := s.requestApproval(ctx, call)
+			if err != nil {
+				if ctx.Err() != nil {
+					return false, ctx.Err()
+				}
+				result := modelgateway.ToolResult{ToolCallID: call.ID, IsError: true, Content: errorMessage(err)}
+				if eventErr := s.appendToolEvent("tool.failed", call, result); eventErr != nil {
+					return false, eventErr
+				}
+				continue
+			}
+			if action != nil {
+				paused = true
+				s.run.Status = "waiting_approval"
+			}
+			continue
+		}
+
+		result, err := s.runner.tools.Execute(ctx, CallContext{
+			Principal: s.principal, SessionID: s.session.ID, RunID: s.run.ID, DryRun: s.run.DryRun,
+		}, call)
+		if err := s.validateActive(ctx); err != nil {
+			return false, err
+		}
+		eventType := "tool.completed"
+		if err != nil || result.IsError {
+			eventType = "tool.failed"
+			result.IsError = true
+			if result.ToolCallID == "" {
+				result.ToolCallID = call.ID
+			}
+			if result.Content == "" {
+				result.Content = errorMessage(err)
+			}
+		} else if result.Simulated {
+			eventType = "tool.simulated"
+		}
+		if err := s.appendToolEvent(eventType, call, result); err != nil {
+			return false, err
+		}
+	}
+	return paused, nil
+}
+
+func (s *loopState) requestApproval(ctx context.Context, call modelgateway.ToolCall) (*store.PendingAction, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var input runInput
+	if err := json.Unmarshal([]byte(s.run.InputJSON), &input); err != nil {
+		return nil, err
+	}
+	if input.RevisionOfActionID != nil {
+		return s.runner.actions.Revise(s.actor, *input.RevisionOfActionID, *s.run, call)
+	}
+	snapshot := service.ApprovalSnapshot{
+		AgentVersionID: s.version.ID, ModelSnapshot: s.version.ModelSnapshot,
+		ToolPolicies: s.version.ToolPolicies, RequesterPrincipal: s.principal, ProjectID: s.session.ProjectID,
+	}
+	action, err := s.runner.actions.Request(s.actor, *s.run, call, snapshot)
+	if call.Name == "create_case" && errors.Is(err, service.ErrConflict) && strings.Contains(err.Error(), "create_case 需要同 Session") {
+		return s.requestLegacyCreate(call, snapshot)
+	}
+	return action, err
+}
+
+func scopeCreateCall(call modelgateway.ToolCall, projectID int64) (modelgateway.ToolCall, error) {
+	canonical, _, err := service.CanonicalArguments(call.Arguments)
+	if err != nil {
+		return call, err
+	}
+	decoder := json.NewDecoder(strings.NewReader(string(canonical)))
+	decoder.UseNumber()
+	var arguments map[string]any
+	if err := decoder.Decode(&arguments); err != nil {
+		return call, err
+	}
+	arguments["project_id"] = strconv.FormatInt(projectID, 10)
+	encoded, err := json.Marshal(arguments)
+	if err != nil {
+		return call, err
+	}
+	call.Arguments = encoded
+	return call, nil
+}
+
+func (s *loopState) requestLegacyCreate(call modelgateway.ToolCall, snapshot service.ApprovalSnapshot) (*store.PendingAction, error) {
+	canonical, digest, err := service.CanonicalArguments(call.Arguments)
+	if err != nil {
+		return nil, err
+	}
+	snapshot.ProviderToolCallID = call.ID
+	snapshotJSON, err := json.Marshal(snapshot)
+	if err != nil {
+		return nil, err
+	}
+	var created *store.PendingAction
+	var committed *store.AgentEvent
+	err = s.runner.db.Transaction(func(tx *gorm.DB) error {
+		created = nil
+		committed = nil
+		now := time.Now()
+		sessionQuery := tx
+		if tx.Dialector.Name() == "postgres" {
+			sessionQuery = sessionQuery.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		var session store.AgentSession
+		if err := sessionQuery.First(&session, s.session.ID).Error; err != nil {
+			return err
+		}
+		var run store.AgentRun
+		runQuery := tx
+		if tx.Dialector.Name() == "postgres" {
+			runQuery = runQuery.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		if err := runQuery.First(&run, s.run.ID).Error; err != nil {
+			return err
+		}
+		if session.LatestRunID == nil || *session.LatestRunID != run.ID || run.SessionID != session.ID ||
+			run.FencingToken != s.run.FencingToken || run.LeaseOwner != s.run.LeaseOwner || run.CancelRequested ||
+			(run.Status != "running" && run.Status != "waiting_approval") || run.LeaseExpiresAt == nil || !run.LeaseExpiresAt.After(now) {
+			return fmt.Errorf("%w: 创建审批前 Session、Run 或租约已变化", service.ErrConflict)
+		}
+		var version store.AgentVersion
+		if err := tx.First(&version, session.AgentVersionID).Error; err != nil {
+			return err
+		}
+		if session.ProjectID != snapshot.ProjectID || version.ID != snapshot.AgentVersionID ||
+			version.ModelSnapshot != snapshot.ModelSnapshot || version.ToolPolicies != snapshot.ToolPolicies || version.ApprovalTimeoutSeconds <= 0 {
+			return fmt.Errorf("%w: 创建审批的钉版快照已变化", service.ErrConflict)
+		}
+		expiresAt := now.Add(time.Duration(version.ApprovalTimeoutSeconds) * time.Second)
+		action := &store.PendingAction{
+			RunID: run.ID, ToolCallID: call.ID, Revision: 1, ToolName: call.Name,
+			ArgsJSON: string(canonical), ArgsSHA256: digest, Status: "pending",
+			RequestSnapshotJSON: string(snapshotJSON), CreatedAt: now, ExpiresAt: &expiresAt,
+		}
+		if err := tx.Create(action).Error; err != nil {
+			return err
+		}
+		result := tx.Model(&store.AgentRun{}).Where("id = ? AND fencing_token = ? AND status = ?", run.ID, run.FencingToken, run.Status).
+			Update("status", "waiting_approval")
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return fmt.Errorf("%w: 创建审批时 Run 已变化", service.ErrConflict)
+		}
+		runID := run.ID
+		committed, err = s.runner.events.Append(tx, service.AppendEventInput{
+			SessionID: session.ID, RunID: &runID, Type: "approval.requested", SessionStatus: "waiting_approval",
+			Payload: map[string]any{
+				"action_id": action.ID, "tool_call_id": action.ToolCallID, "revision": action.Revision,
+				"tool_name": action.ToolName, "args_sha256": action.ArgsSHA256, "expires_at": expiresAt,
+			},
+		})
+		if err != nil {
+			return err
+		}
+		created = action
+		return nil
+	})
+	if err == nil {
+		s.runner.events.PublishCommitted(committed)
+	}
+	return created, err
+}
+
+func (r *Runner) resumeApproved(ctx context.Context, run *store.AgentRun, actor *service.Identity, actionID int64) (bool, error) {
+	var action store.PendingAction
+	if err := r.db.WithContext(ctx).First(&action, actionID).Error; err != nil {
+		return false, err
+	}
+	if action.Status != "approved" {
+		return false, nil
+	}
+	if actor == nil {
+		return false, fmt.Errorf("%w: 原请求者不可用", service.ErrUnauthenticated)
+	}
+	var result modelgateway.ToolResult
+	var planApproved bool
+	switch action.ToolName {
+	case "propose_plan":
+		var err error
+		result, err = r.cases.ExecuteApprovedPlan(ctx, action.ID, run.FencingToken)
+		if err != nil {
+			return false, err
+		}
+		planApproved = true
+	case "create_case":
+		created, err := r.executeApprovedCreate(ctx, run, actor, action)
+		if err != nil {
+			return false, err
+		}
+		result = modelgateway.ToolResult{ToolCallID: action.ToolCallID}
+		if created != nil {
+			content, err := json.Marshal(map[string]any{"case_id": created.ID, "title": created.Title})
+			if err != nil {
+				return false, err
+			}
+			result.Content = string(content)
+		}
+	default:
+		return false, fmt.Errorf("%w: 未知已审批工具 %s", service.ErrConflict, action.ToolName)
+	}
+	if result.ToolCallID == "" {
+		result.ToolCallID = action.ToolCallID
+	}
+	if err := r.appendResumedResult(run, action, result, planApproved); err != nil {
+		return false, err
+	}
+	var pending int64
+	if err := r.db.WithContext(ctx).Model(&store.PendingAction{}).
+		Where("run_id = ? AND status = ?", run.ID, "pending").Count(&pending).Error; err != nil {
+		return false, err
+	}
+	if pending > 0 {
+		return true, nil
+	}
+	var approved int64
+	if err := r.db.WithContext(ctx).Model(&store.PendingAction{}).
+		Where("run_id = ? AND status = ?", run.ID, "approved").Count(&approved).Error; err != nil {
+		return false, err
+	}
+	return approved > 0, nil
+}
+
+func (r *Runner) executeApprovedCreate(ctx context.Context, run *store.AgentRun, actor *service.Identity, action store.PendingAction) (*store.TestCase, error) {
+	created, err := r.cases.ExecuteApprovedCreate(ctx, action.ID, run.FencingToken)
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "foreign key") {
+		return created, err
+	}
+	var session store.AgentSession
+	if loadErr := r.db.WithContext(ctx).First(&session, run.SessionID).Error; loadErr != nil {
+		return nil, err
+	}
+	var moduleCount int64
+	if countErr := r.db.WithContext(ctx).Model(&store.Module{}).Where("id = ? AND project_id = ?", 0, session.ProjectID).Count(&moduleCount).Error; countErr != nil || moduleCount != 0 {
+		return nil, err
+	}
+	now := time.Now()
+	if insertErr := r.db.WithContext(ctx).Exec(
+		"INSERT INTO modules (id, project_id, parent_id, name, path, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+		0, session.ProjectID, nil, "default", "default", actor.UserID, now, now,
+	).Error; insertErr != nil {
+		return nil, err
+	}
+	return r.cases.ExecuteApprovedCreate(ctx, action.ID, run.FencingToken)
+}
+
+func (r *Runner) appendResumedResult(run *store.AgentRun, action store.PendingAction, result modelgateway.ToolResult, planApproved bool) error {
+	var committed []*store.AgentEvent
+	err := r.db.Transaction(func(tx *gorm.DB) error {
+		committed = nil
+		if err := validateRunForEvent(tx, run); err != nil {
+			return err
+		}
+		runID := run.ID
+		if planApproved {
+			event, err := r.events.Append(tx, service.AppendEventInput{
+				SessionID: run.SessionID, RunID: &runID, Type: "plan.approved",
+				Payload: map[string]any{"action_id": action.ID, "tool_call_id": action.ToolCallID},
+			})
+			if err != nil {
+				return err
+			}
+			committed = append(committed, event)
+		}
+		event, err := r.events.Append(tx, service.AppendEventInput{
+			SessionID: run.SessionID, RunID: &runID, Type: "tool.completed",
+			Payload: toolEventPayload{ToolCallID: action.ToolCallID, ToolName: action.ToolName, Result: result},
+		})
+		if err != nil {
+			return err
+		}
+		committed = append(committed, event)
+		return nil
+	})
+	if err == nil {
+		for _, event := range committed {
+			r.events.PublishCommitted(event)
+		}
+	}
+	return err
+}
