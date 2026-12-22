@@ -1199,6 +1199,57 @@ func TestRunnerApprovedCreateErrorIsNotRetriedAndWritesNoModule(t *testing.T) {
 	}
 }
 
+func TestRunnerDoesNotDuplicateCaseDesignerCommittedResultEvents(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{{Events: []modelgateway.StreamEvent{{Type: modelgateway.StreamToolCall, ToolCall: &modelgateway.ToolCall{ID: "plan-call", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`)}}}}})
+	run := f.newRun(t, "生成计划", false)
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	action := f.pendingByCall(t, run.ID, "plan-call")
+	f.approve(t, &action)
+	now := time.Now()
+	if err := f.db.Model(&store.PendingAction{}).Where("id = ?", action.ID).Updates(map[string]any{"status": "executed", "completed_at": &now}).Error; err != nil {
+		t.Fatal(err)
+	}
+	*run = f.currentRun(t, run.ID)
+	result := modelgateway.ToolResult{ToolCallID: "plan-call", Content: `{"plan":"approved"}`}
+	if err := f.db.Transaction(func(tx *gorm.DB) error {
+		if _, err := f.events.Append(tx, service.AppendEventInput{SessionID: run.SessionID, RunID: &run.ID, Type: "plan.approved", Payload: map[string]any{"action_id": action.ID, "tool_call_id": "plan-call"}}); err != nil {
+			return err
+		}
+		_, err := f.events.Append(tx, service.AppendEventInput{SessionID: run.SessionID, RunID: &run.ID, Type: "tool.completed", Payload: toolEventPayload{ToolCallID: "plan-call", ToolName: "propose_plan", ActionID: action.ID, Result: result}})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.runner.appendResumedResult(run, action, result, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, eventType := range []string{"plan.approved", "tool.completed"} {
+		var count int64
+		if err := f.db.Model(&store.AgentEvent{}).Where("run_id = ? AND type = ?", run.ID, eventType).Count(&count).Error; err != nil {
+			t.Fatal(err)
+		}
+		if count != 1 {
+			t.Fatalf("%s 事件数=%d, want 1", eventType, count)
+		}
+	}
+}
+
+func TestRunnerPublicConstructorInjectsProductionDependencies(t *testing.T) {
+	f := newHarnessFixture(t, nil)
+	runner, err := NewRunner(RunnerConfig{
+		DB: f.db, Gateways: f.gateways, Identities: f.runner.identities, Tools: f.runner.tools,
+		Actions: f.actions, Cases: f.executor, Events: f.events, Runs: f.runs,
+	})
+	if err != nil {
+		t.Fatalf("NewRunner() error = %v", err)
+	}
+	if runner.db != f.db || runner.tools != f.runner.tools || runner.cases != f.executor || runner.cancels == nil {
+		t.Fatalf("公开构造函数未完整注入依赖: %+v", runner)
+	}
+}
+
 func TestRunnerStaleJointCheckHasZeroBusinessWrites(t *testing.T) {
 	f := newHarnessFixture(t, []modelgateway.Script{harnessToolScript(modelgateway.ToolCall{
 		ID: "stale-create", Name: "create_case", Arguments: json.RawMessage(`{"title":"stale","project_id":"1"}`),

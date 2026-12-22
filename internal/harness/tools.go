@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
 
@@ -28,10 +29,22 @@ type IdentityResolver interface {
 	Resolve(context.Context, service.PrincipalRef) (*service.Identity, error)
 }
 
+type CaseContextTools interface {
+	ReadPRD(context.Context, *service.Identity, int64) (any, error)
+	ReadFigmaContext(context.Context, *service.Identity, int64) (any, error)
+	SearchKnowledge(context.Context, *service.Identity, int64, int64, string) (string, error)
+}
+
+type ToolRegistryOptions struct {
+	Identities IdentityResolver
+	Context    CaseContextTools
+}
+
 type ToolRegistry struct {
 	definitions map[string]mcp.ToolDefinition
 	policies    map[string]service.ToolPolicy
 	identities  IdentityResolver
+	context     CaseContextTools
 }
 
 var agentToolPolicies = map[string]service.ToolPolicy{
@@ -78,6 +91,16 @@ func NewToolRegistry(catalog []mcp.ToolDefinition) (*ToolRegistry, error) {
 			return nil, fmt.Errorf("%w: 缺少 Agent 工具 %s", service.ErrInvalidArgument, name)
 		}
 	}
+	return registry, nil
+}
+
+func NewToolRegistryWithOptions(catalog []mcp.ToolDefinition, options ToolRegistryOptions) (*ToolRegistry, error) {
+	registry, err := NewToolRegistry(catalog)
+	if err != nil {
+		return nil, err
+	}
+	registry.identities = options.Identities
+	registry.context = options.Context
 	return registry, nil
 }
 
@@ -180,9 +203,32 @@ func (r *ToolRegistry) Execute(ctx context.Context, call CallContext, input mode
 	if err := json.Unmarshal(canonical, &args); err != nil {
 		return toolFailure(input.ID, fmt.Errorf("%w: 解码工具参数", service.ErrInvalidArgument))
 	}
-	result, err := definition.Run(mcp.WithExecutionContext(ctx, mcp.ExecutionContext{
-		SessionID: call.SessionID, RunID: call.RunID, DryRun: call.DryRun,
-	}), actor, args)
+	var result any
+	if r.context != nil {
+		switch input.Name {
+		case "read_prd":
+			result, err = r.context.ReadPRD(ctx, actor, call.SessionID)
+		case "figma_context":
+			result, err = r.context.ReadFigmaContext(ctx, actor, call.SessionID)
+		case "search_knowledge":
+			var projectID int64
+			projectID, err = toolProjectID(args["project_id"])
+			if err == nil {
+				query, _ := args["q"].(string)
+				if query == "" {
+					query, _ = args["query"].(string)
+				}
+				var text string
+				text, err = r.context.SearchKnowledge(ctx, actor, call.SessionID, projectID, query)
+				result = map[string]any{"project_id": strconv.FormatInt(projectID, 10), "query": query, "results": text}
+			}
+		}
+	}
+	if r.context == nil || (input.Name != "read_prd" && input.Name != "figma_context" && input.Name != "search_knowledge") {
+		result, err = definition.Run(mcp.WithExecutionContext(ctx, mcp.ExecutionContext{
+			SessionID: call.SessionID, RunID: call.RunID, DryRun: call.DryRun,
+		}), actor, args)
+	}
 	if err != nil {
 		return toolFailure(input.ID, err)
 	}
@@ -193,6 +239,25 @@ func (r *ToolRegistry) Execute(ctx context.Context, call CallContext, input mode
 	return ToolResult{
 		ToolCallID: input.ID, Content: string(content), Simulated: call.DryRun && definition.Action != service.ScopeRead,
 	}, nil
+}
+
+func toolProjectID(value any) (int64, error) {
+	var text string
+	switch typed := value.(type) {
+	case string:
+		text = typed
+	case json.Number:
+		text = typed.String()
+	case float64:
+		text = strconv.FormatInt(int64(typed), 10)
+	default:
+		return 0, fmt.Errorf("%w: project_id 非法", service.ErrInvalidArgument)
+	}
+	id, err := strconv.ParseInt(text, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, fmt.Errorf("%w: project_id 非法", service.ErrInvalidArgument)
+	}
+	return id, nil
 }
 
 func CanonicalArguments(raw json.RawMessage) (json.RawMessage, string, error) {

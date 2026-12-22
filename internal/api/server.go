@@ -18,6 +18,12 @@ type Server struct {
 	Plans        *service.PlanService
 	Generations  *service.GenerationService
 	AgentEvents  *service.AgentEventService
+	Agents       *service.AgentService
+	Sessions     *service.AgentSessionService
+	Runs         *service.AgentRunService
+	Actions      *service.PendingActionService
+	Files        *service.SessionFileService
+	CaseDesigner *service.CaseDesignerService
 	Attachments  *service.AttachmentService
 	DefectDrafts *service.DefectDraftService
 	Defects      *service.DefectService

@@ -1,6 +1,6 @@
 // 项目服务：项目 CRUD 与设置。身份权限制（MR-12）：项目成员制退役，
 // 项目管理（建/改/删项目、设置）= 全局管理员专属；项目业务数据对全部登录用户可见
-//（read 走身份门收窄），业务数据写/删走各域 authorizeProjectResource（见 authz.go）。
+// （read 走身份门收窄），业务数据写/删走各域 authorizeProjectResource（见 authz.go）。
 package service
 
 import (
@@ -223,6 +223,10 @@ func (s *ProjectService) GetProject(id *Identity, projectID int64) (*store.Proje
 // nil=未提供不改 / clear=true 清空（落 NULL，出向跳过+入向忽略）/ 传值须正整数（400）。
 // impactEnds 非 nil 即替换（nil=未提供不改）。
 func (s *ProjectService) UpdateProject(id *Identity, projectID int64, name, description, code *string, impactEnds []string, feishuChatID *string, feishuChatIDClear bool, gitlabProjectID *int64, gitlabProjectIDClear bool) (*store.Project, error) {
+	return s.UpdateProjectWithDesigner(id, projectID, name, description, code, impactEnds, feishuChatID, feishuChatIDClear, gitlabProjectID, gitlabProjectIDClear, nil)
+}
+
+func (s *ProjectService) UpdateProjectWithDesigner(id *Identity, projectID int64, name, description, code *string, impactEnds []string, feishuChatID *string, feishuChatIDClear bool, gitlabProjectID *int64, gitlabProjectIDClear bool, caseDesignerEnabled *bool) (*store.Project, error) {
 	if err := s.authorizeProject(id, projectID, ScopeWrite); err != nil {
 		return nil, err
 	}
@@ -269,6 +273,9 @@ func (s *ProjectService) UpdateProject(id *Identity, projectID int64, name, desc
 	if gitlabProjectIDClear {
 		updates["gitlab_project_id"] = nil // 清空：落 NULL（解除 GitLab 映射）
 	}
+	if caseDesignerEnabled != nil {
+		updates["case_designer_enabled"] = *caseDesignerEnabled
+	}
 	if len(updates) > 0 {
 		updates["updated_at"] = time.Now()
 		if err := s.db.Model(&store.Project{}).Where("id = ?", projectID).Updates(updates).Error; err != nil {
@@ -279,6 +286,14 @@ func (s *ProjectService) UpdateProject(id *Identity, projectID int64, name, desc
 		}
 	}
 	return s.projectByID(projectID)
+}
+
+func (s *ProjectService) CaseDesignerEnabled(projectID int64) (bool, error) {
+	var enabled bool
+	if err := s.db.Table("projects").Where("id = ?", projectID).Select("case_designer_enabled").Scan(&enabled).Error; err != nil {
+		return false, err
+	}
+	return enabled, nil
 }
 
 // projectByID 读项目（权限已由 authorizeProject 判定过）。

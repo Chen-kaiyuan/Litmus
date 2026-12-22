@@ -37,6 +37,29 @@ type CaseExecutor interface {
 	ExecuteApprovedCreate(ctx context.Context, actionID int64, fencing int64) (*store.TestCase, error)
 }
 
+type RunnerConfig struct {
+	DB         *gorm.DB
+	Gateways   GatewayResolver
+	Identities IdentityResolver
+	Tools      *ToolRegistry
+	Actions    *service.PendingActionService
+	Cases      CaseExecutor
+	Events     *service.AgentEventService
+	Runs       *service.AgentRunService
+}
+
+func NewRunner(config RunnerConfig) (*Runner, error) {
+	if config.DB == nil || config.Gateways == nil || config.Identities == nil || config.Tools == nil ||
+		config.Actions == nil || config.Cases == nil || config.Events == nil || config.Runs == nil {
+		return nil, fmt.Errorf("%w: Runner 依赖未完整装配", service.ErrInvalidArgument)
+	}
+	return &Runner{
+		db: config.DB, gateways: config.Gateways, identities: config.Identities, tools: config.Tools,
+		actions: config.Actions, cases: config.Cases, events: config.Events, runs: config.Runs,
+		cancels: make(map[int64]context.CancelFunc),
+	}, nil
+}
+
 type Runner struct {
 	db         *gorm.DB
 	gateways   GatewayResolver
@@ -222,6 +245,15 @@ func (r *Runner) execute(ctx context.Context, runID, resumeActionID int64, allow
 	}
 	actor, err := r.identities.Resolve(ctx, principal)
 	if err != nil {
+		if resumeActionID > 0 {
+			if closer, ok := r.cases.(interface {
+				FailExecutionAuthorization(int64, int64, error) error
+			}); ok {
+				if closeErr := closer.FailExecutionAuthorization(resumeActionID, run.FencingToken, err); closeErr != nil && !errors.Is(closeErr, service.ErrConflict) && !errors.Is(closeErr, err) {
+					return closeErr
+				}
+			}
+		}
 		return r.finishClaimedError(run, err, "identity_unavailable")
 	}
 
@@ -514,7 +546,8 @@ func (r *Runner) scan(ctx context.Context, recovering bool) error {
 		return err
 	}
 	for _, actionID := range approved {
-		if err := r.resumeDecided(actionID, true); err != nil && !errors.Is(err, service.ErrConflict) && !errors.Is(err, context.Canceled) {
+		if err := r.resumeDecided(actionID, true); err != nil && !errors.Is(err, service.ErrConflict) && !errors.Is(err, context.Canceled) &&
+			!errors.Is(err, service.ErrUnauthenticated) && !errors.Is(err, service.ErrForbidden) {
 			return err
 		}
 	}

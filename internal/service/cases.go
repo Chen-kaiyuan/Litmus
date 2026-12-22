@@ -109,30 +109,13 @@ func (s *CaseService) CreateCase(id *Identity, projectID int64, in CaseInput) (*
 		return nil, err
 	}
 	steps := normalizeSteps(in.Steps)
+	in.Steps = steps
 	var created store.TestCase
 	for attempt := 0; ; attempt++ {
 		err := s.db.Transaction(func(tx *gorm.DB) error {
-			caseNo, err := nextCaseNo(tx, projectID, project.Code)
-			if err != nil {
-				return err
-			}
-			c := store.TestCase{
-				ProjectID: projectID, ModuleID: in.ModuleID, CaseNo: caseNo,
-				Title: in.Title, Precondition: in.Precondition, Priority: in.Priority,
-				Tags: store.TagList(in.Tags), Requirement: in.Requirement, Steps: store.StepList(steps),
-				Version: 1, CreatedBy: id.UserID,
-			}
-			if err := tx.Create(&c).Error; err != nil {
-				if isDuplicateError(err) {
-					return errCaseNoTaken // 项目表唯一索引即 (project_id, case_no)
-				}
-				return fmt.Errorf("创建用例: %w", err)
-			}
-			if err := insertVersionSnapshot(tx, c.ID, 1, store.SnapshotOf(&c), id.UserID); err != nil {
-				return err
-			}
-			created = c
-			return nil
+			var err error
+			created, err = createCaseInTx(tx, id, &project, in, nil)
+			return err
 		})
 		if errors.Is(err, errCaseNoTaken) && attempt < 2 {
 			continue // 并发建用例撞号：重读最大序号换号重试
@@ -145,6 +128,36 @@ func (s *CaseService) CreateCase(id *Identity, projectID int64, in CaseInput) (*
 		}
 		return &created, nil
 	}
+}
+
+func createCaseInTx(tx *gorm.DB, id *Identity, project *store.Project, in CaseInput, provenance *CaseProvenance) (store.TestCase, error) {
+	caseNo, err := nextCaseNo(tx, project.ID, project.Code)
+	if err != nil {
+		return store.TestCase{}, err
+	}
+	c := store.TestCase{
+		ProjectID: project.ID, ModuleID: in.ModuleID, CaseNo: caseNo,
+		Title: in.Title, Precondition: in.Precondition, Priority: in.Priority,
+		Tags: store.TagList(in.Tags), Requirement: in.Requirement, Steps: store.StepList(in.Steps),
+		Version: 1, CreatedBy: id.UserID,
+	}
+	if provenance != nil {
+		source := "case_designer"
+		c.Source = &source
+		c.AgentSessionID = &provenance.SessionID
+		c.AgentRunID = &provenance.RunID
+		c.OriginPendingActionID = &provenance.PendingActionID
+	}
+	if err := tx.Create(&c).Error; err != nil {
+		if isDuplicateError(err) {
+			return store.TestCase{}, errCaseNoTaken
+		}
+		return store.TestCase{}, fmt.Errorf("创建用例: %w", err)
+	}
+	if err := insertVersionSnapshot(tx, c.ID, 1, store.SnapshotOf(&c), id.UserID); err != nil {
+		return store.TestCase{}, err
+	}
+	return c, nil
 }
 
 // ListCases 用例列表：module_id / keyword（标题模糊）/ priority 过滤 + limit/offset 分页。

@@ -877,6 +877,42 @@ func TestToolRegistrySessionRequiredForProjectBoundTools(t *testing.T) {
 	}
 }
 
+type publicContextToolsStub struct{}
+
+func (publicContextToolsStub) ReadPRD(context.Context, *service.Identity, int64) (any, error) {
+	return map[string]any{"content": "persisted-prd"}, nil
+}
+func (publicContextToolsStub) ReadFigmaContext(context.Context, *service.Identity, int64) (any, error) {
+	return map[string]any{"content": "persisted-figma"}, nil
+}
+func (publicContextToolsStub) SearchKnowledge(context.Context, *service.Identity, int64, int64, string) (string, error) {
+	return "knowledge-hit", nil
+}
+
+func TestToolRegistryPublicOptionsUsePersistedContextTools(t *testing.T) {
+	registry, err := NewToolRegistryWithOptions(testMCPDefinitions(), ToolRegistryOptions{
+		Identities: &fakeIdentityResolver{identities: []*service.Identity{testActor()}},
+		Context:    publicContextToolsStub{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name, tool, args, want string
+	}{
+		{name: "prd", tool: "read_prd", args: `{}`, want: "persisted-prd"},
+		{name: "figma", tool: "figma_context", args: `{}`, want: "persisted-figma"},
+		{name: "knowledge", tool: "search_knowledge", args: `{"project_id":"1","q":"登录"}`, want: "knowledge-hit"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			result, err := executeTestTool(registry, test.tool, false, test.args)
+			if err != nil || result.IsError || !strings.Contains(result.Content, test.want) {
+				t.Fatalf("result=%+v err=%v, want persisted content %q", result, err, test.want)
+			}
+		})
+	}
+}
+
 func TestToolRegistrySessionRejectsCrossProjectData(t *testing.T) {
 	f := newToolIntegrationFixture(t)
 	session := f.newAgentSession(t,

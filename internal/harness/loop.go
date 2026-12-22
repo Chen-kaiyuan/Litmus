@@ -35,6 +35,7 @@ type assistantEventPayload struct {
 type toolEventPayload struct {
 	ToolCallID string                  `json:"tool_call_id"`
 	ToolName   string                  `json:"tool_name"`
+	ActionID   int64                   `json:"action_id,omitempty"`
 	Result     modelgateway.ToolResult `json:"result"`
 }
 
@@ -232,6 +233,13 @@ func (s *loopState) reconcileLatestToolCalls(ctx context.Context) (bool, error) 
 				return false, err
 			}
 		case "executed":
+			exists, err := caseDesignerEventExists(s.runner.db, s.run.ID, action.ID, "tool.completed")
+			if err != nil {
+				return false, err
+			}
+			if exists {
+				continue
+			}
 			result, err := s.rebuildExecutedResult(*action, providerCallID)
 			if err != nil {
 				return false, err
@@ -745,6 +753,25 @@ func (r *Runner) resumeApproved(ctx context.Context, run *store.AgentRun, actor 
 	return false, nil
 }
 
+func caseDesignerEventExists(tx *gorm.DB, runID, actionID int64, eventType string) (bool, error) {
+	var events []store.AgentEvent
+	if err := tx.Select("payload_json").Where("run_id = ? AND type = ?", runID, eventType).Find(&events).Error; err != nil {
+		return false, err
+	}
+	for _, event := range events {
+		var payload struct {
+			ActionID int64 `json:"action_id"`
+		}
+		if err := json.Unmarshal([]byte(event.PayloadJSON), &payload); err != nil {
+			return false, err
+		}
+		if payload.ActionID == actionID {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (r *Runner) appendResumedResult(run *store.AgentRun, action store.PendingAction, result modelgateway.ToolResult, planApproved bool) error {
 	var committed []*store.AgentEvent
 	err := r.db.Transaction(func(tx *gorm.DB) error {
@@ -754,6 +781,13 @@ func (r *Runner) appendResumedResult(run *store.AgentRun, action store.PendingAc
 		}
 		runID := run.ID
 		if planApproved {
+			exists, err := caseDesignerEventExists(tx, run.ID, action.ID, "plan.approved")
+			if err != nil {
+				return err
+			}
+			if exists {
+				return nil
+			}
 			event, err := r.events.Append(tx, service.AppendEventInput{
 				SessionID: run.SessionID, RunID: &runID, Type: "plan.approved",
 				Payload: map[string]any{"action_id": action.ID, "tool_call_id": result.ToolCallID},
@@ -762,6 +796,13 @@ func (r *Runner) appendResumedResult(run *store.AgentRun, action store.PendingAc
 				return err
 			}
 			committed = append(committed, event)
+		}
+		exists, err := caseDesignerEventExists(tx, run.ID, action.ID, "tool.completed")
+		if err != nil {
+			return err
+		}
+		if exists {
+			return nil
 		}
 		event, err := r.events.Append(tx, service.AppendEventInput{
 			SessionID: run.SessionID, RunID: &runID, Type: "tool.completed",
