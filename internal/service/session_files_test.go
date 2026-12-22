@@ -626,6 +626,213 @@ func TestSessionFileExplicitSavePointRollbackCleansOnlyScopedFiles(t *testing.T)
 	}
 }
 
+func TestSessionFileSavePointUnquotedIdentifierIsCaseInsensitive(t *testing.T) {
+	f := newSessionFileTestFixture(t, false)
+	before := sessionFileTestReadState(t, f)
+	var outerID int64
+	err := f.db.Transaction(func(tx *gorm.DB) error {
+		outer := f.input("outer-case.txt", []byte("outer survives case-insensitive rollback"))
+		outer.RunID = &f.run.ID
+		created, err := f.svc.saveArtifact(tx, f.actor, f.session.ID, outer)
+		if err != nil {
+			return err
+		}
+		outerID = created.ID
+		if err := tx.SavePoint("MixedCase").Error; err != nil {
+			return err
+		}
+		inner := f.input("inner-case.json", []byte(`{"inner":true}`))
+		inner.RunID = &f.run.ID
+		if _, err := f.svc.saveContextSnapshot(tx, f.actor, f.session.ID, inner); err != nil {
+			return err
+		}
+		// SQLite/Postgres 的未加引号标识符不按 Go 字符串大小写敏感匹配。
+		if err := tx.RollbackTo("mixedcase").Error; err != nil {
+			return err
+		}
+		if got := sessionFileTestDiskCount(t, f.root); got != before.disk+1 {
+			t.Fatalf("大小写 RollbackTo 后只能保留 outer: got=%d want=%d", got, before.disk+1)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := sessionFileTestReadState(t, f)
+	if after.disk != before.disk+1 || after.metadata != before.metadata+1 || after.events != before.events+1 || after.lastSeq != before.lastSeq+1 {
+		t.Fatalf("大小写回滚后 outer 应完整提交: before=%+v after=%+v", before, after)
+	}
+	opened, file, err := f.svc.Open(f.actor, outerID)
+	if err != nil {
+		t.Fatalf("outer 提交后必须可 Open: %v", err)
+	}
+	if opened.FileName != "outer-case.txt" {
+		t.Fatalf("Open 文件=%q, want outer-case.txt", opened.FileName)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSessionFileUnknownSavePointFailureKeepsOuterFile(t *testing.T) {
+	f := newSessionFileTestFixture(t, false)
+	before := sessionFileTestReadState(t, f)
+	var outerID int64
+	err := f.db.Transaction(func(tx *gorm.DB) error {
+		in := f.input("unknown-savepoint.txt", []byte("unknown rollback must not delete this"))
+		in.RunID = &f.run.ID
+		created, err := f.svc.saveArtifact(tx, f.actor, f.session.ID, in)
+		if err != nil {
+			return err
+		}
+		outerID = created.ID
+		if err := tx.Exec("ROLLBACK TO SAVEPOINT never_created").Error; err == nil {
+			t.Fatal("数据库必须拒绝未知 SavePoint")
+		}
+		if got := sessionFileTestDiskCount(t, f.root); got != before.disk+1 {
+			t.Fatalf("未知 SavePoint SQL 失败不得清理文件: got=%d want=%d", got, before.disk+1)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := sessionFileTestReadState(t, f)
+	if after.disk != before.disk+1 || after.metadata != before.metadata+1 || after.events != before.events+1 {
+		t.Fatalf("未知 SavePoint 失败后 outer 应正常提交: before=%+v after=%+v", before, after)
+	}
+	_, file, err := f.svc.Open(f.actor, outerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSessionFileReleaseSavePointRefreshesDuplicateBoundary(t *testing.T) {
+	for _, statements := range []struct {
+		name     string
+		release  string
+		rollback string
+	}{
+		{"带 SAVEPOINT 关键字", "RELEASE SAVEPOINT duplicate", ""},
+		{"省略 SAVEPOINT 且大小写混合", "release DUPLICATE", "rollback to duplicate"},
+	} {
+		t.Run(statements.name, func(t *testing.T) {
+			f := newSessionFileTestFixture(t, false)
+			before := sessionFileTestReadState(t, f)
+			var outerID, survivorID int64
+			err := f.db.Transaction(func(tx *gorm.DB) error {
+				artifact := func(name, content string) (*store.AgentSessionFile, error) {
+					in := f.input(name, []byte(content))
+					in.RunID = &f.run.ID
+					return f.svc.saveArtifact(tx, f.actor, f.session.ID, in)
+				}
+				outer, err := artifact("release-outer.txt", "outer survives")
+				if err != nil {
+					return err
+				}
+				outerID = outer.ID
+				if err := tx.SavePoint("duplicate").Error; err != nil {
+					return err
+				}
+				if _, err := artifact("release-a.txt", "A must roll back"); err != nil {
+					return err
+				}
+				if err := tx.SavePoint("duplicate").Error; err != nil {
+					return err
+				}
+				if _, err := artifact("release-b.txt", "B must roll back"); err != nil {
+					return err
+				}
+				// RELEASE 最近同名 SavePoint 不回滚数据，但之后回滚会命中较早的 duplicate。
+				if err := tx.Exec(statements.release).Error; err != nil {
+					return err
+				}
+				if _, err := artifact("release-c.txt", "C must roll back"); err != nil {
+					return err
+				}
+				if statements.rollback == "" {
+					if err := tx.RollbackTo("duplicate").Error; err != nil {
+						return err
+					}
+				} else if err := tx.Exec(statements.rollback).Error; err != nil {
+					return err
+				}
+				if got := sessionFileTestDiskCount(t, f.root); got != before.disk+1 {
+					t.Fatalf("RELEASE 后回滚到较早同名 SavePoint，A/B/C 都应清理: got=%d want=%d", got, before.disk+1)
+				}
+				survivor, err := artifact("release-survivor.txt", "saved after rollback")
+				if err == nil {
+					survivorID = survivor.ID
+				}
+				return err
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			after := sessionFileTestReadState(t, f)
+			if after.disk != before.disk+2 || after.metadata != before.metadata+2 || after.events != before.events+2 || after.lastSeq != before.lastSeq+2 {
+				t.Fatalf("RELEASE/回滚后只应提交 outer 和 survivor: before=%+v after=%+v", before, after)
+			}
+			for _, id := range []int64{outerID, survivorID} {
+				_, file, err := f.svc.Open(f.actor, id)
+				if err != nil {
+					t.Fatalf("提交文件 %d 必须可 Open: %v", id, err)
+				}
+				if err := file.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, name := range []string{"release-a.txt", "release-b.txt", "release-c.txt"} {
+				var count int64
+				if err := f.db.Model(&store.AgentSessionFile{}).Where("file_name = ?", name).Count(&count).Error; err != nil {
+					t.Fatal(err)
+				}
+				if count != 0 {
+					t.Fatalf("回滚文件 %s 不应有元数据", name)
+				}
+			}
+		})
+	}
+}
+
+func TestSessionFileSavePointSQLSyntax(t *testing.T) {
+	tests := []struct {
+		name     string
+		query    string
+		dialect  string
+		wantName string
+		wantKind sessionFileSavePointOperationKind
+	}{
+		{"SQLite 未加引号 ASCII 折叠", "SAVEPOINT MixedCase;", "sqlite", "mixedcase", sessionFileSavePointCreate},
+		{"SQLite 双引号仍按 ASCII 折叠", `SAVEPOINT "MixedCase"`, "sqlite", "mixedcase", sessionFileSavePointCreate},
+		{"SQLite 双引号转义", `SAVEPOINT "a""b"`, "sqlite", `a"b`, sessionFileSavePointCreate},
+		{"Postgres 未加引号折叠", "savepoint MixedCase", "postgres", "mixedcase", sessionFileSavePointCreate},
+		{"Postgres 双引号保留大小写", `SAVEPOINT "MixedCase"`, "postgres", "MixedCase", sessionFileSavePointCreate},
+		{"Postgres 回滚省略 SAVEPOINT", "ROLLBACK TO mixedcase", "postgres", "mixedcase", sessionFileSavePointRollback},
+		{"SQLite 回滚带 TRANSACTION", "rollback transaction to savepoint MixedCase", "sqlite", "mixedcase", sessionFileSavePointRollback},
+		{"Postgres 回滚带 WORK", "ROLLBACK WORK TO SAVEPOINT mixedcase", "postgres", "mixedcase", sessionFileSavePointRollback},
+		{"RELEASE 省略 SAVEPOINT", "release duplicate", "sqlite", "duplicate", sessionFileSavePointRelease},
+		{"RELEASE 大小写混合和分号", "ReLeAsE SaVePoInT DUPLICATE;", "sqlite", "duplicate", sessionFileSavePointRelease},
+		{"Postgres RELEASE quoted 保留大小写", `RELEASE SAVEPOINT "Duplicate"`, "postgres", "Duplicate", sessionFileSavePointRelease},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			name, kind, ok := parseSessionFileSavePointOperation(tt.query, tt.dialect)
+			if !ok || name != tt.wantName || kind != tt.wantKind {
+				t.Fatalf("parse(%q, %q)=(%q, %v, %v), want (%q, %v, true)", tt.query, tt.dialect, name, kind, ok, tt.wantName, tt.wantKind)
+			}
+		})
+	}
+	for _, query := range []string{"ROLLBACK", "RELEASE SAVEPOINT", "SAVEPOINT", "SAVEPOINT one; SAVEPOINT two", `SAVEPOINT "unterminated`} {
+		if name, kind, ok := parseSessionFileSavePointOperation(query, "sqlite"); ok {
+			t.Fatalf("非法或非 SavePoint SQL %q 被识别为 name=%q kind=%v", query, name, kind)
+		}
+	}
+}
+
 func TestSessionFileSavePointBeforeFirstFileRollback(t *testing.T) {
 	helpers := []struct {
 		name string

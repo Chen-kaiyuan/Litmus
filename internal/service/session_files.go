@@ -74,6 +74,7 @@ type sessionFileTxConn struct {
 	gorm.ConnPool
 	committer gorm.TxCommitter
 	tx        gorm.Tx
+	dialect   string
 
 	mu                 sync.Mutex
 	pending            []sessionFilePendingPath
@@ -82,8 +83,8 @@ type sessionFileTxConn struct {
 	finished           bool
 }
 
-func newSessionFileTxConn(pool gorm.ConnPool, committer gorm.TxCommitter) *sessionFileTxConn {
-	conn := &sessionFileTxConn{ConnPool: pool, committer: committer}
+func newSessionFileTxConn(pool gorm.ConnPool, committer gorm.TxCommitter, dialect string) *sessionFileTxConn {
+	conn := &sessionFileTxConn{ConnPool: pool, committer: committer, dialect: dialect}
 	conn.tx, _ = pool.(gorm.Tx)
 	return conn
 }
@@ -91,6 +92,10 @@ func newSessionFileTxConn(pool gorm.ConnPool, committer gorm.TxCommitter) *sessi
 func trackSessionFileTransaction(tx *gorm.DB) (*sessionFileTxConn, error) {
 	if tx == nil || tx.Statement == nil {
 		return nil, gorm.ErrInvalidTransaction
+	}
+	dialect := ""
+	if tx.Dialector != nil {
+		dialect = tx.Dialector.Name()
 	}
 	switch pool := tx.Statement.ConnPool.(type) {
 	case *sessionFileTxConn:
@@ -102,7 +107,7 @@ func trackSessionFileTransaction(tx *gorm.DB) (*sessionFileTxConn, error) {
 		if conn, ok := pool.Tx.(*sessionFileTxConn); ok {
 			return conn, nil
 		}
-		conn := newSessionFileTxConn(pool.Tx, pool.Tx)
+		conn := newSessionFileTxConn(pool.Tx, pool.Tx, dialect)
 		pool.Tx = conn
 		return conn, nil
 	default:
@@ -110,7 +115,7 @@ func trackSessionFileTransaction(tx *gorm.DB) (*sessionFileTxConn, error) {
 		if !ok || committer == nil {
 			return nil, gorm.ErrInvalidTransaction
 		}
-		conn := newSessionFileTxConn(pool, committer)
+		conn := newSessionFileTxConn(pool, committer, dialect)
 		tx.Statement.ConnPool = conn
 		return conn, nil
 	}
@@ -182,27 +187,165 @@ func (c *sessionFileTxConn) Rollback() error {
 	return c.finishLocked(false, err)
 }
 
-func sessionFileSavePointOperation(query string) (name string, rollback, ok bool) {
-	fields := strings.Fields(query)
-	if len(fields) == 2 && strings.EqualFold(fields[0], "SAVEPOINT") {
-		return strings.TrimSuffix(fields[1], ";"), false, true
+type sessionFileSavePointOperationKind uint8
+
+const (
+	sessionFileSavePointCreate sessionFileSavePointOperationKind = iota + 1
+	sessionFileSavePointRollback
+	sessionFileSavePointRelease
+)
+
+type sessionFileSQLToken struct {
+	text   string
+	quoted bool
+}
+
+func sessionFileSQLSpace(char byte) bool {
+	switch char {
+	case ' ', '\t', '\n', '\r', '\f', '\v':
+		return true
+	default:
+		return false
 	}
-	if len(fields) == 4 && strings.EqualFold(fields[0], "ROLLBACK") &&
-		strings.EqualFold(fields[1], "TO") && strings.EqualFold(fields[2], "SAVEPOINT") {
-		return strings.TrimSuffix(fields[3], ";"), true, true
+}
+
+// lexSessionFileSQL 只解析 SavePoint 语句需要的 token，不执行或改写 SQL。
+// 支持 SQLite/Postgres 双引号及 SQLite 的其他引号形式，并保留 quoted 语义。
+func lexSessionFileSQL(query string) ([]sessionFileSQLToken, bool) {
+	var tokens []sessionFileSQLToken
+	for i := 0; i < len(query); {
+		for i < len(query) && sessionFileSQLSpace(query[i]) {
+			i++
+		}
+		if i == len(query) {
+			break
+		}
+		if query[i] == ';' {
+			i++
+			for i < len(query) && sessionFileSQLSpace(query[i]) {
+				i++
+			}
+			if i != len(query) {
+				return nil, false
+			}
+			break
+		}
+		if strings.ContainsRune("\"'`[", rune(query[i])) {
+			open := query[i]
+			close := open
+			if open == '[' {
+				close = ']'
+			}
+			i++
+			var name strings.Builder
+			closed := false
+			for i < len(query) {
+				if query[i] != close {
+					name.WriteByte(query[i])
+					i++
+					continue
+				}
+				if open != '[' && i+1 < len(query) && query[i+1] == close {
+					name.WriteByte(close)
+					i += 2
+					continue
+				}
+				i++
+				closed = true
+				break
+			}
+			if !closed || i < len(query) && !sessionFileSQLSpace(query[i]) && query[i] != ';' {
+				return nil, false
+			}
+			tokens = append(tokens, sessionFileSQLToken{text: name.String(), quoted: true})
+			continue
+		}
+		start := i
+		for i < len(query) && !sessionFileSQLSpace(query[i]) && query[i] != ';' {
+			if strings.ContainsRune("\"'`[]", rune(query[i])) {
+				return nil, false
+			}
+			i++
+		}
+		tokens = append(tokens, sessionFileSQLToken{text: query[start:i]})
 	}
-	return "", false, false
+	return tokens, true
+}
+
+func sessionFileSQLKeyword(token sessionFileSQLToken, keyword string) bool {
+	return !token.quoted && strings.EqualFold(token.text, keyword)
+}
+
+func sessionFileCanonicalSavePointName(name string, quoted bool, dialect string) string {
+	if quoted && dialect != "sqlite" {
+		return name
+	}
+	// SQLite sqlite3StrICmp 与未加引号标识符至少按 ASCII 大小写不敏感匹配。
+	bytes := []byte(name)
+	for i, char := range bytes {
+		if char >= 'A' && char <= 'Z' {
+			bytes[i] = char + ('a' - 'A')
+		}
+	}
+	return string(bytes)
+}
+
+func parseSessionFileSavePointOperation(query, dialect string) (string, sessionFileSavePointOperationKind, bool) {
+	tokens, ok := lexSessionFileSQL(query)
+	if !ok || len(tokens) == 0 {
+		return "", 0, false
+	}
+	kind := sessionFileSavePointCreate
+	index := 1
+	switch {
+	case sessionFileSQLKeyword(tokens[0], "SAVEPOINT") && len(tokens) == 2:
+	case sessionFileSQLKeyword(tokens[0], "RELEASE") && (len(tokens) == 2 || len(tokens) == 3):
+		kind = sessionFileSavePointRelease
+		if len(tokens) == 2 && sessionFileSQLKeyword(tokens[1], "SAVEPOINT") {
+			return "", 0, false
+		}
+		if len(tokens) == 3 {
+			if !sessionFileSQLKeyword(tokens[1], "SAVEPOINT") {
+				return "", 0, false
+			}
+			index = 2
+		}
+	case sessionFileSQLKeyword(tokens[0], "ROLLBACK"):
+		kind = sessionFileSavePointRollback
+		if index < len(tokens) && (sessionFileSQLKeyword(tokens[index], "WORK") || sessionFileSQLKeyword(tokens[index], "TRANSACTION")) {
+			index++
+		}
+		if index >= len(tokens) || !sessionFileSQLKeyword(tokens[index], "TO") {
+			return "", 0, false
+		}
+		index++
+		if index < len(tokens) && sessionFileSQLKeyword(tokens[index], "SAVEPOINT") {
+			index++
+		}
+		if index != len(tokens)-1 {
+			return "", 0, false
+		}
+	default:
+		return "", 0, false
+	}
+	name := tokens[index]
+	return sessionFileCanonicalSavePointName(name.text, name.quoted, dialect), kind, true
+}
+
+func (c *sessionFileTxConn) findSavePointLocked(name string) int {
+	for i := len(c.savepoints) - 1; i >= 0; i-- {
+		if c.savepoints[i].name == name {
+			return i
+		}
+	}
+	return -1
 }
 
 func (c *sessionFileTxConn) rollbackToSavePointLocked(name string) error {
 	boundary := 0
-	marker := -1
-	for i := len(c.savepoints) - 1; i >= 0; i-- {
-		if c.savepoints[i].name == name {
-			boundary = c.savepoints[i].pendingFrom
-			marker = i
-			break
-		}
+	marker := c.findSavePointLocked(name)
+	if marker >= 0 {
+		boundary = c.savepoints[marker].pendingFrom
 	}
 	failed, cleanupErr := cleanupSessionFilePendingPaths(c.pending[boundary:])
 	retained := append([]sessionFilePendingPath(nil), c.pending[:boundary]...)
@@ -211,7 +354,8 @@ func (c *sessionFileTxConn) rollbackToSavePointLocked(name string) error {
 		// ROLLBACK TO 保留目标 SavePoint，但销毁其后创建的 SavePoint。
 		c.savepoints = c.savepoints[:marker+1]
 	} else {
-		// 未知且成功回滚的 SavePoint 必定早于本 tracker，所有登记文件都在其之后。
+		// 仅在底层 ROLLBACK 成功后才会到这里：名称虽早于 tracker，但已由数据库确认存在。
+		// SQL 失败会在 ExecContext 直接返回，不允许把未知名称当作有效边界清理文件。
 		c.savepoints = []sessionFileSavePoint{{name: name}}
 	}
 	if len(failed) > 0 {
@@ -220,11 +364,22 @@ func (c *sessionFileTxConn) rollbackToSavePointLocked(name string) error {
 	return cleanupErr
 }
 
+func (c *sessionFileTxConn) releaseSavePointLocked(name string) {
+	marker := c.findSavePointLocked(name)
+	if marker >= 0 {
+		// RELEASE 删除最近同名及其后标记，但绝不回滚或回收文件。
+		c.savepoints = c.savepoints[:marker]
+	} else {
+		// 底层 RELEASE 已成功，未跟踪名称只能早于 tracker，其后所有已知标记也一并释放。
+		c.savepoints = nil
+	}
+}
+
 // ExecContext 跟踪 GORM SQLite/Postgres Dialector 发出的 SavePoint SQL。
 // ConnPool 由整个事务共享，因此外层 Session 的 RollbackTo 也不会绕过 tracker。
 func (c *sessionFileTxConn) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	name, rollback, ok := sessionFileSavePointOperation(query)
-	if !ok {
+	name, kind, ok := parseSessionFileSavePointOperation(query, c.dialect)
+	if !ok || len(args) > 0 {
 		return c.ConnPool.ExecContext(ctx, query, args...)
 	}
 	c.mu.Lock()
@@ -233,9 +388,12 @@ func (c *sessionFileTxConn) ExecContext(ctx context.Context, query string, args 
 	if err != nil {
 		return result, err
 	}
-	if rollback {
+	switch kind {
+	case sessionFileSavePointRollback:
 		err = c.rollbackToSavePointLocked(name)
-	} else {
+	case sessionFileSavePointRelease:
+		c.releaseSavePointLocked(name)
+	default:
 		c.savepoints = append(c.savepoints, sessionFileSavePoint{name: name, pendingFrom: len(c.pending)})
 	}
 	return result, err
