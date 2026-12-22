@@ -23,15 +23,20 @@ import (
 )
 
 type harnessGatewayResolver struct {
-	runtime  modelgateway.ResolvedRuntime
-	mu       sync.Mutex
-	snapshots []modelgateway.RuntimeSnapshot
+	runtime    modelgateway.ResolvedRuntime
+	resolveErr error
+	mu         sync.Mutex
+	snapshots  []modelgateway.RuntimeSnapshot
 }
 
 func (r *harnessGatewayResolver) ResolvePinned(snapshot modelgateway.RuntimeSnapshot) (modelgateway.ResolvedRuntime, error) {
 	r.mu.Lock()
 	r.snapshots = append(r.snapshots, snapshot)
+	err := r.resolveErr
 	r.mu.Unlock()
+	if err != nil {
+		return modelgateway.ResolvedRuntime{}, err
+	}
 	resolved := r.runtime
 	resolved.Snapshot = snapshot
 	if resolved.CredentialSHA256 == "" {
@@ -54,6 +59,8 @@ type harnessCaseExecutor struct {
 	planCalls       atomic.Int32
 	createCalls     atomic.Int32
 	beforeCreate    func()
+	afterAssert     func()
+	moduleID        int64
 }
 
 func (e *harnessCaseExecutor) EnsureContextSnapshot(ctx context.Context, sessionID int64, fencing int64) error {
@@ -112,11 +119,15 @@ func (e *harnessCaseExecutor) AssertPlanApproved(ctx context.Context, sessionID 
 	if err := e.db.Model(&store.PendingAction{}).
 		Joins("JOIN agent_runs ON agent_runs.id = pending_actions.run_id").
 		Where("agent_runs.session_id = ? AND pending_actions.tool_name = ? AND pending_actions.status = ?", sessionID, "propose_plan", "executed").
+		Where("pending_actions.completed_at IS NOT NULL AND pending_actions.decided_by IS NOT NULL AND pending_actions.decision_principal_json IS NOT NULL").
 		Count(&count).Error; err != nil {
 		return err
 	}
 	if count == 0 {
 		return fmt.Errorf("%w: 缺少已执行计划", service.ErrConflict)
+	}
+	if e.afterAssert != nil {
+		e.afterAssert()
 	}
 	return nil
 }
@@ -187,25 +198,14 @@ func (e *harnessCaseExecutor) ExecuteApprovedCreate(ctx context.Context, actionI
 			return err
 		}
 		var args struct {
-			ProjectID json.Number `json:"project_id"`
-			Title     string      `json:"title"`
+			Title string `json:"title"`
 		}
-		decoder := json.NewDecoder(strings.NewReader(action.ArgsJSON))
-		decoder.UseNumber()
-		if err := decoder.Decode(&args); err != nil {
+		if err := json.Unmarshal([]byte(action.ArgsJSON), &args); err != nil {
 			return err
-		}
-		projectID := session.ProjectID
-		if args.ProjectID != "" {
-			parsed, err := args.ProjectID.Int64()
-			if err != nil {
-				return err
-			}
-			projectID = parsed
 		}
 		source := "agent"
 		testCase := &store.TestCase{
-			ProjectID: projectID, CaseNo: fmt.Sprintf("AGENT-%d", action.ID), Title: args.Title,
+			ProjectID: session.ProjectID, ModuleID: e.moduleID, CaseNo: fmt.Sprintf("AGENT-%d", action.ID), Title: args.Title,
 			Priority: "P1", Version: 1, Source: &source, AgentSessionID: &session.ID,
 			AgentRunID: &run.ID, OriginPendingActionID: &action.ID, CreatedBy: run.CreatedBy,
 		}
@@ -263,7 +263,14 @@ func newHarnessFixture(t *testing.T, scripts []modelgateway.Script) *harnessFixt
 	if err := db.Create(project).Error; err != nil {
 		t.Fatal(err)
 	}
-	model := &store.AIModel{DisplayName: "Mock", APIFormat: "mock", ModelID: "mock-model", Enabled: true}
+	module := &store.Module{ProjectID: project.ID, Name: "Agent Cases", Path: "Agent Cases", CreatedBy: admin.ID}
+	if err := db.Create(module).Error; err != nil {
+		t.Fatal(err)
+	}
+	model := &store.AIModel{
+		DisplayName: "Mock", APIFormat: "mock", ModelID: "1000", BaseURL: "https://pinned.example.com",
+		Temperature: 0.25, VisionEnabled: true, Enabled: true,
+	}
 	if err := db.Create(model).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -271,10 +278,7 @@ func newHarnessFixture(t *testing.T, scripts []modelgateway.Script) *harnessFixt
 	if err := db.Create(agent).Error; err != nil {
 		t.Fatal(err)
 	}
-	snapshot, err := json.Marshal(modelgateway.RuntimeSnapshot{ModelID: model.ID, APIFormat: "mock", Model: model.ModelID, BaseURL: "https://pinned.example.com"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	snapshot := `{"api_format":"mock","base_url":"https://pinned.example.com","display_name":"Mock","model_id":"1000","temperature":0.25,"vision_enabled":true}`
 	policies := map[string]service.ToolPolicy{
 		"read_prd": service.PolicyAllow, "figma_context": service.PolicyAllow,
 		"search_knowledge": service.PolicyAllow, "list_modules": service.PolicyAllow,
@@ -308,7 +312,7 @@ func newHarnessFixture(t *testing.T, scripts []modelgateway.Script) *harnessFixt
 	registry := newTestRegistry(t, identities)
 	mock := modelgateway.NewMock(scripts)
 	gateways := &harnessGatewayResolver{runtime: modelgateway.ResolvedRuntime{Gateway: mock}}
-	executor := &harnessCaseExecutor{db: db, events: events}
+	executor := &harnessCaseExecutor{db: db, events: events, moduleID: module.ID}
 	runner := &Runner{
 		db: db, gateways: gateways, identities: identities, tools: registry, actions: actions,
 		cases: executor, events: events, runs: runs, cancels: make(map[int64]context.CancelFunc),
@@ -334,15 +338,44 @@ func (f *harnessFixture) newRun(t *testing.T, input string, dryRun bool) *store.
 func (f *harnessFixture) seedExecutedPlan(t *testing.T, runID int64) *store.PendingAction {
 	t.Helper()
 	now := time.Now()
+	principal, err := service.PrincipalRefFromIdentity(f.actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	principalJSON, err := json.Marshal(principal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := json.RawMessage(`{"steps":[]}`)
+	canonical, digest, err := service.CanonicalArguments(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := json.Marshal(service.ApprovalSnapshot{
+		AgentVersionID: f.version.ID, ModelSnapshot: f.version.ModelSnapshot, ToolPolicies: f.version.ToolPolicies,
+		RequesterPrincipal: principal, ProjectID: f.session.ProjectID, ProviderToolCallID: "seeded-plan",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	decisionPrincipal := string(principalJSON)
 	action := &store.PendingAction{
 		RunID: runID, ToolCallID: "seeded-plan", Revision: 1, ToolName: "propose_plan",
-		ArgsJSON: `{"steps":[]}`, ArgsSHA256: strings.Repeat("a", 64), Status: "executed",
-		RequestSnapshotJSON: "{}", CreatedAt: now.Add(-time.Second), CompletedAt: &now,
+		ArgsJSON: string(canonical), ArgsSHA256: digest, Status: "executed",
+		RequestSnapshotJSON: string(snapshot), DecisionPrincipalJSON: &decisionPrincipal, DecidedBy: &f.actor.UserID,
+		CreatedAt: now.Add(-time.Second), DecidedAt: &now, CompletedAt: &now,
 	}
 	if err := f.db.Create(action).Error; err != nil {
 		t.Fatal(err)
 	}
 	return action
+}
+
+func (f *harnessFixture) restartedRunner() *Runner {
+	return &Runner{
+		db: f.db, gateways: f.gateways, identities: f.runner.identities, tools: f.runner.tools,
+		actions: f.actions, cases: f.executor, events: f.events, runs: f.runs, cancels: make(map[int64]context.CancelFunc),
+	}
 }
 
 func (f *harnessFixture) currentRun(t *testing.T, runID int64) store.AgentRun {
@@ -378,6 +411,15 @@ func harnessTextScript(text string) modelgateway.Script {
 
 func harnessToolScript(call modelgateway.ToolCall) modelgateway.Script {
 	return modelgateway.Script{Events: []modelgateway.StreamEvent{{Type: modelgateway.StreamToolCall, ToolCall: &call}}}
+}
+
+func harnessToolsScript(calls ...modelgateway.ToolCall) modelgateway.Script {
+	script := modelgateway.Script{}
+	for i := range calls {
+		call := calls[i]
+		script.Events = append(script.Events, modelgateway.StreamEvent{Type: modelgateway.StreamToolCall, ToolCall: &call})
+	}
+	return script
 }
 
 func harnessCountEvents(t *testing.T, db *gorm.DB, runID int64, eventType string) int64 {
@@ -436,6 +478,48 @@ func (g *harnessBlockingGateway) Stream(ctx context.Context, _ modelgateway.Requ
 	<-ctx.Done()
 	close(g.done)
 	return ctx.Err()
+}
+
+func TestRunnerMapsProductionModelSnapshot(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{harnessTextScript("生产快照")})
+	run := f.newRun(t, "生产快照", false)
+	if run.ModelRuntimeSnapshot != f.version.ModelSnapshot {
+		t.Fatalf("Run 未使用生产版本快照: %q", run.ModelRuntimeSnapshot)
+	}
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.gateways.calls(); got != 1 {
+		t.Fatalf("ResolvePinned 次数=%d, want 1", got)
+	}
+	snapshot := f.gateways.snapshots[0]
+	if snapshot.ModelID != f.version.ModelID || snapshot.Model != "1000" ||
+		snapshot.APIFormat != "mock" || snapshot.BaseURL != "https://pinned.example.com" || snapshot.Temperature != 0.25 {
+		t.Fatalf("生产快照映射错误: %+v, 内部 model ID=%d", snapshot, f.version.ModelID)
+	}
+	requests := f.mock.Requests()
+	if len(requests) != 1 || requests[0].Model != "1000" {
+		t.Fatalf("模型请求未使用外部模型名: %+v", requests)
+	}
+}
+
+func TestRunnerResolvePinnedFailureDoesNotClaim(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{harnessTextScript("不应启动")})
+	f.gateways.resolveErr = errors.New("resolver unavailable")
+	run := f.newRun(t, "Resolver 失败", false)
+	if err := f.runner.Run(context.Background(), run.ID); err == nil {
+		t.Fatal("ResolvePinned 错误被吞掉")
+	}
+	stored := f.currentRun(t, run.ID)
+	if stored.Status != "queued" || stored.LeaseOwner != "" || stored.CredentialSHA256 != "" {
+		t.Fatalf("Resolver 失败后 Run 被 Claim: %+v", stored)
+	}
+	if got := harnessCountEvents(t, f.db, run.ID, "run.started"); got != 0 {
+		t.Fatalf("Resolver 失败后 run.started=%d, want 0", got)
+	}
+	if got := len(f.mock.Requests()); got != 0 {
+		t.Fatalf("Resolver 失败后模型请求数=%d", got)
+	}
 }
 
 func TestRunnerCancelsBlockedStreamAndSingleflight(t *testing.T) {
@@ -509,6 +593,127 @@ func TestRunnerCloseStopsDispatcherAndWaits(t *testing.T) {
 	}
 }
 
+func TestRunnerRecoverStartupRequeuesUnexpiredRunning(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{harnessTextScript("启动恢复")})
+	run := f.newRun(t, "旧进程仍持有租约", false)
+	claimed, err := f.runs.Claim(run.SessionID, "old-owner", time.Now(), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted := f.restartedRunner()
+	if err := restarted.RecoverStartup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	harnessWaitRunStatus(t, f.db, run.ID, "succeeded")
+	stored := f.currentRun(t, run.ID)
+	if stored.FencingToken <= claimed.FencingToken {
+		t.Fatalf("启动恢复未提升 fencing: before=%d after=%d", claimed.FencingToken, stored.FencingToken)
+	}
+	if got := harnessCountEvents(t, f.db, run.ID, "run.requeued"); got != 1 {
+		t.Fatalf("run.requeued=%d, want 1", got)
+	}
+	if got := len(f.mock.Requests()); got != 1 {
+		t.Fatalf("恢复后的模型请求数=%d, want 1", got)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := restarted.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRunnerRecoverStartupPrioritizesApprovedBeforeModel(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{
+		harnessToolScript(modelgateway.ToolCall{ID: "startup-approved", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`)}),
+		harnessTextScript("approved 优先恢复"),
+	})
+	run := f.newRun(t, "approved 启动恢复", false)
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	action := f.pendingByCall(t, run.ID, "startup-approved")
+	f.approve(t, &action)
+	if got := f.currentRun(t, run.ID).Status; got != "running" {
+		t.Fatalf("批准后 Run status=%q", got)
+	}
+	restarted := f.restartedRunner()
+	if err := restarted.RecoverStartup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.executor.planCalls.Load(); got != 1 {
+		t.Fatalf("approved 未优先执行，planCalls=%d", got)
+	}
+	if got := f.pendingByCall(t, run.ID, "startup-approved").Status; got != "executed" {
+		t.Fatalf("approved action status=%q", got)
+	}
+	requests := f.mock.Requests()
+	if len(requests) != 2 || !harnessRequestHasToolResult(requests[1], "startup-approved", "approved") {
+		t.Fatalf("启动恢复未先持久化工具结果: %+v", requests)
+	}
+	if got := f.currentRun(t, run.ID).Status; got != "succeeded" {
+		t.Fatalf("恢复后 Run status=%q", got)
+	}
+}
+
+func TestRunnerRecoverStartupKeepsWaitingWithoutModel(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{
+		harnessToolScript(modelgateway.ToolCall{ID: "startup-waiting", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`)}),
+		harnessTextScript("waiting 恢复完成"),
+	})
+	run := f.newRun(t, "waiting 启动恢复", false)
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	action := f.pendingByCall(t, run.ID, "startup-waiting")
+	restarted := f.restartedRunner()
+	if err := restarted.RecoverStartup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	stored := f.currentRun(t, run.ID)
+	if stored.Status != "waiting_approval" || stored.LeaseOwner != restarted.ownerID() ||
+		stored.LeaseExpiresAt == nil || !stored.LeaseExpiresAt.Equal(*action.ExpiresAt) {
+		t.Fatalf("waiting 启动恢复状态或租约异常: %+v, action expires=%v", stored, action.ExpiresAt)
+	}
+	if got := len(f.mock.Requests()); got != 1 {
+		t.Fatalf("waiting 无工具结果却调用模型，请求数=%d", got)
+	}
+	f.approve(t, &action)
+	if err := restarted.ResumeDecided(action.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.currentRun(t, run.ID).Status; got != "succeeded" {
+		t.Fatalf("恢复批准后 Run status=%q", got)
+	}
+}
+
+func TestRunnerWaitingApprovalOutlivesInitialLeaseWithoutModel(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{
+		harnessToolScript(modelgateway.ToolCall{ID: "long-waiting", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`)}),
+		harnessTextScript("长时间等待后完成"),
+	})
+	run := f.newRun(t, "等待超过初始租约", false)
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	action := f.pendingByCall(t, run.ID, "long-waiting")
+	initialLeaseDeadline := time.Now().Add(runnerLeaseTTL)
+	time.Sleep(time.Until(initialLeaseDeadline.Add(50 * time.Millisecond)))
+	if got := len(f.mock.Requests()); got != 1 {
+		t.Fatalf("等待期间额外模型请求数=%d, want 1", got)
+	}
+	f.approve(t, &action)
+	stored := f.currentRun(t, run.ID)
+	if stored.Status != "running" || stored.LeaseExpiresAt == nil || !stored.LeaseExpiresAt.Equal(*action.ExpiresAt) {
+		t.Fatalf("长时间等待后的审批租约异常: %+v", stored)
+	}
+	if err := f.runner.ResumeDecided(action.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.currentRun(t, run.ID).Status; got != "succeeded" {
+		t.Fatalf("长时间等待恢复后 Run status=%q", got)
+	}
+}
+
 func TestRunnerApprovalExpiryAndTerminalActionNotRecovered(t *testing.T) {
 	f := newHarnessFixture(t, []modelgateway.Script{harnessToolScript(modelgateway.ToolCall{
 		ID: "plan-expire", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`),
@@ -542,8 +747,9 @@ func TestRunnerApprovalExpiryAndTerminalActionNotRecovered(t *testing.T) {
 
 func TestRunnerApprovedCreateCannotEscapeRunActionJointGate(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		disrupt func(*testing.T, *harnessFixture, *store.AgentRun, *store.PendingAction)
+		name        string
+		wantCreated int64
+		disrupt     func(*testing.T, *harnessFixture, *store.AgentRun, *store.PendingAction)
 	}{
 		{name: "取消", disrupt: func(t *testing.T, f *harnessFixture, run *store.AgentRun, action *store.PendingAction) {
 			if err := f.runs.Cancel(f.actor, run.SessionID); err != nil {
@@ -558,7 +764,7 @@ func TestRunnerApprovedCreateCannotEscapeRunActionJointGate(t *testing.T) {
 			snapshot := service.ApprovalSnapshot{
 				AgentVersionID: f.version.ID, ModelSnapshot: f.version.ModelSnapshot, ToolPolicies: f.version.ToolPolicies,
 				RequesterPrincipal: service.PrincipalRef{UserID: f.actor.UserID, Source: service.SourceWeb, SessionID: f.actor.SessionID},
-				ProjectID: f.session.ProjectID,
+				ProjectID:          f.session.ProjectID,
 			}
 			pending, err := f.actions.Request(f.actor, current, modelgateway.ToolCall{
 				ID: "timeout-pending", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`),
@@ -581,7 +787,7 @@ func TestRunnerApprovedCreateCannotEscapeRunActionJointGate(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
-		{name: "崩溃恢复", disrupt: func(t *testing.T, f *harnessFixture, run *store.AgentRun, action *store.PendingAction) {
+		{name: "崩溃恢复", wantCreated: 1, disrupt: func(t *testing.T, f *harnessFixture, run *store.AgentRun, action *store.PendingAction) {
 			expiredAt := time.Now().Add(-time.Second)
 			if err := f.db.Model(&store.AgentRun{}).Where("id = ?", run.ID).Update("lease_expires_at", &expiredAt).Error; err != nil {
 				t.Fatal(err)
@@ -624,13 +830,48 @@ func TestRunnerApprovedCreateCannotEscapeRunActionJointGate(t *testing.T) {
 			if err := f.runner.ResumeDecided(action.ID); err != nil && !errors.Is(err, service.ErrConflict) {
 				t.Fatalf("ResumeDecided: %v", err)
 			}
-			if got := harnessCountCases(t, f.db); got != 0 {
-				t.Fatalf("%s 后 approved-but-unexecuted 写入了 %d 个用例", tc.name, got)
+			if got := harnessCountCases(t, f.db); got != tc.wantCreated {
+				t.Fatalf("%s 后用例数=%d, want %d", tc.name, got, tc.wantCreated)
 			}
-			if f.executor.createCalls.Load() != 0 {
-				t.Fatalf("%s 后 ExecuteApprovedCreate 调用次数=%d", tc.name, f.executor.createCalls.Load())
+			if f.executor.createCalls.Load() != int32(tc.wantCreated) {
+				t.Fatalf("%s 后 ExecuteApprovedCreate 调用次数=%d, want %d", tc.name, f.executor.createCalls.Load(), tc.wantCreated)
 			}
 		})
+	}
+}
+
+func TestRunnerApprovedCreateErrorIsNotRetriedAndWritesNoModule(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{
+		harnessToolScript(modelgateway.ToolCall{ID: "create-fk-error", Name: "create_case", Arguments: json.RawMessage(`{"title":"FK error","project_id":"1"}`)}),
+		harnessTextScript("不应到达"),
+	})
+	run := f.newRun(t, "创建错误", false)
+	f.seedExecutedPlan(t, run.ID)
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	action := f.pendingByCall(t, run.ID, "create-fk-error")
+	f.approve(t, &action)
+	f.executor.moduleID = store.NewID()
+	var modulesBefore int64
+	if err := f.db.Model(&store.Module{}).Count(&modulesBefore).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.runner.ResumeDecided(action.ID); err == nil {
+		t.Fatal("非法 module FK 错误被吞掉")
+	}
+	if got := f.executor.createCalls.Load(); got != 1 {
+		t.Fatalf("ExecuteApprovedCreate 调用次数=%d, want 1", got)
+	}
+	var modulesAfter int64
+	if err := f.db.Model(&store.Module{}).Count(&modulesAfter).Error; err != nil {
+		t.Fatal(err)
+	}
+	if modulesAfter != modulesBefore || harnessCountCases(t, f.db) != 0 {
+		t.Fatalf("失败路径额外写入: modules before=%d after=%d cases=%d", modulesBefore, modulesAfter, harnessCountCases(t, f.db))
+	}
+	if got := harnessCountEvents(t, f.db, run.ID, "tool.completed"); got != 0 {
+		t.Fatalf("失败路径写入 tool.completed=%d", got)
 	}
 }
 

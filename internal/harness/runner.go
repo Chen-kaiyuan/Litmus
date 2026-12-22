@@ -20,8 +20,9 @@ import (
 const runnerLeaseTTL = 30 * time.Second
 
 var (
-	errWaitingApproval = errors.New("harness: waiting for approval")
-	errBudgetExceeded  = errors.New("harness: budget exceeded")
+	errWaitingApproval       = errors.New("harness: waiting for approval")
+	errApprovedActionsRemain = errors.New("harness: other approved actions remain")
+	errBudgetExceeded        = errors.New("harness: budget exceeded")
 )
 
 type GatewayResolver interface {
@@ -94,7 +95,7 @@ func (r *Runner) Run(ctx context.Context, runID int64) error {
 		return err
 	}
 	defer r.unregister(runID, cancel)
-	return r.execute(runCtx, runID, 0)
+	return r.execute(runCtx, runID, 0, false)
 }
 
 func (r *Runner) Start(runID int64) error {
@@ -104,12 +105,16 @@ func (r *Runner) Start(runID int64) error {
 	}
 	go func() {
 		defer r.unregister(runID, cancel)
-		_ = r.execute(runCtx, runID, 0)
+		_ = r.execute(runCtx, runID, 0, false)
 	}()
 	return nil
 }
 
 func (r *Runner) ResumeDecided(actionID int64) error {
+	return r.resumeDecided(actionID, false)
+}
+
+func (r *Runner) resumeDecided(actionID int64, allowQueued bool) error {
 	var action store.PendingAction
 	if err := r.db.First(&action, actionID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -125,10 +130,10 @@ func (r *Runner) ResumeDecided(actionID int64) error {
 		return err
 	}
 	defer r.unregister(action.RunID, cancel)
-	return r.execute(runCtx, action.RunID, actionID)
+	return r.execute(runCtx, action.RunID, actionID, allowQueued)
 }
 
-func (r *Runner) prepareLease(runID int64, resume bool) (*store.AgentRun, error) {
+func (r *Runner) prepareLease(runID int64, credentialSHA256 string) (*store.AgentRun, error) {
 	var current store.AgentRun
 	if err := r.db.First(&current, runID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -141,10 +146,7 @@ func (r *Runner) prepareLease(runID int64, resume bool) (*store.AgentRun, error)
 		return &current, errRunCancelled
 	}
 	if current.Status == "queued" {
-		if resume {
-			return nil, fmt.Errorf("%w: 审批恢复不得 Claim 已 requeue 的旧 Run", service.ErrConflict)
-		}
-		return r.runs.Claim(current.SessionID, r.ownerID(), now, runnerLeaseTTL)
+		return r.runs.ClaimWithCredential(current.SessionID, r.ownerID(), now, runnerLeaseTTL, credentialSHA256)
 	}
 	if current.Status != "running" && current.Status != "waiting_approval" {
 		return nil, fmt.Errorf("%w: Agent Run 已处于终态", service.ErrConflict)
@@ -163,7 +165,7 @@ func (r *Runner) prepareLease(runID int64, resume bool) (*store.AgentRun, error)
 
 var errRunCancelled = errors.New("harness: run cancelled")
 
-func (r *Runner) execute(ctx context.Context, runID, resumeActionID int64) error {
+func (r *Runner) execute(ctx context.Context, runID, resumeActionID int64, allowQueuedResume bool) error {
 	var run store.AgentRun
 	if err := r.db.WithContext(ctx).First(&run, runID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -189,7 +191,22 @@ func (r *Runner) execute(ctx context.Context, runID, resumeActionID int64) error
 		}
 		return nil
 	}
-	leased, err := r.prepareLease(runID, resumeActionID > 0)
+	if run.Status == "queued" && resumeActionID > 0 && !allowQueuedResume {
+		return fmt.Errorf("%w: 公开审批恢复不得 Claim 已 requeue 的旧 Run", service.ErrConflict)
+	}
+	var session store.AgentSession
+	if err := r.db.WithContext(ctx).First(&session, run.SessionID).Error; err != nil {
+		return err
+	}
+	var version store.AgentVersion
+	if err := r.db.WithContext(ctx).First(&version, session.AgentVersionID).Error; err != nil {
+		return err
+	}
+	runtime, err := r.resolveRuntime(run, version)
+	if err != nil {
+		return err
+	}
+	leased, err := r.prepareLease(runID, runtime.CredentialSHA256)
 	if errors.Is(err, errRunCancelled) {
 		return r.finishRun(run.ID, run.FencingToken, "cancelled", "", "")
 	}
@@ -205,14 +222,6 @@ func (r *Runner) execute(ctx context.Context, runID, resumeActionID int64) error
 	actor, err := r.identities.Resolve(ctx, principal)
 	if err != nil {
 		_ = r.finishRun(run.ID, run.FencingToken, "failed", "identity_unavailable", err.Error())
-		return err
-	}
-	var session store.AgentSession
-	if err := r.db.WithContext(ctx).First(&session, run.SessionID).Error; err != nil {
-		return err
-	}
-	var version store.AgentVersion
-	if err := r.db.WithContext(ctx).First(&version, session.AgentVersionID).Error; err != nil {
 		return err
 	}
 
@@ -238,6 +247,9 @@ func (r *Runner) execute(ctx context.Context, runID, resumeActionID int64) error
 		defer cancel()
 		if resumeActionID > 0 {
 			paused, err := r.resumeApproved(groupCtx, &run, actor, resumeActionID)
+			if errors.Is(err, errApprovedActionsRemain) {
+				return nil
+			}
 			if err != nil {
 				return err
 			}
@@ -248,13 +260,6 @@ func (r *Runner) execute(ctx context.Context, runID, resumeActionID int64) error
 				return err
 			}
 		}
-		runtime, err := r.resolveRuntime(run, version)
-		if err != nil {
-			return err
-		}
-		if err := r.recordRuntime(&run, runtime.CredentialSHA256); err != nil {
-			return err
-		}
 		state := loopState{
 			runner: r, run: &run, session: &session, version: &version,
 			actor: actor, principal: principal, runtime: runtime,
@@ -264,7 +269,7 @@ func (r *Runner) execute(ctx context.Context, runID, resumeActionID int64) error
 		case err == nil:
 			return r.finishRun(run.ID, run.FencingToken, "succeeded", "", "")
 		case errors.Is(err, errWaitingApproval):
-			return nil
+			return errWaitingApproval
 		case errors.Is(err, errBudgetExceeded):
 			if finishErr := r.finishRun(run.ID, run.FencingToken, "failed", "budget_exceeded", errBudgetExceeded.Error()); finishErr != nil {
 				return finishErr
@@ -282,6 +287,9 @@ func (r *Runner) execute(ctx context.Context, runID, resumeActionID int64) error
 	var current store.AgentRun
 	if loadErr := r.db.First(&current, run.ID).Error; loadErr == nil {
 		if current.Status == "waiting_approval" && errors.Is(err, errWaitingApproval) {
+			if err := r.extendApprovalLease(&current); err != nil {
+				return err
+			}
 			return nil
 		}
 		if current.CancelRequested || current.Status == "cancelling" || errors.Is(err, context.Canceled) {
@@ -315,80 +323,24 @@ func runtimeSnapshot(raw string, version store.AgentVersion) (modelgateway.Runti
 	if strings.TrimSpace(raw) == "" {
 		raw = version.ModelSnapshot
 	}
-	var snapshot modelgateway.RuntimeSnapshot
-	if err := json.Unmarshal([]byte(raw), &snapshot); err != nil {
-		var compatible struct {
-			ModelID     json.RawMessage `json:"model_id"`
-			APIFormat   string          `json:"api_format"`
-			Model       string          `json:"model"`
-			BaseURL     string          `json:"base_url"`
-			Temperature float64         `json:"temperature"`
-		}
-		if compatibleErr := json.Unmarshal([]byte(raw), &compatible); compatibleErr != nil {
-			return snapshot, fmt.Errorf("解析模型钉版快照: %w", err)
-		}
-		var numeric int64
-		if len(compatible.ModelID) > 0 {
-			_ = json.Unmarshal(compatible.ModelID, &numeric)
-			if numeric == 0 {
-				var text string
-				_ = json.Unmarshal(compatible.ModelID, &text)
-				if text != "" {
-					_ = json.Unmarshal([]byte(text), &numeric)
-				}
-			}
-		}
-		snapshot = modelgateway.RuntimeSnapshot{
-			ModelID: numeric, APIFormat: compatible.APIFormat, Model: compatible.Model,
-			BaseURL: compatible.BaseURL, Temperature: compatible.Temperature,
-		}
+	var pinned struct {
+		APIFormat     string  `json:"api_format"`
+		BaseURL       string  `json:"base_url"`
+		DisplayName   string  `json:"display_name"`
+		ModelID       string  `json:"model_id"`
+		Temperature   float64 `json:"temperature"`
+		VisionEnabled bool    `json:"vision_enabled"`
 	}
-	if snapshot.ModelID == 0 {
-		snapshot.ModelID = version.ModelID
+	if err := json.Unmarshal([]byte(raw), &pinned); err != nil {
+		return modelgateway.RuntimeSnapshot{}, fmt.Errorf("解析生产模型钉版快照: %w", err)
 	}
-	if snapshot.ModelID == 0 {
-		return snapshot, fmt.Errorf("%w: Run 缺少有效模型快照", service.ErrConflict)
+	if version.ModelID <= 0 || strings.TrimSpace(pinned.ModelID) == "" {
+		return modelgateway.RuntimeSnapshot{}, fmt.Errorf("%w: Run 缺少内部模型 ID 或外部模型名", service.ErrConflict)
 	}
-	return snapshot, nil
-}
-
-func (r *Runner) recordRuntime(run *store.AgentRun, credentialSHA string) error {
-	var committed *store.AgentEvent
-	err := r.db.Transaction(func(tx *gorm.DB) error {
-		var current store.AgentRun
-		if err := tx.First(&current, run.ID).Error; err != nil {
-			return err
-		}
-		if current.FencingToken != run.FencingToken || current.LeaseOwner != r.ownerID() ||
-			(current.Status != "running" && current.Status != "waiting_approval") || current.CancelRequested {
-			return fmt.Errorf("%w: 记录模型运行时前 Run 已变化", service.ErrConflict)
-		}
-		if current.CredentialSHA256 == credentialSHA {
-			run.CredentialSHA256 = credentialSHA
-			return nil
-		}
-		result := tx.Model(&store.AgentRun{}).
-			Where("id = ? AND fencing_token = ? AND lease_owner = ? AND status IN ?", run.ID, run.FencingToken, r.ownerID(), []string{"running", "waiting_approval"}).
-			Update("credential_sha256", credentialSHA)
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected != 1 {
-			return fmt.Errorf("%w: 记录 credential sha 时 Run 已变化", service.ErrConflict)
-		}
-		runID := run.ID
-		var err error
-		committed, err = r.events.Append(tx, service.AppendEventInput{
-			SessionID: run.SessionID, RunID: &runID, Type: "run.started",
-			Payload: map[string]any{"fencing_token": run.FencingToken},
-		})
-		return err
-	})
-	if err == nil {
-		run.CredentialSHA256 = credentialSHA
-		r.events.PublishCommitted(committed)
-	}
-	return err
+	return modelgateway.RuntimeSnapshot{
+		ModelID: version.ModelID, Model: pinned.ModelID, APIFormat: pinned.APIFormat,
+		BaseURL: pinned.BaseURL, Temperature: pinned.Temperature,
+	}, nil
 }
 
 func (r *Runner) finishRun(runID, fencing int64, status, code, message string) error {
@@ -438,6 +390,22 @@ func (r *Runner) finishRun(runID, fencing int64, status, code, message string) e
 	return err
 }
 
+func (r *Runner) extendApprovalLease(run *store.AgentRun) error {
+	var earliest store.PendingAction
+	err := r.db.Select("expires_at").Where("run_id = ? AND status = ? AND expires_at IS NOT NULL", run.ID, "pending").
+		Order("expires_at ASC").Take(&earliest).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if earliest.ExpiresAt == nil {
+		return fmt.Errorf("%w: waiting Run 缺少审批到期时间", service.ErrConflict)
+	}
+	return r.runs.Heartbeat(run.ID, r.ownerID(), run.FencingToken, *earliest.ExpiresAt)
+}
+
 func (r *Runner) finalizeCancelling() error {
 	var runs []store.AgentRun
 	if err := r.db.Where("status = ? OR (cancel_requested = ? AND status IN ?)", "cancelling", true,
@@ -462,27 +430,29 @@ func (r *Runner) scan(ctx context.Context, recovering bool) error {
 	if _, err := r.runs.RequeueExpired(time.Now()); err != nil {
 		return err
 	}
+	if recovering {
+		if _, err := r.runs.RequeueForRecovery(r.ownerID(), time.Now(), runnerLeaseTTL); err != nil {
+			return err
+		}
+	}
+	var approved []int64
+	if err := r.db.WithContext(ctx).Model(&store.PendingAction{}).
+		Select("pending_actions.id").Joins("JOIN agent_runs ON agent_runs.id = pending_actions.run_id").
+		Where("pending_actions.status = ? AND agent_runs.status IN ? AND agent_runs.cancel_requested = ?", "approved", []string{"queued", "running", "waiting_approval"}, false).
+		Order("pending_actions.id ASC").Pluck("id", &approved).Error; err != nil {
+		return err
+	}
+	for _, actionID := range approved {
+		if err := r.resumeDecided(actionID, true); err != nil && !errors.Is(err, service.ErrConflict) && !errors.Is(err, context.Canceled) {
+			return err
+		}
+	}
 	var queued []int64
 	if err := r.db.WithContext(ctx).Model(&store.AgentRun{}).Where("status = ?", "queued").Order("id ASC").Pluck("id", &queued).Error; err != nil {
 		return err
 	}
 	for _, runID := range queued {
 		if err := r.Start(runID); err != nil && !errors.Is(err, service.ErrConflict) {
-			return err
-		}
-	}
-	if recovering {
-		return nil
-	}
-	var approved []int64
-	if err := r.db.WithContext(ctx).Model(&store.PendingAction{}).
-		Select("pending_actions.id").Joins("JOIN agent_runs ON agent_runs.id = pending_actions.run_id").
-		Where("pending_actions.status = ? AND agent_runs.status IN ? AND agent_runs.cancel_requested = ?", "approved", []string{"running", "waiting_approval"}, false).
-		Order("pending_actions.id ASC").Pluck("id", &approved).Error; err != nil {
-		return err
-	}
-	for _, actionID := range approved {
-		if err := r.ResumeDecided(actionID); err != nil && !errors.Is(err, service.ErrConflict) && !errors.Is(err, context.Canceled) {
 			return err
 		}
 	}

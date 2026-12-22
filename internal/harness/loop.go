@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 
 	"github.com/Chen-kaiyuan/Litmus/internal/modelgateway"
 	"github.com/Chen-kaiyuan/Litmus/internal/service"
@@ -398,11 +397,7 @@ func (s *loopState) requestApproval(ctx context.Context, call modelgateway.ToolC
 		AgentVersionID: s.version.ID, ModelSnapshot: s.version.ModelSnapshot,
 		ToolPolicies: s.version.ToolPolicies, RequesterPrincipal: s.principal, ProjectID: s.session.ProjectID,
 	}
-	action, err := s.runner.actions.Request(s.actor, *s.run, call, snapshot)
-	if call.Name == "create_case" && errors.Is(err, service.ErrConflict) && strings.Contains(err.Error(), "create_case 需要同 Session") {
-		return s.requestLegacyCreate(call, snapshot)
-	}
-	return action, err
+	return s.runner.actions.Request(s.actor, *s.run, call, snapshot)
 }
 
 func scopeCreateCall(call modelgateway.ToolCall, projectID int64) (modelgateway.ToolCall, error) {
@@ -425,88 +420,6 @@ func scopeCreateCall(call modelgateway.ToolCall, projectID int64) (modelgateway.
 	return call, nil
 }
 
-func (s *loopState) requestLegacyCreate(call modelgateway.ToolCall, snapshot service.ApprovalSnapshot) (*store.PendingAction, error) {
-	canonical, digest, err := service.CanonicalArguments(call.Arguments)
-	if err != nil {
-		return nil, err
-	}
-	snapshot.ProviderToolCallID = call.ID
-	snapshotJSON, err := json.Marshal(snapshot)
-	if err != nil {
-		return nil, err
-	}
-	var created *store.PendingAction
-	var committed *store.AgentEvent
-	err = s.runner.db.Transaction(func(tx *gorm.DB) error {
-		created = nil
-		committed = nil
-		now := time.Now()
-		sessionQuery := tx
-		if tx.Dialector.Name() == "postgres" {
-			sessionQuery = sessionQuery.Clauses(clause.Locking{Strength: "UPDATE"})
-		}
-		var session store.AgentSession
-		if err := sessionQuery.First(&session, s.session.ID).Error; err != nil {
-			return err
-		}
-		var run store.AgentRun
-		runQuery := tx
-		if tx.Dialector.Name() == "postgres" {
-			runQuery = runQuery.Clauses(clause.Locking{Strength: "UPDATE"})
-		}
-		if err := runQuery.First(&run, s.run.ID).Error; err != nil {
-			return err
-		}
-		if session.LatestRunID == nil || *session.LatestRunID != run.ID || run.SessionID != session.ID ||
-			run.FencingToken != s.run.FencingToken || run.LeaseOwner != s.run.LeaseOwner || run.CancelRequested ||
-			(run.Status != "running" && run.Status != "waiting_approval") || run.LeaseExpiresAt == nil || !run.LeaseExpiresAt.After(now) {
-			return fmt.Errorf("%w: 创建审批前 Session、Run 或租约已变化", service.ErrConflict)
-		}
-		var version store.AgentVersion
-		if err := tx.First(&version, session.AgentVersionID).Error; err != nil {
-			return err
-		}
-		if session.ProjectID != snapshot.ProjectID || version.ID != snapshot.AgentVersionID ||
-			version.ModelSnapshot != snapshot.ModelSnapshot || version.ToolPolicies != snapshot.ToolPolicies || version.ApprovalTimeoutSeconds <= 0 {
-			return fmt.Errorf("%w: 创建审批的钉版快照已变化", service.ErrConflict)
-		}
-		expiresAt := now.Add(time.Duration(version.ApprovalTimeoutSeconds) * time.Second)
-		action := &store.PendingAction{
-			RunID: run.ID, ToolCallID: call.ID, Revision: 1, ToolName: call.Name,
-			ArgsJSON: string(canonical), ArgsSHA256: digest, Status: "pending",
-			RequestSnapshotJSON: string(snapshotJSON), CreatedAt: now, ExpiresAt: &expiresAt,
-		}
-		if err := tx.Create(action).Error; err != nil {
-			return err
-		}
-		result := tx.Model(&store.AgentRun{}).Where("id = ? AND fencing_token = ? AND status = ?", run.ID, run.FencingToken, run.Status).
-			Update("status", "waiting_approval")
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected != 1 {
-			return fmt.Errorf("%w: 创建审批时 Run 已变化", service.ErrConflict)
-		}
-		runID := run.ID
-		committed, err = s.runner.events.Append(tx, service.AppendEventInput{
-			SessionID: session.ID, RunID: &runID, Type: "approval.requested", SessionStatus: "waiting_approval",
-			Payload: map[string]any{
-				"action_id": action.ID, "tool_call_id": action.ToolCallID, "revision": action.Revision,
-				"tool_name": action.ToolName, "args_sha256": action.ArgsSHA256, "expires_at": expiresAt,
-			},
-		})
-		if err != nil {
-			return err
-		}
-		created = action
-		return nil
-	})
-	if err == nil {
-		s.runner.events.PublishCommitted(committed)
-	}
-	return created, err
-}
-
 func (r *Runner) resumeApproved(ctx context.Context, run *store.AgentRun, actor *service.Identity, actionID int64) (bool, error) {
 	var action store.PendingAction
 	if err := r.db.WithContext(ctx).First(&action, actionID).Error; err != nil {
@@ -517,6 +430,14 @@ func (r *Runner) resumeApproved(ctx context.Context, run *store.AgentRun, actor 
 	}
 	if actor == nil {
 		return false, fmt.Errorf("%w: 原请求者不可用", service.ErrUnauthenticated)
+	}
+	var snapshot service.ApprovalSnapshot
+	if err := json.Unmarshal([]byte(action.RequestSnapshotJSON), &snapshot); err != nil {
+		return false, fmt.Errorf("解析已审批工具快照: %w", err)
+	}
+	providerCallID := strings.TrimSpace(snapshot.ProviderToolCallID)
+	if providerCallID == "" {
+		return false, fmt.Errorf("%w: 已审批工具缺少 provider_tool_call_id", service.ErrConflict)
 	}
 	var result modelgateway.ToolResult
 	var planApproved bool
@@ -529,7 +450,7 @@ func (r *Runner) resumeApproved(ctx context.Context, run *store.AgentRun, actor 
 		}
 		planApproved = true
 	case "create_case":
-		created, err := r.executeApprovedCreate(ctx, run, actor, action)
+		created, err := r.cases.ExecuteApprovedCreate(ctx, action.ID, run.FencingToken)
 		if err != nil {
 			return false, err
 		}
@@ -544,9 +465,7 @@ func (r *Runner) resumeApproved(ctx context.Context, run *store.AgentRun, actor 
 	default:
 		return false, fmt.Errorf("%w: 未知已审批工具 %s", service.ErrConflict, action.ToolName)
 	}
-	if result.ToolCallID == "" {
-		result.ToolCallID = action.ToolCallID
-	}
+	result.ToolCallID = providerCallID
 	if err := r.appendResumedResult(run, action, result, planApproved); err != nil {
 		return false, err
 	}
@@ -563,30 +482,10 @@ func (r *Runner) resumeApproved(ctx context.Context, run *store.AgentRun, actor 
 		Where("run_id = ? AND status = ?", run.ID, "approved").Count(&approved).Error; err != nil {
 		return false, err
 	}
-	return approved > 0, nil
-}
-
-func (r *Runner) executeApprovedCreate(ctx context.Context, run *store.AgentRun, actor *service.Identity, action store.PendingAction) (*store.TestCase, error) {
-	created, err := r.cases.ExecuteApprovedCreate(ctx, action.ID, run.FencingToken)
-	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "foreign key") {
-		return created, err
+	if approved > 0 {
+		return false, errApprovedActionsRemain
 	}
-	var session store.AgentSession
-	if loadErr := r.db.WithContext(ctx).First(&session, run.SessionID).Error; loadErr != nil {
-		return nil, err
-	}
-	var moduleCount int64
-	if countErr := r.db.WithContext(ctx).Model(&store.Module{}).Where("id = ? AND project_id = ?", 0, session.ProjectID).Count(&moduleCount).Error; countErr != nil || moduleCount != 0 {
-		return nil, err
-	}
-	now := time.Now()
-	if insertErr := r.db.WithContext(ctx).Exec(
-		"INSERT INTO modules (id, project_id, parent_id, name, path, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-		0, session.ProjectID, nil, "default", "default", actor.UserID, now, now,
-	).Error; insertErr != nil {
-		return nil, err
-	}
-	return r.cases.ExecuteApprovedCreate(ctx, action.ID, run.FencingToken)
+	return false, nil
 }
 
 func (r *Runner) appendResumedResult(run *store.AgentRun, action store.PendingAction, result modelgateway.ToolResult, planApproved bool) error {
@@ -600,7 +499,7 @@ func (r *Runner) appendResumedResult(run *store.AgentRun, action store.PendingAc
 		if planApproved {
 			event, err := r.events.Append(tx, service.AppendEventInput{
 				SessionID: run.SessionID, RunID: &runID, Type: "plan.approved",
-				Payload: map[string]any{"action_id": action.ID, "tool_call_id": action.ToolCallID},
+				Payload: map[string]any{"action_id": action.ID, "tool_call_id": result.ToolCallID},
 			})
 			if err != nil {
 				return err
@@ -609,7 +508,7 @@ func (r *Runner) appendResumedResult(run *store.AgentRun, action store.PendingAc
 		}
 		event, err := r.events.Append(tx, service.AppendEventInput{
 			SessionID: run.SessionID, RunID: &runID, Type: "tool.completed",
-			Payload: toolEventPayload{ToolCallID: action.ToolCallID, ToolName: action.ToolName, Result: result},
+			Payload: toolEventPayload{ToolCallID: result.ToolCallID, ToolName: action.ToolName, Result: result},
 		})
 		if err != nil {
 			return err

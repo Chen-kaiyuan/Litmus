@@ -79,6 +79,9 @@ func TestLoopContextSnapshotToolResultAndSemanticEventsAcrossRuns(t *testing.T) 
 		t.Fatalf("assistant token delta 落库 %d 条", got)
 	}
 	storedRun := f.currentRun(t, first.ID)
+	if got := harnessCountEvents(t, f.db, first.ID, "run.started"); got != 1 {
+		t.Fatalf("完整启动 run.started=%d, want 1", got)
+	}
 	if storedRun.CredentialSHA256 != "current-credential-sha256" {
 		t.Fatalf("run.started 未持久化当前 credential_sha256: %+v", storedRun)
 	}
@@ -121,6 +124,71 @@ func TestLoopRejectsCreateCaseWithoutPlan(t *testing.T) {
 	}
 	if got := f.currentRun(t, run.ID).Status; got != "succeeded" {
 		t.Fatalf("拒绝工具后 Run status=%q", got)
+	}
+}
+
+func TestLoopRejectsCreateCaseWithIncompleteExecutedPlan(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		column string
+		value  any
+	}{
+		{name: "缺少 completed_at", column: "completed_at", value: nil},
+		{name: "缺少 decided_by", column: "decided_by", value: nil},
+		{name: "缺少 decision principal", column: "decision_principal_json", value: nil},
+		{name: "计划已 superseded", column: "status", value: "superseded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHarnessFixture(t, []modelgateway.Script{
+				harnessToolScript(modelgateway.ToolCall{ID: "invalid-plan-create", Name: "create_case", Arguments: json.RawMessage(`{"title":"拒绝","project_id":"1"}`)}),
+				harnessTextScript("门禁已拒绝"),
+			})
+			run := f.newRun(t, "不完整计划", false)
+			plan := f.seedExecutedPlan(t, run.ID)
+			if err := f.db.Model(&store.PendingAction{}).Where("id = ?", plan.ID).Update(tc.column, tc.value).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := f.runner.Run(context.Background(), run.ID); err != nil {
+				t.Fatal(err)
+			}
+			var creates int64
+			if err := f.db.Model(&store.PendingAction{}).Where("run_id = ? AND tool_name = ?", run.ID, "create_case").Count(&creates).Error; err != nil {
+				t.Fatal(err)
+			}
+			if creates != 0 || harnessCountCases(t, f.db) != 0 {
+				t.Fatalf("不完整计划绕过门禁: create actions=%d cases=%d", creates, harnessCountCases(t, f.db))
+			}
+			if got := harnessCountEvents(t, f.db, run.ID, "tool.failed"); got != 1 {
+				t.Fatalf("tool.failed=%d, want 1", got)
+			}
+			if got := f.currentRun(t, run.ID).Status; got != "succeeded" {
+				t.Fatalf("拒绝后 Run status=%q", got)
+			}
+		})
+	}
+}
+
+func TestLoopDoesNotBypassPlanGateWhenPlanChangesAfterAssertion(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{
+		harnessToolScript(modelgateway.ToolCall{ID: "raced-create", Name: "create_case", Arguments: json.RawMessage(`{"title":"竞态拒绝","project_id":"1"}`)}),
+		harnessTextScript("竞态门禁已拒绝"),
+	})
+	run := f.newRun(t, "门禁竞态", false)
+	plan := f.seedExecutedPlan(t, run.ID)
+	f.executor.afterAssert = func() {
+		if err := f.db.Model(&store.PendingAction{}).Where("id = ?", plan.ID).Update("decided_by", nil).Error; err != nil {
+			t.Errorf("撤销计划元数据: %v", err)
+		}
+	}
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	var creates int64
+	if err := f.db.Model(&store.PendingAction{}).Where("run_id = ? AND tool_name = ?", run.ID, "create_case").Count(&creates).Error; err != nil {
+		t.Fatal(err)
+	}
+	if creates != 0 || harnessCountCases(t, f.db) != 0 {
+		t.Fatalf("Request 拒绝后被兼容分支绕过: create actions=%d cases=%d", creates, harnessCountCases(t, f.db))
 	}
 }
 
@@ -197,6 +265,93 @@ func TestLoopProposePlanApprovalThenCreateCase(t *testing.T) {
 	}
 }
 
+func TestRunnerMultiApprovalResumeWaitsForAllResults(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{
+		harnessToolsScript(
+			modelgateway.ToolCall{ID: "multi-a", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[{"title":"A"}]}`)},
+			modelgateway.ToolCall{ID: "multi-b", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[{"title":"B"}]}`)},
+		),
+		harnessTextScript("两个结果均已恢复"),
+	})
+	run := f.newRun(t, "多审批恢复", false)
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	first := f.pendingByCall(t, run.ID, "multi-a")
+	second := f.pendingByCall(t, run.ID, "multi-b")
+	f.approve(t, &first)
+	f.approve(t, &second)
+	if got := f.currentRun(t, run.ID).Status; got != "running" {
+		t.Fatalf("全部批准后 Run status=%q, want running", got)
+	}
+	if err := f.runner.ResumeDecided(first.ID); err != nil {
+		t.Fatalf("恢复第一个 approved: %v", err)
+	}
+	if got := f.currentRun(t, run.ID).Status; got != "running" {
+		t.Fatalf("尚有 approved 时 Run status=%q, want running", got)
+	}
+	if got := len(f.mock.Requests()); got != 1 {
+		t.Fatalf("工具结果未齐就调用模型，请求数=%d", got)
+	}
+	if err := f.runner.ResumeDecided(second.ID); err != nil {
+		t.Fatalf("恢复第二个 approved: %v", err)
+	}
+	requests := f.mock.Requests()
+	if len(requests) != 2 || !harnessRequestHasToolResult(requests[1], "multi-a", "approved") ||
+		!harnessRequestHasToolResult(requests[1], "multi-b", "approved") {
+		t.Fatalf("下一 Request 未包含两个工具结果: %+v", requests)
+	}
+	if got := f.currentRun(t, run.ID).Status; got != "succeeded" {
+		t.Fatalf("最终 Run status=%q", got)
+	}
+}
+
+func TestRunnerRevisionResumeUsesNewProviderToolCallID(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{
+		harnessToolScript(modelgateway.ToolCall{ID: "provider-A", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[{"title":"A"}]}`)}),
+		harnessToolScript(modelgateway.ToolCall{ID: "provider-B", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[{"title":"B"}]}`)}),
+		harnessTextScript("revision 完成"),
+	})
+	originalRun := f.newRun(t, "revision A", false)
+	if err := f.runner.Run(context.Background(), originalRun.ID); err != nil {
+		t.Fatal(err)
+	}
+	original := f.pendingByCall(t, originalRun.ID, "provider-A")
+	revisedRun, err := f.runs.Create(f.actor, service.CreateAgentRunInput{
+		SessionID: originalRun.SessionID, Input: "revision B", ClientRequestID: "harness-revision-provider-0001",
+		RevisionOfActionID: &original.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.runner.Run(context.Background(), revisedRun.ID); err != nil {
+		t.Fatal(err)
+	}
+	revision := f.pendingByCall(t, revisedRun.ID, "provider-A")
+	if revision.Revision != 2 || revision.ID == original.ID {
+		t.Fatalf("revision 未创建 B: %+v", revision)
+	}
+	var snapshot service.ApprovalSnapshot
+	if err := json.Unmarshal([]byte(revision.RequestSnapshotJSON), &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.ProviderToolCallID != "provider-B" {
+		t.Fatalf("审批快照 provider call ID=%q, want provider-B", snapshot.ProviderToolCallID)
+	}
+	f.approve(t, &revision)
+	if err := f.runner.ResumeDecided(revision.ID); err != nil {
+		t.Fatal(err)
+	}
+	requests := f.mock.Requests()
+	if len(requests) != 3 || !harnessRequestHasToolResult(requests[2], "provider-B", "approved") ||
+		harnessRequestHasToolResult(requests[2], "provider-A", "approved") {
+		t.Fatalf("revision 工具结果关联错误: %+v", requests)
+	}
+	if got := f.currentRun(t, revisedRun.ID).Status; got != "succeeded" {
+		t.Fatalf("revision Run status=%q", got)
+	}
+}
+
 func TestLoopStepAndTokenBudgets(t *testing.T) {
 	t.Run("超步数", func(t *testing.T) {
 		f := newHarnessFixture(t, []modelgateway.Script{
@@ -219,9 +374,9 @@ func TestLoopStepAndTokenBudgets(t *testing.T) {
 		}
 	})
 	for _, tc := range []struct {
-		name   string
-		field  string
-		usage  modelgateway.Usage
+		name  string
+		field string
+		usage modelgateway.Usage
 	}{
 		{name: "输入 token", field: "max_input_tokens", usage: modelgateway.Usage{InputTokens: 11, OutputTokens: 1}},
 		{name: "输出 token", field: "max_output_tokens", usage: modelgateway.Usage{InputTokens: 1, OutputTokens: 11}},

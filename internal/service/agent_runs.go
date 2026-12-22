@@ -358,6 +358,18 @@ func containsAgentRunStatus(statuses []string, status string) bool {
 }
 
 func (s *AgentRunService) Claim(sessionID int64, owner string, now time.Time, ttl time.Duration) (*store.AgentRun, error) {
+	return s.claim(sessionID, owner, now, ttl, "")
+}
+
+// ClaimWithCredential 在同一 Claim 事务中记录当前 credential SHA 和唯一 run.started。
+func (s *AgentRunService) ClaimWithCredential(sessionID int64, owner string, now time.Time, ttl time.Duration, credentialSHA256 string) (*store.AgentRun, error) {
+	if strings.TrimSpace(credentialSHA256) == "" {
+		return nil, fmt.Errorf("%w: credential SHA 不能为空", ErrInvalidArgument)
+	}
+	return s.claim(sessionID, owner, now, ttl, credentialSHA256)
+}
+
+func (s *AgentRunService) claim(sessionID int64, owner string, now time.Time, ttl time.Duration, credentialSHA256 string) (*store.AgentRun, error) {
 	if sessionID <= 0 || strings.TrimSpace(owner) == "" || now.IsZero() || ttl <= 0 {
 		return nil, fmt.Errorf("%w: session_id、owner、now 或 ttl 非法", ErrInvalidArgument)
 	}
@@ -381,10 +393,14 @@ func (s *AgentRunService) Claim(sessionID int64, owner string, now time.Time, tt
 			return fmt.Errorf("%w: 只有 queued Run 可以 Claim", ErrConflict)
 		}
 		expiresAt := now.Add(ttl)
-		if err := updateAgentRunFenced(tx, run.ID, run.FencingToken, []string{"queued"}, map[string]any{
+		updates := map[string]any{
 			"status": "running", "lease_owner": owner, "lease_expires_at": &expiresAt,
 			"heartbeat_at": &now, "updated_at": now,
-		}); err != nil {
+		}
+		if credentialSHA256 != "" {
+			updates["credential_sha256"] = credentialSHA256
+		}
+		if err := updateAgentRunFenced(tx, run.ID, run.FencingToken, []string{"queued"}, updates); err != nil {
 			return err
 		}
 		run.Status = "running"
@@ -392,6 +408,9 @@ func (s *AgentRunService) Claim(sessionID int64, owner string, now time.Time, tt
 		run.LeaseExpiresAt = &expiresAt
 		run.HeartbeatAt = &now
 		run.UpdatedAt = now
+		if credentialSHA256 != "" {
+			run.CredentialSHA256 = credentialSHA256
+		}
 		if err := s.appendEvent(tx, &committed, AppendEventInput{
 			SessionID: session.ID, RunID: &run.ID, Type: "run.started", SessionStatus: "running",
 			Payload: map[string]any{"fencing_token": run.FencingToken},
@@ -474,6 +493,20 @@ func (s *AgentRunService) Cancel(actor *Identity, sessionID int64) error {
 	return nil
 }
 
+func (s *AgentRunService) requeueRun(tx *gorm.DB, run *store.AgentRun, now time.Time, events *[]*store.AgentEvent) error {
+	nextFencing := run.FencingToken + 1
+	if err := updateAgentRunFenced(tx, run.ID, run.FencingToken, []string{run.Status}, map[string]any{
+		"status": "queued", "fencing_token": nextFencing, "lease_owner": "",
+		"lease_expires_at": nil, "heartbeat_at": nil, "updated_at": now,
+	}); err != nil {
+		return err
+	}
+	return s.appendEvent(tx, events, AppendEventInput{
+		SessionID: run.SessionID, RunID: &run.ID, Type: "run.requeued", SessionStatus: "queued",
+		Payload: map[string]any{"previous_fencing_token": run.FencingToken, "fencing_token": nextFencing},
+	})
+}
+
 func (s *AgentRunService) RequeueExpired(now time.Time) ([]int64, error) {
 	if now.IsZero() {
 		return nil, fmt.Errorf("%w: now 非法", ErrInvalidArgument)
@@ -501,21 +534,72 @@ func (s *AgentRunService) RequeueExpired(now time.Time) ([]int64, error) {
 				run.LeaseExpiresAt == nil || run.LeaseExpiresAt.After(now) {
 				return nil
 			}
-			nextFencing := run.FencingToken + 1
-			if err := updateAgentRunFenced(tx, run.ID, run.FencingToken, []string{run.Status}, map[string]any{
-				"status": "queued", "fencing_token": nextFencing, "lease_owner": "",
-				"lease_expires_at": nil, "heartbeat_at": nil, "updated_at": now,
-			}); err != nil {
-				return err
-			}
-			if err := s.appendEvent(tx, &events, AppendEventInput{
-				SessionID: run.SessionID, RunID: &run.ID, Type: "run.requeued", SessionStatus: "queued",
-				Payload: map[string]any{"previous_fencing_token": run.FencingToken, "fencing_token": nextFencing},
-			}); err != nil {
+			if err := s.requeueRun(tx, run, now, &events); err != nil {
 				return err
 			}
 			recovered = true
 			return nil
+		})
+		if err != nil {
+			return requeued, err
+		}
+		if recovered {
+			requeued = append(requeued, candidate.ID)
+		}
+		s.publishCommitted(events)
+	}
+	return requeued, nil
+}
+
+// RequeueForRecovery 仅在进程启动时接管旧 owner：running 增 fencing 后 requeue；waiting 保留状态并延长审批租约。
+func (s *AgentRunService) RequeueForRecovery(owner string, now time.Time, ttl time.Duration) ([]int64, error) {
+	if strings.TrimSpace(owner) == "" || now.IsZero() || ttl <= 0 {
+		return nil, fmt.Errorf("%w: owner、now 或 ttl 非法", ErrInvalidArgument)
+	}
+	var candidates []store.AgentRun
+	if err := s.db.Select("id", "session_id").
+		Where("status IN ? AND cancel_requested = ?", []string{"running", "waiting_approval"}, false).Order("id ASC").Find(&candidates).Error; err != nil {
+		return nil, fmt.Errorf("查询启动恢复 Agent Run: %w", err)
+	}
+	requeued := make([]int64, 0, len(candidates))
+	for _, candidate := range candidates {
+		var events []*store.AgentEvent
+		recovered := false
+		err := s.db.Transaction(func(tx *gorm.DB) error {
+			events = nil
+			if _, err := lockAgentRunSession(tx, candidate.SessionID); err != nil {
+				return err
+			}
+			run, err := lockAgentRun(tx, candidate.ID)
+			if err != nil {
+				return err
+			}
+			if run.SessionID != candidate.SessionID || run.CancelRequested {
+				return nil
+			}
+			switch run.Status {
+			case "running":
+				if err := s.requeueRun(tx, run, now, &events); err != nil {
+					return err
+				}
+				recovered = true
+				return nil
+			case "waiting_approval":
+				expiresAt := now.Add(ttl)
+				var earliest store.PendingAction
+				err := tx.Select("expires_at").Where("run_id = ? AND status = ? AND expires_at IS NOT NULL", run.ID, "pending").
+					Order("expires_at ASC").Take(&earliest).Error
+				if err == nil && earliest.ExpiresAt != nil {
+					expiresAt = *earliest.ExpiresAt
+				} else if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+					return fmt.Errorf("查询最早审批到期时间: %w", err)
+				}
+				return updateAgentRunFenced(tx, run.ID, run.FencingToken, []string{"waiting_approval"}, map[string]any{
+					"lease_owner": owner, "lease_expires_at": &expiresAt, "heartbeat_at": &now, "updated_at": now,
+				})
+			default:
+				return nil
+			}
 		})
 		if err != nil {
 			return requeued, err
