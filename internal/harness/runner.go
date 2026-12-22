@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/Chen-kaiyuan/Litmus/internal/modelgateway"
 	"github.com/Chen-kaiyuan/Litmus/internal/service"
@@ -183,7 +184,7 @@ func (r *Runner) execute(ctx context.Context, runID, resumeActionID int64, allow
 		}
 	}
 	if run.CancelRequested || run.Status == "cancelling" {
-		return r.finishRun(run.ID, run.FencingToken, "cancelled", "", "")
+		return r.finishRun(run.ID, run.FencingToken, run.LeaseOwner, "cancelled", "", "")
 	}
 	if run.Status != "queued" && run.Status != "running" && run.Status != "waiting_approval" {
 		if resumeActionID > 0 {
@@ -208,7 +209,7 @@ func (r *Runner) execute(ctx context.Context, runID, resumeActionID int64, allow
 	}
 	leased, err := r.prepareLease(runID, runtime.CredentialSHA256)
 	if errors.Is(err, errRunCancelled) {
-		return r.finishRun(run.ID, run.FencingToken, "cancelled", "", "")
+		return r.finishRun(run.ID, run.FencingToken, run.LeaseOwner, "cancelled", "", "")
 	}
 	if err != nil {
 		return err
@@ -221,7 +222,7 @@ func (r *Runner) execute(ctx context.Context, runID, resumeActionID int64, allow
 	}
 	actor, err := r.identities.Resolve(ctx, principal)
 	if err != nil {
-		_ = r.finishRun(run.ID, run.FencingToken, "failed", "identity_unavailable", err.Error())
+		_ = r.finishRun(run.ID, run.FencingToken, run.LeaseOwner, "failed", "identity_unavailable", err.Error())
 		return err
 	}
 
@@ -256,9 +257,6 @@ func (r *Runner) execute(ctx context.Context, runID, resumeActionID int64, allow
 			if paused {
 				return errWaitingApproval
 			}
-			if err := r.db.WithContext(groupCtx).First(&run, run.ID).Error; err != nil {
-				return err
-			}
 		}
 		state := loopState{
 			runner: r, run: &run, session: &session, version: &version,
@@ -267,11 +265,11 @@ func (r *Runner) execute(ctx context.Context, runID, resumeActionID int64, allow
 		err = state.execute(groupCtx)
 		switch {
 		case err == nil:
-			return r.finishRun(run.ID, run.FencingToken, "succeeded", "", "")
+			return r.finishRun(run.ID, run.FencingToken, run.LeaseOwner, "succeeded", "", "")
 		case errors.Is(err, errWaitingApproval):
 			return errWaitingApproval
 		case errors.Is(err, errBudgetExceeded):
-			if finishErr := r.finishRun(run.ID, run.FencingToken, "failed", "budget_exceeded", errBudgetExceeded.Error()); finishErr != nil {
+			if finishErr := r.finishRun(run.ID, run.FencingToken, run.LeaseOwner, "failed", "budget_exceeded", errBudgetExceeded.Error()); finishErr != nil {
 				return finishErr
 			}
 			return nil
@@ -285,20 +283,28 @@ func (r *Runner) execute(ctx context.Context, runID, resumeActionID int64, allow
 		return nil
 	}
 	var current store.AgentRun
-	if loadErr := r.db.First(&current, run.ID).Error; loadErr == nil {
-		if current.Status == "waiting_approval" && errors.Is(err, errWaitingApproval) {
-			if err := r.extendApprovalLease(&current); err != nil {
-				return err
-			}
-			return nil
-		}
-		if current.CancelRequested || current.Status == "cancelling" || errors.Is(err, context.Canceled) {
-			if finishErr := r.finishRun(current.ID, current.FencingToken, "cancelled", "", ""); finishErr == nil {
+	if loadErr := r.db.Select("status", "cancel_requested", "fencing_token", "lease_owner").First(&current, run.ID).Error; loadErr == nil {
+		if errors.Is(err, errWaitingApproval) {
+			if current.Status == "waiting_approval" && current.FencingToken == run.FencingToken && current.LeaseOwner == run.LeaseOwner {
+				if err := r.extendApprovalLease(&run); err != nil {
+					return err
+				}
 				return nil
 			}
+			return err
 		}
-		if current.Status == "queued" || current.Status == "running" || current.Status == "waiting_approval" {
-			_ = r.finishRun(current.ID, current.FencingToken, "failed", "run_failed", err.Error())
+		if current.CancelRequested || current.Status == "cancelling" {
+			if finishErr := r.finishRun(run.ID, run.FencingToken, run.LeaseOwner, "cancelled", "", ""); finishErr == nil || errors.Is(finishErr, service.ErrConflict) {
+				return nil
+			} else {
+				return finishErr
+			}
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil
+		}
+		if finishErr := r.finishRun(run.ID, run.FencingToken, run.LeaseOwner, "failed", "run_failed", err.Error()); finishErr != nil && !errors.Is(finishErr, service.ErrConflict) {
+			return finishErr
 		}
 	}
 	return err
@@ -343,20 +349,71 @@ func runtimeSnapshot(raw string, version store.AgentVersion) (modelgateway.Runti
 	}, nil
 }
 
-func (r *Runner) finishRun(runID, fencing int64, status, code, message string) error {
+func lockRunnerWriteScope(tx *gorm.DB, sessionID, runID int64) (*store.AgentSession, *store.AgentRun, error) {
+	sessionQuery := tx
+	runQuery := tx
+	if tx.Dialector.Name() == "postgres" {
+		sessionQuery = sessionQuery.Clauses(clause.Locking{Strength: "UPDATE"})
+		runQuery = runQuery.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	var session store.AgentSession
+	if err := sessionQuery.Where("id = ?", sessionID).Take(&session).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil, service.ErrNotFound
+		}
+		return nil, nil, err
+	}
+	var run store.AgentRun
+	if err := runQuery.Where("id = ?", runID).Take(&run).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil, service.ErrNotFound
+		}
+		return nil, nil, err
+	}
+	return &session, &run, nil
+}
+
+func validateRunnerWriteScope(tx *gorm.DB, run *store.AgentRun) error {
+	session, current, err := lockRunnerWriteScope(tx, run.SessionID, run.ID)
+	if err != nil {
+		return err
+	}
+	if session.LatestRunID == nil || *session.LatestRunID != run.ID || current.SessionID != session.ID ||
+		current.FencingToken != run.FencingToken || current.LeaseOwner != run.LeaseOwner ||
+		current.CancelRequested || (current.Status != "running" && current.Status != "waiting_approval") ||
+		current.LeaseOwner == "" || current.LeaseExpiresAt == nil || !current.LeaseExpiresAt.After(time.Now()) {
+		return fmt.Errorf("%w: Session、owner、fencing、状态或租约已变化", service.ErrConflict)
+	}
+	return nil
+}
+
+func (r *Runner) finishRun(runID, fencing int64, owner, status, code, message string) error {
+	var location struct{ SessionID int64 }
+	if err := r.db.Model(&store.AgentRun{}).Select("session_id").Where("id = ?", runID).Take(&location).Error; err != nil {
+		return err
+	}
 	var committed *store.AgentEvent
 	now := time.Now()
 	err := r.db.Transaction(func(tx *gorm.DB) error {
 		committed = nil
-		var run store.AgentRun
-		if err := tx.First(&run, runID).Error; err != nil {
+		session, run, err := lockRunnerWriteScope(tx, location.SessionID, runID)
+		if err != nil {
 			return err
 		}
-		if run.FencingToken != fencing {
-			return fmt.Errorf("%w: 终态写入 fencing 已变化", service.ErrConflict)
+		if session.LatestRunID == nil || *session.LatestRunID != run.ID || run.SessionID != session.ID ||
+			run.FencingToken != fencing || run.LeaseOwner != owner {
+			return fmt.Errorf("%w: 终态写入 Session、owner 或 fencing 已变化", service.ErrConflict)
 		}
 		if run.Status != "queued" && run.Status != "running" && run.Status != "waiting_approval" && run.Status != "cancelling" {
 			return nil
+		}
+		if status == "cancelled" {
+			if !run.CancelRequested && run.Status != "cancelling" {
+				return fmt.Errorf("%w: 非持久取消不得写 cancelled", service.ErrConflict)
+			}
+		} else if run.CancelRequested || run.Status == "cancelling" || run.LeaseOwner == "" ||
+			run.LeaseExpiresAt == nil || !run.LeaseExpiresAt.After(now) {
+			return fmt.Errorf("%w: 非取消终态需要有效捕获租约", service.ErrConflict)
 		}
 		updates := map[string]any{
 			"status": status, "error_code": code, "error_message": message,
@@ -364,7 +421,7 @@ func (r *Runner) finishRun(runID, fencing int64, status, code, message string) e
 			"completed_at": &now, "updated_at": now,
 		}
 		result := tx.Model(&store.AgentRun{}).
-			Where("id = ? AND fencing_token = ? AND status IN ?", runID, fencing, []string{"queued", "running", "waiting_approval", "cancelling"}).
+			Where("id = ? AND fencing_token = ? AND lease_owner = ? AND status IN ?", runID, fencing, owner, []string{"queued", "running", "waiting_approval", "cancelling"}).
 			Updates(updates)
 		if result.Error != nil {
 			return result.Error
@@ -377,7 +434,6 @@ func (r *Runner) finishRun(runID, fencing int64, status, code, message string) e
 		if code != "" {
 			payload["error_code"] = code
 		}
-		var err error
 		committed, err = r.events.Append(tx, service.AppendEventInput{
 			SessionID: run.SessionID, RunID: &runID, Type: eventType,
 			SessionStatus: status, Payload: payload,
@@ -403,7 +459,7 @@ func (r *Runner) extendApprovalLease(run *store.AgentRun) error {
 	if earliest.ExpiresAt == nil {
 		return fmt.Errorf("%w: waiting Run 缺少审批到期时间", service.ErrConflict)
 	}
-	return r.runs.Heartbeat(run.ID, r.ownerID(), run.FencingToken, *earliest.ExpiresAt)
+	return r.runs.Heartbeat(run.ID, run.LeaseOwner, run.FencingToken, *earliest.ExpiresAt)
 }
 
 func (r *Runner) finalizeCancelling() error {
@@ -413,7 +469,7 @@ func (r *Runner) finalizeCancelling() error {
 		return err
 	}
 	for _, run := range runs {
-		if err := r.finishRun(run.ID, run.FencingToken, "cancelled", "", ""); err != nil && !errors.Is(err, service.ErrConflict) {
+		if err := r.finishRun(run.ID, run.FencingToken, run.LeaseOwner, "cancelled", "", ""); err != nil && !errors.Is(err, service.ErrConflict) {
 			return err
 		}
 	}

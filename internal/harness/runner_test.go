@@ -14,13 +14,26 @@ import (
 	"testing"
 	"time"
 
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 
 	"github.com/Chen-kaiyuan/Litmus/internal/config"
 	"github.com/Chen-kaiyuan/Litmus/internal/modelgateway"
 	"github.com/Chen-kaiyuan/Litmus/internal/service"
 	"github.com/Chen-kaiyuan/Litmus/internal/store"
 )
+
+type harnessSQLCapture struct{ statements []string }
+
+func (c *harnessSQLCapture) LogMode(logger.LogLevel) logger.Interface      { return c }
+func (c *harnessSQLCapture) Info(context.Context, string, ...interface{})  {}
+func (c *harnessSQLCapture) Warn(context.Context, string, ...interface{})  {}
+func (c *harnessSQLCapture) Error(context.Context, string, ...interface{}) {}
+func (c *harnessSQLCapture) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
+	statement, _ := fc()
+	c.statements = append(c.statements, statement)
+}
 
 type harnessGatewayResolver struct {
 	runtime    modelgateway.ResolvedRuntime
@@ -478,6 +491,204 @@ func (g *harnessBlockingGateway) Stream(ctx context.Context, _ modelgateway.Requ
 	<-ctx.Done()
 	close(g.done)
 	return ctx.Err()
+}
+
+type harnessControlledGateway struct {
+	started chan struct{}
+	release chan struct{}
+	result  error
+	text    string
+}
+
+func newHarnessControlledGateway(text string) *harnessControlledGateway {
+	return &harnessControlledGateway{started: make(chan struct{}), release: make(chan struct{}), text: text}
+}
+
+func (g *harnessControlledGateway) Stream(ctx context.Context, _ modelgateway.Request, emit func(modelgateway.StreamEvent) error) error {
+	close(g.started)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-g.release:
+	}
+	if g.result != nil {
+		return g.result
+	}
+	return emit(modelgateway.StreamEvent{Type: modelgateway.StreamTextDelta, Text: g.text})
+}
+
+func (f *harnessFixture) requeueAndClaim(t *testing.T, runID int64, owner string) store.AgentRun {
+	t.Helper()
+	now := time.Now()
+	if err := f.db.Model(&store.AgentRun{}).Where("id = ?", runID).Update("lease_expires_at", now.Add(-time.Second)).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.runs.RequeueExpired(now); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := f.runs.ClaimWithCredential(f.session.ID, owner, now, time.Hour, "new-generation-credential")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return *claimed
+}
+
+func TestRunnerStaleGenerationCannotFinishNewClaim(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		result    error
+		cancelOld bool
+	}{
+		{name: "成功收尾"},
+		{name: "错误收尾", result: errors.New("old generation failure")},
+		{name: "取消收尾", cancelOld: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHarnessFixture(t, nil)
+			gateway := newHarnessControlledGateway("旧执行体输出")
+			gateway.result = tc.result
+			f.gateways.runtime.Gateway = gateway
+			run := f.newRun(t, "stale 收尾", false)
+			done := make(chan error, 1)
+			go func() { done <- f.runner.Run(context.Background(), run.ID) }()
+			select {
+			case <-gateway.started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("旧执行体未进入模型")
+			}
+			old := f.currentRun(t, run.ID)
+			current := f.requeueAndClaim(t, run.ID, "new-owner")
+			if current.FencingToken <= old.FencingToken {
+				t.Fatal("新 Claim 未提升 fencing")
+			}
+			if tc.cancelOld {
+				f.runner.mu.Lock()
+				cancel := f.runner.cancels[run.ID]
+				f.runner.mu.Unlock()
+				cancel()
+			} else {
+				close(gateway.release)
+			}
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("旧执行体未退出")
+			}
+			stored := f.currentRun(t, run.ID)
+			if stored.Status != "running" || stored.FencingToken != current.FencingToken || stored.LeaseOwner != "new-owner" {
+				t.Fatalf("旧执行体污染新代际: old fencing=%d current=%+v", old.FencingToken, stored)
+			}
+			for _, eventType := range []string{"run.succeeded", "run.failed", "run.cancelled"} {
+				if got := harnessCountEvents(t, f.db, run.ID, eventType); got != 0 {
+					t.Errorf("旧执行体写入 %s=%d", eventType, got)
+				}
+			}
+		})
+	}
+}
+
+func TestRunnerCloseLeavesRunRecoverable(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{harnessTextScript("Close 后恢复")})
+	blocking := newHarnessBlockingGateway()
+	f.gateways.runtime.Gateway = blocking
+	run := f.newRun(t, "普通 Close", false)
+	if err := f.runner.Start(run.ID); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-blocking.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("模型流未启动")
+	}
+	closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := f.runner.Close(closeCtx); err != nil {
+		t.Fatal(err)
+	}
+	stored := f.currentRun(t, run.ID)
+	if stored.CancelRequested || (stored.Status != "running" && stored.Status != "waiting_approval" && stored.Status != "queued") {
+		t.Fatalf("普通 Close 写成终态或取消: %+v", stored)
+	}
+	for _, eventType := range []string{"run.cancelled", "run.failed", "run.succeeded"} {
+		if got := harnessCountEvents(t, f.db, run.ID, eventType); got != 0 {
+			t.Errorf("普通 Close 写入 %s=%d", eventType, got)
+		}
+	}
+	f.gateways.runtime.Gateway = f.mock
+	restarted := f.restartedRunner()
+	if err := restarted.RecoverStartup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	harnessWaitRunStatus(t, f.db, run.ID, "succeeded")
+	if got := len(f.mock.Requests()); got != 1 {
+		t.Fatalf("Close 后恢复模型请求数=%d, want 1", got)
+	}
+}
+
+func TestRunnerRunWriteLockScopePostgresOrder(t *testing.T) {
+	capture := &harnessSQLCapture{}
+	db, err := gorm.Open(postgres.New(postgres.Config{
+		DSN: "host=localhost user=litmus dbname=litmus sslmode=disable", PreferSimpleProtocol: true,
+	}), &gorm.Config{DryRun: true, DisableAutomaticPing: true, Logger: capture})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = lockRunnerWriteScope(db, 101, 102)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statements := strings.Join(capture.statements, "\n")
+	sessionAt := strings.Index(statements, `FROM "agent_sessions"`)
+	runAt := strings.Index(statements, `FROM "agent_runs"`)
+	if sessionAt < 0 || runAt < 0 || !(sessionAt < runAt) {
+		t.Fatalf("锁顺序不是 Session→Run: session=%d run=%d\n%s", sessionAt, runAt, statements)
+	}
+	if !strings.Contains(statements[sessionAt:runAt], "FOR UPDATE") || !strings.Contains(statements[runAt:], "FOR UPDATE") {
+		t.Fatalf("Postgres 锁 SQL 缺少 FOR UPDATE:\n%s", statements)
+	}
+}
+
+func TestRunnerFinishRunLocksSessionBeforeRun(t *testing.T) {
+	f := newHarnessFixture(t, nil)
+	run := f.newRun(t, "finish 锁顺序", false)
+	claimed, err := f.runs.ClaimWithCredential(run.SessionID, "owner", time.Now(), time.Hour, "credential")
+	if err != nil {
+		t.Fatal(err)
+	}
+	capture := &harnessSQLCapture{}
+	runner := *f.runner
+	runner.db = f.db.Session(&gorm.Session{DryRun: true, Logger: capture})
+	_ = runner.finishRun(run.ID, claimed.FencingToken, claimed.LeaseOwner, "succeeded", "", "")
+	statements := strings.Join(capture.statements, "\n")
+	sessionAt := strings.Index(statements, "SELECT * FROM `agent_sessions`")
+	runAt := strings.Index(statements, "SELECT * FROM `agent_runs`")
+	if sessionAt < 0 || runAt < 0 || !(sessionAt < runAt) {
+		t.Fatalf("finishRun 锁顺序不是 Session→Run:\n%s", statements)
+	}
+}
+
+func TestRunnerOldOwnerAndFencingCannotAppendToolEvent(t *testing.T) {
+	f := newHarnessFixture(t, nil)
+	run := f.newRun(t, "旧事件写屏障", false)
+	claimed, err := f.runs.ClaimWithCredential(run.SessionID, "old-owner", time.Now(), time.Hour, "credential")
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := f.requeueAndClaim(t, run.ID, "new-owner")
+	state := loopState{runner: f.runner, run: claimed, session: f.session}
+	call := modelgateway.ToolCall{ID: "old-event", Name: "read_prd"}
+	result := modelgateway.ToolResult{ToolCallID: call.ID, Content: "old"}
+	before := harnessCountEvents(t, f.db, run.ID, "tool.completed")
+	if err := state.appendToolEvent("tool.completed", call, result); !errors.Is(err, service.ErrConflict) {
+		t.Fatalf("旧 owner+fencing 写事件 err=%v, want ErrConflict", err)
+	}
+	if got := harnessCountEvents(t, f.db, run.ID, "tool.completed"); got != before {
+		t.Fatalf("旧 owner 写入事件 before=%d after=%d", before, got)
+	}
+	stored := f.currentRun(t, run.ID)
+	if stored.Status != "running" || stored.LeaseOwner != "new-owner" || stored.FencingToken != current.FencingToken {
+		t.Fatalf("旧事件写入影响新 Run: %+v", stored)
+	}
 }
 
 func TestRunnerMapsProductionModelSnapshot(t *testing.T) {

@@ -62,6 +62,13 @@ func (s *loopState) execute(ctx context.Context) error {
 		if err := s.validateActive(ctx); err != nil {
 			return err
 		}
+		paused, err := s.reconcileLatestToolCalls(ctx)
+		if err != nil {
+			return err
+		}
+		if paused {
+			return errWaitingApproval
+		}
 		if s.version.MaxSteps > 0 && s.steps >= s.version.MaxSteps {
 			return errBudgetExceeded
 		}
@@ -116,7 +123,7 @@ func (s *loopState) execute(ctx context.Context) error {
 		if s.version.MaxOutputTokens > 0 && s.run.OutputTokens > int64(s.version.MaxOutputTokens) {
 			return errBudgetExceeded
 		}
-		paused, err := s.processToolCalls(ctx, calls)
+		paused, err = s.processToolCalls(ctx, calls)
 		if err != nil {
 			return err
 		}
@@ -147,6 +154,186 @@ func (s *loopState) validateActive(ctx context.Context) error {
 	}
 	*s.run = current
 	return nil
+}
+
+func (s *loopState) reconcileLatestToolCalls(ctx context.Context) (bool, error) {
+	var assistant store.AgentEvent
+	err := s.runner.db.WithContext(ctx).Where("run_id = ? AND type = ?", s.run.ID, "assistant.message").
+		Order("seq DESC").Take(&assistant).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var payload assistantEventPayload
+	if err := json.Unmarshal([]byte(assistant.PayloadJSON), &payload); err != nil {
+		return false, fmt.Errorf("解析持久 assistant tool calls: %w", err)
+	}
+	if len(payload.ToolCalls) == 0 {
+		return false, nil
+	}
+	var resultEvents []store.AgentEvent
+	if err := s.runner.db.WithContext(ctx).
+		Where("run_id = ? AND seq > ? AND type IN ?", s.run.ID, assistant.Seq, []string{"tool.completed", "tool.failed", "tool.simulated"}).
+		Order("seq ASC").Find(&resultEvents).Error; err != nil {
+		return false, err
+	}
+	results := make(map[string]int, len(resultEvents))
+	for _, event := range resultEvents {
+		var toolPayload toolEventPayload
+		if err := json.Unmarshal([]byte(event.PayloadJSON), &toolPayload); err != nil {
+			return false, fmt.Errorf("解析持久工具结果: %w", err)
+		}
+		results[toolPayload.Result.ToolCallID]++
+	}
+	var actions []store.PendingAction
+	if err := s.runner.db.WithContext(ctx).Where("run_id = ?", s.run.ID).Order("id ASC").Find(&actions).Error; err != nil {
+		return false, err
+	}
+	paused := false
+	for _, call := range payload.ToolCalls {
+		if results[call.ID] > 1 {
+			return false, fmt.Errorf("%w: 工具调用 %s 有重复结果", service.ErrConflict, call.ID)
+		}
+		if results[call.ID] == 1 {
+			continue
+		}
+		action := persistedActionForCall(actions, call.ID)
+		if action == nil {
+			callPaused, err := s.processToolCalls(ctx, []modelgateway.ToolCall{call})
+			if err != nil {
+				return false, err
+			}
+			paused = paused || callPaused
+			continue
+		}
+		providerCallID, err := persistedProviderCallID(*action)
+		if err != nil {
+			return false, err
+		}
+		call.ID = providerCallID
+		switch action.Status {
+		case "pending":
+			paused = true
+			s.run.Status = "waiting_approval"
+		case "approved":
+			actionPaused, err := s.runner.resumeApproved(ctx, s.run, s.actor, action.ID)
+			if err != nil && !errors.Is(err, errApprovedActionsRemain) {
+				return false, err
+			}
+			paused = paused || actionPaused
+		case "rejected":
+			result := modelgateway.ToolResult{
+				ToolCallID: providerCallID, IsError: true,
+				Content: "approval rejected: " + action.DecisionReason,
+			}
+			if err := s.appendToolEvent("tool.failed", call, result); err != nil {
+				return false, err
+			}
+		case "executed":
+			result, err := s.rebuildExecutedResult(*action, providerCallID)
+			if err != nil {
+				return false, err
+			}
+			if action.ToolName == "propose_plan" {
+				hasPlanEvent, err := s.hasPlanApprovedEvent(action.ID)
+				if err != nil {
+					return false, err
+				}
+				if !hasPlanEvent {
+					if err := s.runner.appendResumedResult(s.run, *action, result, true); err != nil {
+						return false, err
+					}
+					continue
+				}
+			}
+			if err := s.appendToolEvent("tool.completed", call, result); err != nil {
+				return false, err
+			}
+		default:
+			return false, fmt.Errorf("%w: 工具调用 %s 的 action 状态 %s 无法恢复", service.ErrConflict, call.ID, action.Status)
+		}
+	}
+	return paused, nil
+}
+
+func persistedActionForCall(actions []store.PendingAction, providerCallID string) *store.PendingAction {
+	for i := len(actions) - 1; i >= 0; i-- {
+		if actions[i].ToolCallID == providerCallID {
+			return &actions[i]
+		}
+	}
+	for i := len(actions) - 1; i >= 0; i-- {
+		callID, err := persistedProviderCallID(actions[i])
+		if err == nil && callID == providerCallID {
+			return &actions[i]
+		}
+	}
+	return nil
+}
+
+func persistedProviderCallID(action store.PendingAction) (string, error) {
+	var snapshot service.ApprovalSnapshot
+	if err := json.Unmarshal([]byte(action.RequestSnapshotJSON), &snapshot); err != nil {
+		return "", fmt.Errorf("解析持久审批快照: %w", err)
+	}
+	if strings.TrimSpace(snapshot.ProviderToolCallID) == "" {
+		return "", fmt.Errorf("%w: action %d 缺少 provider_tool_call_id", service.ErrConflict, action.ID)
+	}
+	return snapshot.ProviderToolCallID, nil
+}
+
+func (s *loopState) rebuildExecutedResult(action store.PendingAction, providerCallID string) (modelgateway.ToolResult, error) {
+	result := modelgateway.ToolResult{ToolCallID: providerCallID}
+	switch action.ToolName {
+	case "propose_plan":
+		var arguments json.RawMessage
+		if err := json.Unmarshal([]byte(action.ArgsJSON), &arguments); err != nil {
+			return result, fmt.Errorf("解析已执行计划参数: %w", err)
+		}
+		content, err := json.Marshal(map[string]any{"plan": "approved", "arguments": arguments})
+		if err != nil {
+			return result, err
+		}
+		result.Content = string(content)
+		return result, nil
+	case "create_case":
+		var created store.TestCase
+		if err := s.runner.db.Where("origin_pending_action_id = ?", action.ID).Take(&created).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return result, fmt.Errorf("%w: executed create_case 缺少唯一来源用例", service.ErrConflict)
+			}
+			return result, err
+		}
+		content, err := json.Marshal(map[string]any{"case_id": created.ID, "title": created.Title})
+		if err != nil {
+			return result, err
+		}
+		result.Content = string(content)
+		return result, nil
+	default:
+		return result, fmt.Errorf("%w: 不支持重建 executed 工具 %s", service.ErrConflict, action.ToolName)
+	}
+}
+
+func (s *loopState) hasPlanApprovedEvent(actionID int64) (bool, error) {
+	var events []store.AgentEvent
+	if err := s.runner.db.Where("run_id = ? AND type = ?", s.run.ID, "plan.approved").Find(&events).Error; err != nil {
+		return false, err
+	}
+	for _, event := range events {
+		var payload struct {
+			ActionID int64 `json:"action_id"`
+		}
+		if err := json.Unmarshal([]byte(event.PayloadJSON), &payload); err != nil {
+			return false, err
+		}
+		if payload.ActionID == actionID {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (s *loopState) rebuildMessages(ctx context.Context) ([]modelgateway.Message, error) {
@@ -208,7 +395,7 @@ func (s *loopState) persistAssistant(text string, calls []modelgateway.ToolCall,
 		inputTokens := s.run.InputTokens + int64(usage.InputTokens)
 		outputTokens := s.run.OutputTokens + int64(usage.OutputTokens)
 		result := tx.Model(&store.AgentRun{}).
-			Where("id = ? AND fencing_token = ? AND lease_owner = ? AND status IN ?", s.run.ID, s.run.FencingToken, s.runner.ownerID(), []string{"running", "waiting_approval"}).
+			Where("id = ? AND fencing_token = ? AND lease_owner = ? AND status IN ?", s.run.ID, s.run.FencingToken, s.run.LeaseOwner, []string{"running", "waiting_approval"}).
 			Updates(map[string]any{"input_tokens": inputTokens, "output_tokens": outputTokens, "updated_at": time.Now()})
 		if result.Error != nil {
 			return result.Error
@@ -242,7 +429,7 @@ func (s *loopState) persistUsage(usage modelgateway.Usage) error {
 		inputTokens := s.run.InputTokens + int64(usage.InputTokens)
 		outputTokens := s.run.OutputTokens + int64(usage.OutputTokens)
 		result := tx.Model(&store.AgentRun{}).
-			Where("id = ? AND fencing_token = ? AND status IN ?", s.run.ID, s.run.FencingToken, []string{"running", "waiting_approval"}).
+			Where("id = ? AND fencing_token = ? AND lease_owner = ? AND status IN ?", s.run.ID, s.run.FencingToken, s.run.LeaseOwner, []string{"running", "waiting_approval"}).
 			Updates(map[string]any{"input_tokens": inputTokens, "output_tokens": outputTokens})
 		if result.Error != nil {
 			return result.Error
@@ -257,15 +444,7 @@ func (s *loopState) persistUsage(usage modelgateway.Usage) error {
 }
 
 func validateRunForEvent(tx *gorm.DB, run *store.AgentRun) error {
-	var current store.AgentRun
-	if err := tx.First(&current, run.ID).Error; err != nil {
-		return err
-	}
-	if current.FencingToken != run.FencingToken || current.CancelRequested ||
-		(current.Status != "running" && current.Status != "waiting_approval") {
-		return fmt.Errorf("%w: 事件写入时 Run 已变化", service.ErrConflict)
-	}
-	return nil
+	return validateRunnerWriteScope(tx, run)
 }
 
 func (s *loopState) appendToolEvent(eventType string, call modelgateway.ToolCall, result modelgateway.ToolResult) error {

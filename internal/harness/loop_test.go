@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"gorm.io/gorm"
+
 	"github.com/Chen-kaiyuan/Litmus/internal/modelgateway"
 	"github.com/Chen-kaiyuan/Litmus/internal/service"
 	"github.com/Chen-kaiyuan/Litmus/internal/store"
@@ -349,6 +351,133 @@ func TestRunnerRevisionResumeUsesNewProviderToolCallID(t *testing.T) {
 	}
 	if got := f.currentRun(t, revisedRun.ID).Status; got != "succeeded" {
 		t.Fatalf("revision Run status=%q", got)
+	}
+}
+
+func TestRunnerReconcilesCrashedToolCallsBeforeModel(t *testing.T) {
+	t.Run("assistant 已提交 approval 前崩溃", func(t *testing.T) {
+		f := newHarnessFixture(t, []modelgateway.Script{harnessTextScript("崩溃续跑完成")})
+		run := f.newRun(t, "assistant 后崩溃", false)
+		call := modelgateway.ToolCall{ID: "crash-before-approval", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[{"title":"persisted"}]}`)}
+		err := f.db.Transaction(func(tx *gorm.DB) error {
+			_, eventErr := f.events.Append(tx, service.AppendEventInput{
+				SessionID: run.SessionID, RunID: &run.ID, Type: "assistant.message",
+				Payload: assistantEventPayload{Content: []modelgateway.ContentPart{}, ToolCalls: []modelgateway.ToolCall{call}},
+			})
+			return eventErr
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		restarted := f.restartedRunner()
+		if err := restarted.Run(context.Background(), run.ID); err != nil {
+			t.Fatal(err)
+		}
+		if got := len(f.mock.Requests()); got != 0 {
+			t.Fatalf("未审批工具结果缺失却请求模型，请求数=%d", got)
+		}
+		action := f.pendingByCall(t, run.ID, call.ID)
+		if action.Status != "pending" || f.currentRun(t, run.ID).Status != "waiting_approval" {
+			t.Fatalf("持久 assistant 未续跑原 call: action=%+v run=%+v", action, f.currentRun(t, run.ID))
+		}
+		if got := harnessCountEvents(t, f.db, run.ID, "approval.requested"); got != 1 {
+			t.Fatalf("approval.requested=%d, want 1", got)
+		}
+		f.approve(t, &action)
+		if err := restarted.ResumeDecided(action.ID); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.executor.planCalls.Load(); got != 1 {
+			t.Fatalf("plan 执行次数=%d, want 1", got)
+		}
+		requests := f.mock.Requests()
+		if len(requests) != 1 || !harnessRequestHasToolResult(requests[0], call.ID, "approved") {
+			t.Fatalf("结果补齐前调用模型或结果错误: %+v", requests)
+		}
+		if got := harnessCountEvents(t, f.db, run.ID, "tool.completed"); got != 1 {
+			t.Fatalf("tool.completed=%d, want 1", got)
+		}
+	})
+
+	for _, tc := range []struct {
+		name     string
+		toolName string
+		callID   string
+	}{
+		{name: "plan 执行后崩溃", toolName: "propose_plan", callID: "crash-after-plan"},
+		{name: "create 执行后崩溃", toolName: "create_case", callID: "crash-after-create"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHarnessFixture(t, []modelgateway.Script{harnessTextScript("业务提交后恢复")})
+			run := f.newRun(t, tc.name, false)
+			if tc.toolName == "create_case" {
+				f.seedExecutedPlan(t, run.ID)
+			}
+			claimed, err := f.runs.ClaimWithCredential(run.SessionID, "old-owner", time.Now(), time.Hour, "credential")
+			if err != nil {
+				t.Fatal(err)
+			}
+			call := modelgateway.ToolCall{ID: tc.callID, Name: tc.toolName, Arguments: json.RawMessage(`{"steps":[],"title":"仅创建一次","project_id":"1"}`)}
+			action, err := f.actions.Request(f.actor, *claimed, call, service.ApprovalSnapshot{
+				AgentVersionID: f.version.ID, ModelSnapshot: f.version.ModelSnapshot, ToolPolicies: f.version.ToolPolicies,
+				RequesterPrincipal: service.PrincipalRef{UserID: f.actor.UserID, Source: service.SourceWeb, SessionID: f.actor.SessionID},
+				ProjectID:          f.session.ProjectID,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = f.db.Transaction(func(tx *gorm.DB) error {
+				var appendErr error
+				_, appendErr = f.events.Append(tx, service.AppendEventInput{
+					SessionID: run.SessionID, RunID: &run.ID, Type: "assistant.message",
+					Payload: assistantEventPayload{Content: []modelgateway.ContentPart{}, ToolCalls: []modelgateway.ToolCall{call}},
+				})
+				return appendErr
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.approve(t, action)
+			if tc.toolName == "propose_plan" {
+				if _, err := f.executor.ExecuteApprovedPlan(context.Background(), action.ID, claimed.FencingToken); err != nil {
+					t.Fatal(err)
+				}
+			} else if _, err := f.executor.ExecuteApprovedCreate(context.Background(), action.ID, claimed.FencingToken); err != nil {
+				t.Fatal(err)
+			}
+			beforePlans, beforeCreates := f.executor.planCalls.Load(), f.executor.createCalls.Load()
+			restarted := f.restartedRunner()
+			if err := restarted.RecoverStartup(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			harnessWaitRunStatus(t, f.db, run.ID, "succeeded")
+			if got := f.executor.planCalls.Load(); got != beforePlans {
+				t.Fatalf("已执行 plan 被重复执行: before=%d after=%d", beforePlans, got)
+			}
+			if got := f.executor.createCalls.Load(); got != beforeCreates {
+				t.Fatalf("已执行 create 被重复执行: before=%d after=%d", beforeCreates, got)
+			}
+			if tc.toolName == "create_case" && harnessCountCases(t, f.db) != 1 {
+				t.Fatalf("create 业务数=%d, want 1", harnessCountCases(t, f.db))
+			}
+			if got := f.currentRun(t, run.ID).Status; got != "succeeded" {
+				t.Fatalf("恢复未成功，Run=%+v", f.currentRun(t, run.ID))
+			}
+			if got := harnessCountEvents(t, f.db, run.ID, "tool.completed"); got != 1 {
+				t.Fatalf("重建 tool.completed=%d, want 1", got)
+			}
+			requests := f.mock.Requests()
+			wantContent := "approved"
+			if tc.toolName == "create_case" {
+				wantContent = "仅创建一次"
+			}
+			if len(requests) != 1 || !harnessRequestHasToolResult(requests[0], tc.callID, wantContent) {
+				t.Fatalf("恢复 Request 未使用持久重建结果: %+v", requests)
+			}
+			if got := f.currentRun(t, run.ID).Status; got != "succeeded" {
+				t.Fatalf("恢复后 Run status=%q", got)
+			}
+		})
 	}
 }
 
