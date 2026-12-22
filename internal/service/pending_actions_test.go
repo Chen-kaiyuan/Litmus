@@ -123,6 +123,28 @@ func newPendingCreateCaseAction(t *testing.T) (*pendingApprovalFixture, *store.P
 	return f, action
 }
 
+func newPendingRevisionFixture(t *testing.T) (*pendingApprovalFixture, *store.PendingAction, *store.AgentRun, *AgentRunService) {
+	t.Helper()
+	f, old := newPendingCreateCaseAction(t)
+	if err := f.svc.Decide(f.requester, old.ID, decisionInput(old, "approved")); err != nil {
+		t.Fatal(err)
+	}
+	runSvc := NewAgentRunService(f.svc.db, f.svc.events)
+	runSvc.now = f.svc.now
+	newRun, err := runSvc.Create(f.requester, CreateAgentRunInput{
+		SessionID: f.run.SessionID, Input: "修改已审批参数", ClientRequestID: "approval-revision-request-0001",
+		RevisionOfActionID: &old.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := runSvc.Claim(newRun.SessionID, "revision-owner", f.svc.now(), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f, old, claimed, runSvc
+}
+
 func readPendingAction(t *testing.T, db *gorm.DB, id int64) store.PendingAction {
 	t.Helper()
 	var action store.PendingAction
@@ -161,6 +183,138 @@ func TestPendingActionCanonicalArgumentsAndTimeoutSnapshot(t *testing.T) {
 	if readRunStatus(t, first.svc.db, first.run.ID) != "waiting_approval" ||
 		readAgentSessionRow(t, first.svc.db, first.run.SessionID).Status != "waiting_approval" {
 		t.Fatal("Request 未同步 waiting_approval 投影")
+	}
+}
+
+func TestPendingActionRequestRequiresExactLeasedRun(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*store.AgentRun)
+	}{
+		{name: "仅 ID", mutate: func(run *store.AgentRun) { *run = store.AgentRun{ID: run.ID} }},
+		{name: "缺失 SessionID", mutate: func(run *store.AgentRun) { run.SessionID = 0 }},
+		{name: "错误 SessionID", mutate: func(run *store.AgentRun) { run.SessionID++ }},
+		{name: "缺失 fencing", mutate: func(run *store.AgentRun) { run.FencingToken = 0 }},
+		{name: "错误 fencing", mutate: func(run *store.AgentRun) { run.FencingToken++ }},
+		{name: "缺失 owner", mutate: func(run *store.AgentRun) { run.LeaseOwner = "" }},
+		{name: "错误 owner", mutate: func(run *store.AgentRun) { run.LeaseOwner = "wrong-owner" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPendingApprovalFixture(t)
+			argument := *f.run
+			tc.mutate(&argument)
+			beforeSeq := readLastSeq(t, f.svc.db, f.run.SessionID)
+			_, err := f.svc.Request(f.requester, argument, modelgateway.ToolCall{
+				ID: "bound-request", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`),
+			}, f.snapshot)
+			if !errors.Is(err, ErrConflict) {
+				t.Errorf("Request err=%v, want ErrConflict", err)
+			}
+			var count int64
+			if err := f.svc.db.Model(&store.PendingAction{}).Count(&count).Error; err != nil {
+				t.Fatal(err)
+			}
+			if count != 0 || readLastSeq(t, f.svc.db, f.run.SessionID) != beforeSeq {
+				t.Errorf("非法 Run 绑定产生部分写入: actions=%d", count)
+			}
+		})
+	}
+}
+
+func TestPendingActionReviseRequiresExactRunningLeasedRun(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*store.AgentRun)
+	}{
+		{name: "仅 ID", mutate: func(run *store.AgentRun) { *run = store.AgentRun{ID: run.ID} }},
+		{name: "缺失 SessionID", mutate: func(run *store.AgentRun) { run.SessionID = 0 }},
+		{name: "错误 SessionID", mutate: func(run *store.AgentRun) { run.SessionID++ }},
+		{name: "缺失 fencing", mutate: func(run *store.AgentRun) { run.FencingToken = 0 }},
+		{name: "错误 fencing", mutate: func(run *store.AgentRun) { run.FencingToken++ }},
+		{name: "缺失 owner", mutate: func(run *store.AgentRun) { run.LeaseOwner = "" }},
+		{name: "错误 owner", mutate: func(run *store.AgentRun) { run.LeaseOwner = "wrong-owner" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, old, claimed, _ := newPendingRevisionFixture(t)
+			argument := *claimed
+			tc.mutate(&argument)
+			beforeSeq := readLastSeq(t, f.svc.db, claimed.SessionID)
+			_, err := f.svc.Revise(f.requester, old.ID, argument, modelgateway.ToolCall{
+				ID: "bound-revision", Name: "create_case", Arguments: json.RawMessage(`{"title":"修订"}`),
+			})
+			if !errors.Is(err, ErrConflict) {
+				t.Errorf("Revise err=%v, want ErrConflict", err)
+			}
+			var count int64
+			if err := f.svc.db.Model(&store.PendingAction{}).Where("run_id = ?", claimed.ID).Count(&count).Error; err != nil {
+				t.Fatal(err)
+			}
+			if count != 0 || readLastSeq(t, f.svc.db, claimed.SessionID) != beforeSeq {
+				t.Errorf("非法 newRun 绑定产生部分写入: actions=%d", count)
+			}
+		})
+	}
+}
+
+func TestPendingActionRequestRejectsRequeuedAndExpiredRuns(t *testing.T) {
+	t.Run("requeued 无租约", func(t *testing.T) {
+		f := newPendingApprovalFixture(t)
+		runSvc := NewAgentRunService(f.svc.db, f.svc.events)
+		runSvc.now = f.svc.now
+		shortLease := f.svc.now().Add(time.Minute)
+		if err := runSvc.Heartbeat(f.run.ID, f.run.LeaseOwner, f.run.FencingToken, shortLease); err != nil {
+			t.Fatal(err)
+		}
+		requeueAt := shortLease.Add(time.Nanosecond)
+		if _, err := runSvc.RequeueExpired(requeueAt); err != nil {
+			t.Fatal(err)
+		}
+		argument := readAgentRunRow(t, f.svc.db, f.run.ID)
+		f.svc.now = func() time.Time { return requeueAt }
+		if _, err := f.svc.Request(f.requester, argument, modelgateway.ToolCall{
+			ID: "queued-request", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`),
+		}, f.snapshot); !errors.Is(err, ErrConflict) {
+			t.Errorf("queued Request err=%v, want ErrConflict", err)
+		}
+	})
+	t.Run("租约到期", func(t *testing.T) {
+		f := newPendingApprovalFixture(t)
+		expiredAt := f.svc.now().Add(-time.Nanosecond)
+		if err := f.svc.db.Model(&store.AgentRun{}).Where("id = ?", f.run.ID).
+			Update("lease_expires_at", &expiredAt).Error; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.svc.Request(f.requester, *f.run, modelgateway.ToolCall{
+			ID: "expired-request", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`),
+		}, f.snapshot); !errors.Is(err, ErrConflict) {
+			t.Errorf("过期租约 Request err=%v, want ErrConflict", err)
+		}
+	})
+}
+
+func TestPendingActionReviseRejectsNonRunningRun(t *testing.T) {
+	for _, status := range []string{"queued", "waiting_approval"} {
+		t.Run(status, func(t *testing.T) {
+			f, old, claimed, _ := newPendingRevisionFixture(t)
+			updates := map[string]any{"status": status}
+			if status == "queued" {
+				updates["lease_owner"] = ""
+				updates["lease_expires_at"] = nil
+			}
+			if err := f.svc.db.Model(&store.AgentRun{}).Where("id = ?", claimed.ID).Updates(updates).Error; err != nil {
+				t.Fatal(err)
+			}
+			argument := readAgentRunRow(t, f.svc.db, claimed.ID)
+			beforeSeq := readLastSeq(t, f.svc.db, claimed.SessionID)
+			if _, err := f.svc.Revise(f.requester, old.ID, argument, modelgateway.ToolCall{
+				ID: "non-running-revision", Name: "create_case", Arguments: json.RawMessage(`{"title":"修订"}`),
+			}); !errors.Is(err, ErrConflict) {
+				t.Errorf("%s Revise err=%v, want ErrConflict", status, err)
+			}
+			if readLastSeq(t, f.svc.db, claimed.SessionID) != beforeSeq {
+				t.Errorf("%s Revise 写入了事件", status)
+			}
+		})
 	}
 }
 
@@ -304,6 +458,43 @@ func TestApprovalConcurrentDecisionsHaveSingleWinner(t *testing.T) {
 	assertNoBusinessWrites(t, f.svc.db)
 }
 
+func TestApprovalDecisionWaitsForAllPendingActions(t *testing.T) {
+	for _, decisions := range [][]string{{"approved", "rejected"}, {"rejected", "approved"}} {
+		t.Run(decisions[0]+"后"+decisions[1], func(t *testing.T) {
+			f, first := newPendingCreateCaseAction(t)
+			second, err := f.svc.Request(f.requester, *f.run, modelgateway.ToolCall{
+				ID: "second-pending", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[{"title":"second"}]}`),
+			}, f.snapshot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			beforeSeq := readLastSeq(t, f.svc.db, f.run.SessionID)
+			if err := f.svc.Decide(f.requester, first.ID, decisionInput(first, decisions[0])); err != nil {
+				t.Fatalf("第一个决定: %v", err)
+			}
+			if got := readRunStatus(t, f.svc.db, f.run.ID); got != "waiting_approval" {
+				t.Errorf("仍有 pending 时 Run status=%q, want waiting_approval", got)
+			}
+			if got := readAgentSessionRow(t, f.svc.db, f.run.SessionID); got.Status != "waiting_approval" || got.LastSeq != beforeSeq+1 {
+				t.Errorf("第一个决定的事件投影=%+v, want waiting_approval seq=%d", got, beforeSeq+1)
+			}
+			if got := readPendingAction(t, f.svc.db, second.ID).Status; got != "pending" {
+				t.Fatalf("第二个 action 被提前关闭为 %q", got)
+			}
+			if err := f.svc.Decide(f.requester, second.ID, decisionInput(second, decisions[1])); err != nil {
+				t.Fatalf("最后一个决定: %v", err)
+			}
+			if got := readRunStatus(t, f.svc.db, f.run.ID); got != "running" {
+				t.Errorf("零 pending 后 Run status=%q, want running", got)
+			}
+			if got := readAgentSessionRow(t, f.svc.db, f.run.SessionID); got.Status != "running" || got.LastSeq != beforeSeq+2 {
+				t.Errorf("最后决定的事件投影=%+v, want running seq=%d", got, beforeSeq+2)
+			}
+			assertNoBusinessWrites(t, f.svc.db)
+		})
+	}
+}
+
 func TestApprovalRejectionDoesNotWriteCase(t *testing.T) {
 	f, action := newPendingCreateCaseAction(t)
 	if err := f.svc.Decide(f.requester, action.ID, DecisionInput{
@@ -324,6 +515,62 @@ func TestApprovalRejectionDoesNotWriteCase(t *testing.T) {
 	if readLastSeq(t, f.svc.db, f.run.SessionID) != beforeSeq || countRunEvents(t, f.svc.db, f.run.ID, "approval.rejected") != 1 {
 		t.Fatal("重复决策追加了事件或投影")
 	}
+}
+
+func TestPendingActionReviseRequiresPersistedRevisionSource(t *testing.T) {
+	t.Run("新 Run 以 A 为来源却修订 B", func(t *testing.T) {
+		f, source := newPendingCreateCaseAction(t)
+		other, err := f.svc.Request(f.requester, *f.run, modelgateway.ToolCall{
+			ID: "other-create-call", Name: "create_case", Arguments: json.RawMessage(`{"title":"另一个审批"}`),
+		}, f.snapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runSvc := NewAgentRunService(f.svc.db, f.svc.events)
+		runSvc.now = f.svc.now
+		newRun, err := runSvc.Create(f.requester, CreateAgentRunInput{
+			SessionID: f.run.SessionID, Input: "仅修订 A", ClientRequestID: "wrong-revision-source-0001",
+			RevisionOfActionID: &source.ID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		claimed, err := runSvc.Claim(newRun.SessionID, "revision-owner", f.svc.now(), time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		claimed.InputJSON = fmt.Sprintf(`{"input":"伪造调用方来源","dry_run":false,"revision_of_action_id":%d}`, other.ID)
+		beforeSeq := readLastSeq(t, f.svc.db, claimed.SessionID)
+		_, err = f.svc.Revise(f.requester, other.ID, *claimed, modelgateway.ToolCall{
+			ID: "wrong-source-revision", Name: "create_case", Arguments: json.RawMessage(`{"title":"错误来源"}`),
+		})
+		if !errors.Is(err, ErrConflict) {
+			t.Errorf("Revise err=%v, want ErrConflict", err)
+		}
+		var count int64
+		if err := f.svc.db.Model(&store.PendingAction{}).Where("run_id = ?", claimed.ID).Count(&count).Error; err != nil {
+			t.Fatal(err)
+		}
+		if count != 0 || readLastSeq(t, f.svc.db, claimed.SessionID) != beforeSeq {
+			t.Errorf("错误来源 Revise 产生部分写入: actions=%d", count)
+		}
+	})
+	t.Run("持久化 InputJSON 缺失来源", func(t *testing.T) {
+		f, old, claimed, _ := newPendingRevisionFixture(t)
+		if err := f.svc.db.Model(&store.AgentRun{}).Where("id = ?", claimed.ID).
+			Update("input_json", `{"input":"缺失来源","dry_run":false}`).Error; err != nil {
+			t.Fatal(err)
+		}
+		beforeSeq := readLastSeq(t, f.svc.db, claimed.SessionID)
+		if _, err := f.svc.Revise(f.requester, old.ID, *claimed, modelgateway.ToolCall{
+			ID: "missing-source-revision", Name: "create_case", Arguments: json.RawMessage(`{"title":"缺失来源"}`),
+		}); !errors.Is(err, ErrConflict) {
+			t.Errorf("缺失来源 Revise err=%v, want ErrConflict", err)
+		}
+		if readLastSeq(t, f.svc.db, claimed.SessionID) != beforeSeq {
+			t.Error("缺失来源 Revise 写入了事件")
+		}
+	})
 }
 
 func TestPendingActionReviseSupersedesOldApprovalAndUsesStableCallID(t *testing.T) {
@@ -512,6 +759,41 @@ func TestApprovalDecisionUsesCurrentResolvedPermissions(t *testing.T) {
 	}
 	if readLastSeq(t, f.svc.db, f.run.SessionID) != beforeSeq {
 		t.Fatal("权限拒绝后写入了事件")
+	}
+}
+
+func TestApprovalDecisionRejectsRequeuedRunWithoutLease(t *testing.T) {
+	f, action := newPendingCreateCaseAction(t)
+	runSvc := NewAgentRunService(f.svc.db, f.svc.events)
+	runSvc.now = f.svc.now
+	shortLease := f.svc.now().Add(time.Minute)
+	if err := runSvc.Heartbeat(f.run.ID, f.run.LeaseOwner, f.run.FencingToken, shortLease); err != nil {
+		t.Fatal(err)
+	}
+	requeueAt := shortLease.Add(time.Nanosecond)
+	ids, err := runSvc.RequeueExpired(requeueAt)
+	if err != nil || len(ids) != 1 || ids[0] != f.run.ID {
+		t.Fatalf("RequeueExpired ids=%v err=%v", ids, err)
+	}
+	requeued := readAgentRunRow(t, f.svc.db, f.run.ID)
+	if requeued.Status != "queued" || requeued.LeaseOwner != "" || requeued.LeaseExpiresAt != nil {
+		t.Fatalf("Requeue 前置状态异常: %+v", requeued)
+	}
+	beforeSeq := readLastSeq(t, f.svc.db, f.run.SessionID)
+	f.svc.now = func() time.Time { return requeueAt }
+	decisionErr := f.svc.Decide(f.requester, action.ID, decisionInput(action, "approved"))
+	after := readAgentRunRow(t, f.svc.db, f.run.ID)
+	if !errors.Is(decisionErr, ErrConflict) {
+		t.Errorf("Requeue 后 Decide err=%v, want ErrConflict", decisionErr)
+	}
+	if after.Status != "queued" || after.LeaseOwner != "" || after.LeaseExpiresAt != nil {
+		t.Errorf("Decide 产生无租约 running 或改写 queued Run: %+v", after)
+	}
+	if got := readPendingAction(t, f.svc.db, action.ID).Status; got != "pending" {
+		t.Errorf("Requeue 后 action status=%q, want pending", got)
+	}
+	if got := readLastSeq(t, f.svc.db, f.run.SessionID); got != beforeSeq {
+		t.Errorf("Requeue 后 Decide 追加事件: before=%d after=%d", beforeSeq, got)
 	}
 }
 

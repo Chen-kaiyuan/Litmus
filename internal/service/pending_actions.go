@@ -136,20 +136,29 @@ func normalizePendingActionTransactionError(err error) error {
 	return err
 }
 
-func validatePendingActionRun(run *store.AgentRun, now time.Time) error {
-	if run == nil || run.FencingToken <= 0 || run.CancelRequested || !containsAgentRunStatus(agentRunOpenStatuses, run.Status) {
-		return fmt.Errorf("%w: Agent Run 已取消、终态或 fencing 无效", ErrConflict)
+func validatePendingActionRun(run *store.AgentRun, now time.Time, allowedStatuses ...string) error {
+	if run == nil || run.FencingToken <= 0 || run.CancelRequested || !containsAgentRunStatus(allowedStatuses, run.Status) ||
+		strings.TrimSpace(run.LeaseOwner) == "" || run.LeaseExpiresAt == nil || !run.LeaseExpiresAt.After(now) {
+		return fmt.Errorf("%w: Agent Run 状态、取消标记、fencing 或租约无效", ErrConflict)
 	}
-	if run.LeaseExpiresAt != nil && !run.LeaseExpiresAt.After(now) {
-		return fmt.Errorf("%w: Agent Run 租约已过期", ErrConflict)
+	return nil
+}
+
+func validateApprovalDecisionRun(run *store.AgentRun, now time.Time) error {
+	if run == nil || run.Status != "waiting_approval" || run.FencingToken <= 0 || run.CancelRequested ||
+		strings.TrimSpace(run.LeaseOwner) == "" || run.LeaseExpiresAt == nil || !run.LeaseExpiresAt.After(now) {
+		return fmt.Errorf("%w: 只有具有有效租约的 waiting_approval Run 可以审批", ErrConflict)
 	}
 	return nil
 }
 
 func validateRunArgument(current store.AgentRun, argument store.AgentRun) error {
-	if current.ID != argument.ID || (argument.SessionID != 0 && current.SessionID != argument.SessionID) ||
-		(argument.FencingToken != 0 && current.FencingToken != argument.FencingToken) {
-		return fmt.Errorf("%w: Agent Run 快照已变化", ErrConflict)
+	if argument.ID <= 0 || argument.SessionID <= 0 || argument.FencingToken <= 0 || strings.TrimSpace(argument.LeaseOwner) == "" {
+		return fmt.Errorf("%w: Agent Run 必须提供正数 SessionID、fencing token 和非空 owner", ErrConflict)
+	}
+	if current.ID != argument.ID || current.SessionID != argument.SessionID ||
+		current.FencingToken != argument.FencingToken || current.LeaseOwner != argument.LeaseOwner {
+		return fmt.Errorf("%w: Agent Run 快照或租约 owner 已变化", ErrConflict)
 	}
 	return nil
 }
@@ -247,7 +256,7 @@ func (s *PendingActionService) Request(actor *Identity, run store.AgentRun, call
 		if err := validateRunArgument(*currentRun, run); err != nil {
 			return err
 		}
-		if err := validatePendingActionRun(currentRun, now); err != nil {
+		if err := validatePendingActionRun(currentRun, now, "running", "waiting_approval"); err != nil {
 			return err
 		}
 		session, err := lockPendingActionSession(tx, currentRun)
@@ -404,7 +413,7 @@ func (s *PendingActionService) Decide(actor *Identity, actionID int64, in Decisi
 		if action.RunID != run.ID {
 			return fmt.Errorf("%w: Pending Action Run 已变化", ErrConflict)
 		}
-		if err := validatePendingActionRun(run, now); err != nil {
+		if err := validateApprovalDecisionRun(run, now); err != nil {
 			return err
 		}
 		if action.Status != "pending" {
@@ -438,14 +447,23 @@ func (s *PendingActionService) Decide(actor *Identity, actionID int64, in Decisi
 		if result.RowsAffected != 1 {
 			return fmt.Errorf("%w: Pending Action 已被其他审批者处理", ErrConflict)
 		}
+		var remainingPending int64
+		if err := tx.Model(&store.PendingAction{}).Where("run_id = ? AND status = ?", run.ID, "pending").
+			Count(&remainingPending).Error; err != nil {
+			return fmt.Errorf("统计剩余 pending Action: %w", err)
+		}
+		nextStatus := "waiting_approval"
+		if remainingPending == 0 {
+			nextStatus = "running"
+		}
 		if err := updateAgentRunFenced(tx, run.ID, run.FencingToken, []string{run.Status}, map[string]any{
-			"status": "running", "updated_at": now,
+			"status": nextStatus, "updated_at": now,
 		}); err != nil {
 			return err
 		}
 		currentRunID := run.ID
 		return s.appendEvent(tx, &committed, AppendEventInput{
-			SessionID: session.ID, RunID: &currentRunID, Type: "approval." + in.Decision, SessionStatus: "running",
+			SessionID: session.ID, RunID: &currentRunID, Type: "approval." + in.Decision, SessionStatus: nextStatus,
 			Payload: map[string]any{
 				"action_id": action.ID, "revision": action.Revision, "args_sha256": action.ArgsSHA256,
 				"decided_by": resolved.UserID, "reason": in.Reason,
@@ -495,8 +513,13 @@ func (s *PendingActionService) Revise(actor *Identity, actionID int64, newRun st
 		if err := validateRunArgument(*currentRun, newRun); err != nil {
 			return err
 		}
-		if err := validatePendingActionRun(currentRun, now); err != nil {
+		if err := validatePendingActionRun(currentRun, now, "running"); err != nil {
 			return err
+		}
+		var input agentRunInputSnapshot
+		if err := json.Unmarshal([]byte(currentRun.InputJSON), &input); err != nil ||
+			input.RevisionOfActionID == nil || *input.RevisionOfActionID != actionID {
+			return fmt.Errorf("%w: 持久化 newRun 的 revision_of_action_id 与当前 Action 不匹配", ErrConflict)
 		}
 		oldAction, err := lockPendingAction(tx, actionID)
 		if err != nil {
