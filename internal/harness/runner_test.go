@@ -418,6 +418,15 @@ func (f *harnessFixture) approve(t *testing.T, action *store.PendingAction) {
 	}
 }
 
+func (f *harnessFixture) reject(t *testing.T, action *store.PendingAction, reason string) {
+	t.Helper()
+	if err := f.actions.Decide(f.actor, action.ID, service.DecisionInput{
+		Revision: action.Revision, ArgsSHA256: action.ArgsSHA256, Decision: "rejected", Reason: reason,
+	}); err != nil {
+		t.Fatalf("拒绝 action %d: %v", action.ID, err)
+	}
+}
+
 func harnessTextScript(text string) modelgateway.Script {
 	return modelgateway.Script{Events: []modelgateway.StreamEvent{{Type: modelgateway.StreamTextDelta, Text: text}}}
 }
@@ -688,6 +697,106 @@ func TestRunnerOldOwnerAndFencingCannotAppendToolEvent(t *testing.T) {
 	stored := f.currentRun(t, run.ID)
 	if stored.Status != "running" || stored.LeaseOwner != "new-owner" || stored.FencingToken != current.FencingToken {
 		t.Fatalf("旧事件写入影响新 Run: %+v", stored)
+	}
+}
+
+type harnessIdentityResolver struct {
+	delegate IdentityResolver
+	started  chan struct{}
+	once     sync.Once
+}
+
+func (r *harnessIdentityResolver) Resolve(ctx context.Context, ref service.PrincipalRef) (*service.Identity, error) {
+	if r.started != nil {
+		r.once.Do(func() { close(r.started) })
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return r.delegate.Resolve(ctx, ref)
+}
+
+func TestRunnerClaimedResolveCancellationRemainsRecoverable(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		parentCancel bool
+	}{
+		{name: "Close"},
+		{name: "父取消", parentCancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHarnessFixture(t, []modelgateway.Script{harnessTextScript("Resolve 取消后恢复")})
+			blocking := &harnessIdentityResolver{delegate: f.runner.identities, started: make(chan struct{})}
+			f.runner.identities = blocking
+			run := f.newRun(t, tc.name, false)
+			parent, cancelParent := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			if tc.parentCancel {
+				go func() { done <- f.runner.Run(parent, run.ID) }()
+			} else {
+				if err := f.runner.Start(run.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case <-blocking.started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("IdentityResolver 未进入阻塞")
+			}
+			claimed := f.currentRun(t, run.ID)
+			if claimed.Status != "running" || claimed.LeaseOwner == "" {
+				t.Fatalf("测试未在 Claim 后阻塞: %+v", claimed)
+			}
+			if tc.parentCancel {
+				cancelParent()
+				select {
+				case <-done:
+				case <-time.After(2 * time.Second):
+					t.Fatal("父取消后 Runner 未退出")
+				}
+			} else {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				if err := f.runner.Close(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stored := f.currentRun(t, run.ID)
+			if stored.CancelRequested || stored.Status != "running" {
+				t.Fatalf("内部 Resolve 取消写成终态: %+v", stored)
+			}
+			for _, eventType := range []string{"run.failed", "run.cancelled", "run.succeeded"} {
+				if got := harnessCountEvents(t, f.db, run.ID, eventType); got != 0 {
+					t.Errorf("内部 Resolve 取消写入 %s=%d", eventType, got)
+				}
+			}
+			blocking.started = nil
+			restarted := f.restartedRunner()
+			if err := restarted.RecoverStartup(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			harnessWaitRunStatus(t, f.db, run.ID, "succeeded")
+			if got := len(f.mock.Requests()); got != 1 {
+				t.Fatalf("Resolve 取消恢复模型请求数=%d", got)
+			}
+		})
+	}
+}
+
+func TestRunnerIdentityResolverBusinessErrorFailsRun(t *testing.T) {
+	f := newHarnessFixture(t, nil)
+	run := f.newRun(t, "Resolver 业务错误", false)
+	if err := f.db.Where("id = ?", f.actor.SessionID).Delete(&store.Session{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.runner.Run(context.Background(), run.ID); err == nil {
+		t.Fatal("Resolver 业务错误被吞掉")
+	}
+	stored := f.currentRun(t, run.ID)
+	if stored.Status != "failed" || stored.ErrorCode != "identity_unavailable" {
+		t.Fatalf("Resolver 业务错误未 failed: %+v", stored)
+	}
+	if got := harnessCountEvents(t, f.db, run.ID, "run.failed"); got != 1 {
+		t.Fatalf("run.failed=%d, want 1", got)
 	}
 }
 

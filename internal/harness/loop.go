@@ -350,6 +350,33 @@ func (s *loopState) rebuildMessages(ctx context.Context) ([]modelgateway.Message
 	if err := s.runner.db.WithContext(ctx).Where("session_id = ?", s.session.ID).Order("seq ASC").Find(&events).Error; err != nil {
 		return nil, err
 	}
+	resolvedCalls := make(map[string]bool)
+	for _, event := range events {
+		if event.Type != "tool.completed" && event.Type != "tool.failed" && event.Type != "tool.simulated" {
+			continue
+		}
+		var payload toolEventPayload
+		if err := json.Unmarshal([]byte(event.PayloadJSON), &payload); err != nil {
+			return nil, fmt.Errorf("解析历史工具结果: %w", err)
+		}
+		resolvedCalls[payload.Result.ToolCallID] = true
+	}
+	var actions []store.PendingAction
+	if err := s.runner.db.WithContext(ctx).Model(&store.PendingAction{}).
+		Joins("JOIN agent_runs ON agent_runs.id = pending_actions.run_id").
+		Where("agent_runs.session_id = ?", s.session.ID).Find(&actions).Error; err != nil {
+		return nil, err
+	}
+	supersededCalls := make(map[string]bool)
+	for _, action := range actions {
+		if action.Status != "superseded" {
+			continue
+		}
+		supersededCalls[action.ToolCallID] = true
+		if providerCallID, err := persistedProviderCallID(action); err == nil {
+			supersededCalls[providerCallID] = true
+		}
+	}
 	for _, event := range events {
 		switch event.Type {
 		case "message.user":
@@ -367,8 +394,19 @@ func (s *loopState) rebuildMessages(ctx context.Context) ([]modelgateway.Message
 			if err := json.Unmarshal([]byte(event.PayloadJSON), &payload); err != nil {
 				return nil, fmt.Errorf("重建助手消息: %w", err)
 			}
+			calls := make([]modelgateway.ToolCall, 0, len(payload.ToolCalls))
+			for _, call := range payload.ToolCalls {
+				oldRunCall := event.RunID != nil && *event.RunID != s.run.ID
+				if oldRunCall && !resolvedCalls[call.ID] && supersededCalls[call.ID] {
+					continue
+				}
+				calls = append(calls, call)
+			}
+			if len(payload.Content) == 0 && len(calls) == 0 {
+				continue
+			}
 			messages = append(messages, modelgateway.Message{
-				Role: modelgateway.RoleAssistant, Content: payload.Content, ToolCalls: payload.ToolCalls,
+				Role: modelgateway.RoleAssistant, Content: payload.Content, ToolCalls: calls,
 			})
 		case "tool.completed", "tool.failed", "tool.simulated":
 			var payload toolEventPayload
@@ -379,7 +417,37 @@ func (s *loopState) rebuildMessages(ctx context.Context) ([]modelgateway.Message
 			messages = append(messages, modelgateway.Message{Role: modelgateway.RoleTool, ToolResult: &result})
 		}
 	}
+	if err := validateToolMessageProtocol(messages); err != nil {
+		return nil, err
+	}
 	return messages, nil
+}
+
+func validateToolMessageProtocol(messages []modelgateway.Message) error {
+	pending := make(map[string]bool)
+	for _, message := range messages {
+		if message.Role == modelgateway.RoleAssistant && len(message.ToolCalls) > 0 {
+			if len(pending) > 0 {
+				return fmt.Errorf("%w: 历史 assistant tool calls 尚未结清", service.ErrConflict)
+			}
+			for _, call := range message.ToolCalls {
+				if call.ID == "" || pending[call.ID] {
+					return fmt.Errorf("%w: 历史 tool call ID 为空或重复", service.ErrConflict)
+				}
+				pending[call.ID] = true
+			}
+		}
+		if message.Role == modelgateway.RoleTool {
+			if message.ToolResult == nil || !pending[message.ToolResult.ToolCallID] {
+				return fmt.Errorf("%w: 历史 tool result 没有对应未完成 call", service.ErrConflict)
+			}
+			delete(pending, message.ToolResult.ToolCallID)
+		}
+	}
+	if len(pending) > 0 {
+		return fmt.Errorf("%w: 实际发送历史仍有悬空 tool calls", service.ErrConflict)
+	}
+	return nil
 }
 
 func (s *loopState) persistAssistant(text string, calls []modelgateway.ToolCall, usage modelgateway.Usage) error {

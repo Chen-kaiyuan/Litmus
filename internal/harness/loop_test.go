@@ -354,6 +354,163 @@ func TestRunnerRevisionResumeUsesNewProviderToolCallID(t *testing.T) {
 	}
 }
 
+func TestRunnerRejectedApprovalWakesModelWithoutBusiness(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		calls []modelgateway.ToolCall
+	}{
+		{name: "唯一 ask", calls: []modelgateway.ToolCall{{ID: "reject-one", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`)}}},
+		{name: "多个 ask 全拒绝", calls: []modelgateway.ToolCall{
+			{ID: "reject-a", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[{"title":"A"}]}`)},
+			{ID: "reject-b", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[{"title":"B"}]}`)},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHarnessFixture(t, []modelgateway.Script{harnessToolsScript(tc.calls...), harnessTextScript("拒绝后继续")})
+			run := f.newRun(t, tc.name, false)
+			if err := f.runner.Run(context.Background(), run.ID); err != nil {
+				t.Fatal(err)
+			}
+			for _, call := range tc.calls {
+				action := f.pendingByCall(t, run.ID, call.ID)
+				f.reject(t, &action, "not needed")
+			}
+			for _, call := range tc.calls {
+				action := f.pendingByCall(t, run.ID, call.ID)
+				if err := f.runner.ResumeDecided(action.ID); err != nil {
+					t.Fatalf("rejected 唤醒 %s: %v", call.ID, err)
+				}
+			}
+			requests := f.mock.Requests()
+			if len(requests) != 2 {
+				t.Fatalf("拒绝后下一模型请求数=%d, want 2", len(requests))
+			}
+			for _, call := range tc.calls {
+				if !harnessRequestHasToolResult(requests[1], call.ID, "not needed") {
+					t.Fatalf("下一 Request 缺少 %s 的失败结果: %+v", call.ID, requests[1].Messages)
+				}
+			}
+			if got := f.executor.planCalls.Load(); got != 0 {
+				t.Fatalf("rejected 执行业务次数=%d", got)
+			}
+			if got := f.currentRun(t, run.ID).Status; got != "succeeded" {
+				t.Fatalf("拒绝恢复后 Run status=%q", got)
+			}
+		})
+	}
+}
+
+func TestRunnerReconcilesRejectedMissingResultBeforeModel(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{harnessTextScript("崩溃拒绝恢复")})
+	run := f.newRun(t, "rejected 缺结果", false)
+	claimed, err := f.runs.ClaimWithCredential(run.SessionID, "old-owner", time.Now(), time.Hour, "credential")
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := modelgateway.ToolCall{ID: "crash-rejected", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`)}
+	action, err := f.actions.Request(f.actor, *claimed, call, service.ApprovalSnapshot{
+		AgentVersionID: f.version.ID, ModelSnapshot: f.version.ModelSnapshot, ToolPolicies: f.version.ToolPolicies,
+		RequesterPrincipal: service.PrincipalRef{UserID: f.actor.UserID, Source: service.SourceWeb, SessionID: f.actor.SessionID},
+		ProjectID:          f.session.ProjectID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = f.db.Transaction(func(tx *gorm.DB) error {
+		_, appendErr := f.events.Append(tx, service.AppendEventInput{
+			SessionID: run.SessionID, RunID: &run.ID, Type: "assistant.message",
+			Payload: assistantEventPayload{Content: []modelgateway.ContentPart{}, ToolCalls: []modelgateway.ToolCall{call}},
+		})
+		return appendErr
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.reject(t, action, "crash rejected")
+	restarted := f.restartedRunner()
+	if err := restarted.RecoverStartup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	harnessWaitRunStatus(t, f.db, run.ID, "succeeded")
+	requests := f.mock.Requests()
+	if len(requests) != 1 || !harnessRequestHasToolResult(requests[0], call.ID, "crash rejected") {
+		t.Fatalf("rejected 缺结果未补齐就继续/未继续: %+v", requests)
+	}
+	if got := f.executor.planCalls.Load(); got != 0 {
+		t.Fatalf("rejected 崩溃恢复执行业务=%d", got)
+	}
+	if got := harnessCountEvents(t, f.db, run.ID, "tool.failed"); got != 1 {
+		t.Fatalf("tool.failed=%d, want 1", got)
+	}
+	if got := f.currentRun(t, run.ID).Status; got != "succeeded" {
+		t.Fatalf("rejected 恢复后 Run status=%q", got)
+	}
+}
+
+func TestRunnerRevisionFirstRequestHasNoDanglingToolCalls(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{
+		harnessToolScript(modelgateway.ToolCall{ID: "revision-old-A", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[{"title":"A"}]}`)}),
+		harnessTextScript("revision 首次请求完成"),
+	})
+	oldRun := f.newRun(t, "revision A", false)
+	if err := f.runner.Run(context.Background(), oldRun.ID); err != nil {
+		t.Fatal(err)
+	}
+	oldAction := f.pendingByCall(t, oldRun.ID, "revision-old-A")
+	newRun, err := f.runs.Create(f.actor, service.CreateAgentRunInput{
+		SessionID: oldRun.SessionID, Input: "改为 revision B", ClientRequestID: "harness-revision-strict-0001",
+		RevisionOfActionID: &oldAction.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.runner.Run(context.Background(), newRun.ID); err != nil {
+		t.Fatal(err)
+	}
+	requests := f.mock.Requests()
+	if len(requests) != 2 {
+		t.Fatalf("模型请求数=%d, want 2", len(requests))
+	}
+	harnessAssertToolMessageProtocol(t, requests[1])
+	for _, message := range requests[1].Messages {
+		for _, call := range message.ToolCalls {
+			if call.ID == "revision-old-A" {
+				t.Fatalf("revision 首次 Request 仍含旧悬空 call: %+v", requests[1].Messages)
+			}
+		}
+	}
+	if got := f.executor.planCalls.Load(); got != 0 {
+		t.Fatalf("revision 重建执行旧业务次数=%d", got)
+	}
+}
+
+func harnessAssertToolMessageProtocol(t *testing.T, request modelgateway.Request) {
+	t.Helper()
+	pending := map[string]bool{}
+	for i, message := range request.Messages {
+		if message.Role == modelgateway.RoleAssistant && len(message.ToolCalls) > 0 {
+			if len(pending) > 0 {
+				t.Fatalf("assistant tool calls 前仍有未结清调用 %v: message %d", pending, i)
+			}
+			for _, call := range message.ToolCalls {
+				if call.ID == "" || pending[call.ID] {
+					t.Fatalf("空或重复 tool call %q: message %d", call.ID, i)
+				}
+				pending[call.ID] = true
+			}
+		}
+		if message.Role == modelgateway.RoleTool {
+			if message.ToolResult == nil || !pending[message.ToolResult.ToolCallID] {
+				t.Fatalf("tool result 无对应未完成 call: message %d %+v", i, message.ToolResult)
+			}
+			delete(pending, message.ToolResult.ToolCallID)
+		}
+	}
+	if len(pending) > 0 {
+		t.Fatalf("Request 末尾存在悬空 tool calls %v: %+v", pending, request.Messages)
+	}
+}
+
 func TestRunnerReconcilesCrashedToolCallsBeforeModel(t *testing.T) {
 	t.Run("assistant 已提交 approval 前崩溃", func(t *testing.T) {
 		f := newHarnessFixture(t, []modelgateway.Script{harnessTextScript("崩溃续跑完成")})

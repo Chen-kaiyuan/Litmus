@@ -123,7 +123,7 @@ func (r *Runner) resumeDecided(actionID int64, allowQueued bool) error {
 		}
 		return err
 	}
-	if action.Status != "approved" {
+	if action.Status != "approved" && action.Status != "rejected" {
 		return nil
 	}
 	runCtx, cancel, active, err := r.register(context.Background(), action.RunID)
@@ -179,7 +179,7 @@ func (r *Runner) execute(ctx context.Context, runID, resumeActionID int64, allow
 		if err := r.db.WithContext(ctx).First(&action, resumeActionID).Error; err != nil {
 			return err
 		}
-		if action.Status != "approved" || action.RunID != run.ID {
+		if (action.Status != "approved" && action.Status != "rejected") || action.RunID != run.ID {
 			return nil
 		}
 	}
@@ -222,8 +222,7 @@ func (r *Runner) execute(ctx context.Context, runID, resumeActionID int64, allow
 	}
 	actor, err := r.identities.Resolve(ctx, principal)
 	if err != nil {
-		_ = r.finishRun(run.ID, run.FencingToken, run.LeaseOwner, "failed", "identity_unavailable", err.Error())
-		return err
+		return r.finishClaimedError(run, err, "identity_unavailable")
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -247,15 +246,21 @@ func (r *Runner) execute(ctx context.Context, runID, resumeActionID int64, allow
 	group.Go(func() error {
 		defer cancel()
 		if resumeActionID > 0 {
-			paused, err := r.resumeApproved(groupCtx, &run, actor, resumeActionID)
-			if errors.Is(err, errApprovedActionsRemain) {
-				return nil
-			}
-			if err != nil {
+			var decided store.PendingAction
+			if err := r.db.WithContext(groupCtx).First(&decided, resumeActionID).Error; err != nil {
 				return err
 			}
-			if paused {
-				return errWaitingApproval
+			if decided.Status == "approved" {
+				paused, err := r.resumeApproved(groupCtx, &run, actor, resumeActionID)
+				if errors.Is(err, errApprovedActionsRemain) {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				if paused {
+					return errWaitingApproval
+				}
 			}
 		}
 		state := loopState{
@@ -293,21 +298,31 @@ func (r *Runner) execute(ctx context.Context, runID, resumeActionID int64, allow
 			}
 			return err
 		}
-		if current.CancelRequested || current.Status == "cancelling" {
-			if finishErr := r.finishRun(run.ID, run.FencingToken, run.LeaseOwner, "cancelled", "", ""); finishErr == nil || errors.Is(finishErr, service.ErrConflict) {
-				return nil
-			} else {
-				return finishErr
-			}
-		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil
-		}
-		if finishErr := r.finishRun(run.ID, run.FencingToken, run.LeaseOwner, "failed", "run_failed", err.Error()); finishErr != nil && !errors.Is(finishErr, service.ErrConflict) {
-			return finishErr
-		}
 	}
-	return err
+	return r.finishClaimedError(run, err, "run_failed")
+}
+
+func (r *Runner) finishClaimedError(run store.AgentRun, cause error, code string) error {
+	var persisted struct {
+		Status          string
+		CancelRequested bool
+	}
+	if err := r.db.Model(&store.AgentRun{}).Select("status", "cancel_requested").Where("id = ?", run.ID).Take(&persisted).Error; err != nil {
+		return err
+	}
+	if persisted.CancelRequested || persisted.Status == "cancelling" {
+		if err := r.finishRun(run.ID, run.FencingToken, run.LeaseOwner, "cancelled", "", ""); err != nil && !errors.Is(err, service.ErrConflict) {
+			return err
+		}
+		return nil
+	}
+	if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
+		return nil
+	}
+	if err := r.finishRun(run.ID, run.FencingToken, run.LeaseOwner, "failed", code, cause.Error()); err != nil && !errors.Is(err, service.ErrConflict) {
+		return err
+	}
+	return cause
 }
 
 func (r *Runner) resolveRuntime(run store.AgentRun, version store.AgentVersion) (modelgateway.ResolvedRuntime, error) {
