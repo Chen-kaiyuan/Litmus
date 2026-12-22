@@ -202,17 +202,22 @@ func agentEventHeaders(cookie *http.Cookie, extra map[string]string) map[string]
 }
 
 type resumingAgentEventConsumer struct {
-	t              *testing.T
-	fixture        *agentEventAPIFixture
-	stream         *runningAgentEventStream
-	offset         int
-	lastAppliedSeq int64
-	applied        map[int64]struct{}
-	order          []int64
+	t               *testing.T
+	fixture         *agentEventAPIFixture
+	stream          *runningAgentEventStream
+	offset          int
+	frames          []int64
+	seenFrames      map[int64]struct{}
+	duplicateFrames []int64
+	lastAppliedSeq  int64
+	applied         map[int64]struct{}
+	order           []int64
 }
 
 func newResumingAgentEventConsumer(t *testing.T, fixture *agentEventAPIFixture) *resumingAgentEventConsumer {
-	return &resumingAgentEventConsumer{t: t, fixture: fixture, applied: make(map[int64]struct{})}
+	return &resumingAgentEventConsumer{
+		t: t, fixture: fixture, seenFrames: make(map[int64]struct{}), applied: make(map[int64]struct{}),
+	}
 }
 
 func (c *resumingAgentEventConsumer) connect() {
@@ -228,6 +233,12 @@ func (c *resumingAgentEventConsumer) connect() {
 func (c *resumingAgentEventConsumer) stop() {
 	c.t.Helper()
 	c.stream.stop()
+	// handler 已退出，此时 recorder 中不会再有新帧；排空停止前已经到达的所有完整帧。
+	for c.applyNextFrame() {
+	}
+	if remainder := strings.TrimSpace(c.stream.body()[c.offset:]); remainder != "" {
+		c.t.Fatalf("连接结束时存在不完整 SSE 帧: %q", remainder)
+	}
 	c.stream = nil
 	c.offset = 0
 }
@@ -262,6 +273,13 @@ func (c *resumingAgentEventConsumer) applyNextFrame() bool {
 		}
 		if info.Seq != seq {
 			c.t.Fatalf("SSE id 与 data.seq 不一致: id=%d data=%d", seq, info.Seq)
+		}
+		// 传输观察先于应用幂等，重复线上帧必须独立暴露，不能被应用去重吞掉。
+		c.frames = append(c.frames, seq)
+		if _, duplicate := c.seenFrames[seq]; duplicate {
+			c.duplicateFrames = append(c.duplicateFrames, seq)
+		} else {
+			c.seenFrames[seq] = struct{}{}
 		}
 		if _, duplicate := c.applied[seq]; duplicate {
 			return true
@@ -430,16 +448,20 @@ func TestAgentEventStreamReconnectConsumer(t *testing.T) {
 	}
 	consumer := newResumingAgentEventConsumer(t, f)
 	consumer.connect()
-	// 只应用到 2，丢弃首条连接中尚未处理的帧，模拟真实消费者的断线边界。
+	// 先只消费到 2 再断线；停止时排空已到达帧，并以实际应用进度确定重连游标。
 	consumer.consumeThrough(2)
 	consumer.stop()
+	if consumer.lastAppliedSeq < 2 || consumer.lastAppliedSeq > 3 {
+		t.Fatalf("停止并排空已到达帧后的游标=%d, want 2 或 3", consumer.lastAppliedSeq)
+	}
 
 	event4 := f.appendEvent(t, "assistant.message", map[string]any{"index": 4}, true)
 	event5 := f.appendEvent(t, "assistant.message", map[string]any{"index": 5}, false)
 	event6 := f.appendEvent(t, "assistant.message", map[string]any{"index": 6}, true)
+	resumeCursor := consumer.lastAppliedSeq
 	consumer.connect()
-	if consumer.lastAppliedSeq != 2 {
-		t.Fatalf("重连前最后应用游标=%d, want 2", consumer.lastAppliedSeq)
+	if consumer.lastAppliedSeq != resumeCursor {
+		t.Fatalf("重连改变了应用游标: got=%d want=%d", consumer.lastAppliedSeq, resumeCursor)
 	}
 	consumer.consumeThrough(4)
 
@@ -455,6 +477,17 @@ func TestAgentEventStreamReconnectConsumer(t *testing.T) {
 	consumer.consumeThrough(9)
 	consumer.stop()
 
+	if len(consumer.duplicateFrames) != 0 {
+		t.Errorf("线上 SSE 帧存在重复: duplicates=%v frames=%v", consumer.duplicateFrames, consumer.frames)
+	}
+	if len(consumer.frames) != 9 {
+		t.Errorf("线上帧数=%d, want 9; frames=%v", len(consumer.frames), consumer.frames)
+	}
+	for i, seq := range consumer.frames {
+		if want := int64(i + 1); seq != want {
+			t.Errorf("线上帧顺序不连续: index=%d got=%d want=%d frames=%v", i, seq, want, consumer.frames)
+		}
+	}
 	if len(consumer.applied) != 9 || len(consumer.order) != 9 {
 		t.Fatalf("事件必须恰好应用一次: applied=%v order=%v", consumer.applied, consumer.order)
 	}
