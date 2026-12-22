@@ -9,6 +9,7 @@ import (
 
 	"gorm.io/gorm"
 
+	"github.com/Chen-kaiyuan/Litmus/internal/mcp"
 	"github.com/Chen-kaiyuan/Litmus/internal/modelgateway"
 	"github.com/Chen-kaiyuan/Litmus/internal/service"
 	"github.com/Chen-kaiyuan/Litmus/internal/store"
@@ -444,6 +445,124 @@ func TestRunnerReconcilesRejectedMissingResultBeforeModel(t *testing.T) {
 	}
 	if got := f.currentRun(t, run.ID).Status; got != "succeeded" {
 		t.Fatalf("rejected 恢复后 Run status=%q", got)
+	}
+}
+
+func TestRunnerRevisionDropsAllUnsettledCallsFromSupersededRun(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{
+		harnessToolsScript(
+			modelgateway.ToolCall{ID: "revision-ask", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`)},
+			modelgateway.ToolCall{ID: "revision-slow-read", Name: "read_prd", Arguments: json.RawMessage(`{}`)},
+		),
+		harnessTextScript("revision 新 Run 完成"),
+	})
+	readStarted := make(chan struct{})
+	releaseRead := make(chan struct{})
+	readDefinition := f.runner.tools.definitions["read_prd"]
+	readDefinition.Run = func(ctx context.Context, actor *service.Identity, args mcp.ToolArgs) (any, error) {
+		close(readStarted)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-releaseRead:
+		}
+		return map[string]any{"tool": "read_prd", "content": "slow persisted PRD"}, nil
+	}
+	f.runner.tools.definitions["read_prd"] = readDefinition
+	oldRun := f.newRun(t, "ask 与慢 read", false)
+	oldDone := make(chan error, 1)
+	go func() { oldDone <- f.runner.Run(context.Background(), oldRun.ID) }()
+	select {
+	case <-readStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("慢 read 未开始执行")
+	}
+	action := f.pendingByCall(t, oldRun.ID, "revision-ask")
+	if action.Status != "pending" {
+		t.Fatalf("ask 未先登记 pending: %+v", action)
+	}
+	newRun, err := f.runs.Create(f.actor, service.CreateAgentRunInput{
+		SessionID: oldRun.SessionID, Input: "revision 替代旧执行体", ClientRequestID: "harness-revision-slow-read-0001",
+		RevisionOfActionID: &action.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = f.db.Transaction(func(tx *gorm.DB) error {
+		completeCall := modelgateway.ToolCall{ID: "revision-complete-read", Name: "read_prd", Arguments: json.RawMessage(`{}`)}
+		if _, appendErr := f.events.Append(tx, service.AppendEventInput{
+			SessionID: oldRun.SessionID, RunID: &oldRun.ID, Type: "assistant.message",
+			Payload: assistantEventPayload{
+				Content:   []modelgateway.ContentPart{{Type: "text", Text: "旧 Run 文本应保留"}},
+				ToolCalls: []modelgateway.ToolCall{completeCall},
+			},
+		}); appendErr != nil {
+			return appendErr
+		}
+		result := modelgateway.ToolResult{ToolCallID: completeCall.ID, Content: `{"tool":"read_prd","content":"completed persisted PRD"}`}
+		_, appendErr := f.events.Append(tx, service.AppendEventInput{
+			SessionID: oldRun.SessionID, RunID: &oldRun.ID, Type: "tool.completed",
+			Payload: toolEventPayload{ToolCallID: completeCall.ID, ToolName: completeCall.Name, Result: result},
+		})
+		return appendErr
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldStored := f.currentRun(t, oldRun.ID)
+	oldAction := f.pendingByCall(t, oldRun.ID, "revision-ask")
+	if oldStored.Status != "superseded" || oldAction.Status != "superseded" {
+		t.Fatalf("revision 未 supersede 旧 Run/action: run=%+v action=%+v", oldStored, oldAction)
+	}
+	close(releaseRead)
+	select {
+	case <-oldDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("旧执行体未退出")
+	}
+	if got := harnessCountEvents(t, f.db, oldRun.ID, "tool.completed"); got != 1 {
+		t.Fatalf("旧执行体在 supersede 后写入额外自动工具结果，总 tool.completed=%d, want 1 个已有完整结果", got)
+	}
+	if err := f.runner.Run(context.Background(), newRun.ID); err != nil {
+		t.Fatalf("新 Run 首次 Request: %v", err)
+	}
+	requests := f.mock.Requests()
+	if len(requests) != 2 {
+		t.Fatalf("模型请求数=%d, want 2", len(requests))
+	}
+	foundOldText := false
+	foundCompletedRead := false
+	for _, message := range requests[1].Messages {
+		for _, part := range message.Content {
+			if strings.Contains(part.Text, "旧 Run 文本应保留") {
+				foundOldText = true
+			}
+		}
+		for _, call := range message.ToolCalls {
+			if call.ID == "revision-slow-read" || call.ID == "revision-ask" {
+				t.Fatalf("新 Run 首次 Request 含旧未结清 call %s: %+v", call.ID, requests[1].Messages)
+			}
+			if call.ID == "revision-complete-read" {
+				foundCompletedRead = true
+			}
+		}
+		if message.Role == modelgateway.RoleTool && message.ToolResult != nil && message.ToolResult.ToolCallID == "revision-complete-read" {
+			if !strings.Contains(message.ToolResult.Content, "completed persisted PRD") {
+				t.Fatalf("完整 read 结果被改写: %+v", message.ToolResult)
+			}
+		} else if message.Role == modelgateway.RoleTool && message.ToolResult != nil {
+			t.Fatalf("新 Run 首次 Request 含旧未完成结果: %+v", message.ToolResult)
+		}
+	}
+	if !foundOldText || !foundCompletedRead || !harnessRequestHasToolResult(requests[1], "revision-complete-read", "completed persisted PRD") {
+		t.Fatalf("旧 Run 合法文本或完整调用未保留: text=%v complete=%v messages=%+v", foundOldText, foundCompletedRead, requests[1].Messages)
+	}
+	harnessAssertToolMessageProtocol(t, requests[1])
+	if got := f.executor.planCalls.Load(); got != 0 || harnessCountCases(t, f.db) != 0 {
+		t.Fatalf("旧业务被重复执行: planCalls=%d cases=%d", got, harnessCountCases(t, f.db))
+	}
+	if got := f.currentRun(t, newRun.ID).Status; got != "succeeded" {
+		t.Fatalf("新 Run status=%q", got)
 	}
 }
 

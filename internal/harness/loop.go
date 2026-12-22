@@ -361,6 +361,16 @@ func (s *loopState) rebuildMessages(ctx context.Context) ([]modelgateway.Message
 		}
 		resolvedCalls[payload.Result.ToolCallID] = true
 	}
+	var historicalRuns []store.AgentRun
+	if err := s.runner.db.WithContext(ctx).Select("id", "status").Where("session_id = ?", s.session.ID).Find(&historicalRuns).Error; err != nil {
+		return nil, err
+	}
+	supersededRuns := make(map[int64]bool)
+	for _, run := range historicalRuns {
+		if run.Status == "superseded" {
+			supersededRuns[run.ID] = true
+		}
+	}
 	var actions []store.PendingAction
 	if err := s.runner.db.WithContext(ctx).Model(&store.PendingAction{}).
 		Joins("JOIN agent_runs ON agent_runs.id = pending_actions.run_id").
@@ -397,7 +407,7 @@ func (s *loopState) rebuildMessages(ctx context.Context) ([]modelgateway.Message
 			calls := make([]modelgateway.ToolCall, 0, len(payload.ToolCalls))
 			for _, call := range payload.ToolCalls {
 				oldRunCall := event.RunID != nil && *event.RunID != s.run.ID
-				if oldRunCall && !resolvedCalls[call.ID] && supersededCalls[call.ID] {
+				if oldRunCall && !resolvedCalls[call.ID] && event.RunID != nil && supersededRuns[*event.RunID] {
 					continue
 				}
 				calls = append(calls, call)
