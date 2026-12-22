@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -200,6 +201,100 @@ func agentEventHeaders(cookie *http.Cookie, extra map[string]string) map[string]
 	return headers
 }
 
+type resumingAgentEventConsumer struct {
+	t              *testing.T
+	fixture        *agentEventAPIFixture
+	stream         *runningAgentEventStream
+	offset         int
+	lastAppliedSeq int64
+	applied        map[int64]struct{}
+	order          []int64
+}
+
+func newResumingAgentEventConsumer(t *testing.T, fixture *agentEventAPIFixture) *resumingAgentEventConsumer {
+	return &resumingAgentEventConsumer{t: t, fixture: fixture, applied: make(map[int64]struct{})}
+}
+
+func (c *resumingAgentEventConsumer) connect() {
+	c.t.Helper()
+	headers := agentEventHeaders(c.fixture.admin, map[string]string{
+		"Last-Event-ID": strconv.FormatInt(c.lastAppliedSeq, 10),
+	})
+	c.stream = startAgentEventStream(c.t, c.fixture.engine, c.fixture.path("/events/stream"), headers)
+	c.stream.waitForBody(c.t, "retry: 3000\n\n", 2*time.Second)
+	c.offset = 0
+}
+
+func (c *resumingAgentEventConsumer) stop() {
+	c.t.Helper()
+	c.stream.stop()
+	c.stream = nil
+	c.offset = 0
+}
+
+func (c *resumingAgentEventConsumer) applyNextFrame() bool {
+	c.t.Helper()
+	for {
+		body := c.stream.body()
+		if c.offset > len(body) {
+			c.t.Fatalf("消费者读取位置越界: offset=%d body=%q", c.offset, body)
+		}
+		relativeEnd := strings.Index(body[c.offset:], "\n\n")
+		if relativeEnd < 0 {
+			return false
+		}
+		block := body[c.offset : c.offset+relativeEnd]
+		c.offset += relativeEnd + 2
+		if !strings.HasPrefix(block, "id: ") {
+			continue
+		}
+		lines := strings.Split(block, "\n")
+		if len(lines) != 3 || !strings.HasPrefix(lines[1], "event: ") || !strings.HasPrefix(lines[2], "data: ") {
+			c.t.Fatalf("持久事件帧格式异常: %q", block)
+		}
+		seq, err := strconv.ParseInt(strings.TrimPrefix(lines[0], "id: "), 10, 64)
+		if err != nil {
+			c.t.Fatalf("解析 SSE id: %q: %v", block, err)
+		}
+		var info AgentEventInfo
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(lines[2], "data: ")), &info); err != nil {
+			c.t.Fatalf("解析 SSE data: %q: %v", block, err)
+		}
+		if info.Seq != seq {
+			c.t.Fatalf("SSE id 与 data.seq 不一致: id=%d data=%d", seq, info.Seq)
+		}
+		if _, duplicate := c.applied[seq]; duplicate {
+			return true
+		}
+		if expected := c.lastAppliedSeq + 1; seq != expected {
+			c.t.Fatalf("应用顺序不连续: got=%d want=%d applied=%v", seq, expected, c.order)
+		}
+		c.applied[seq] = struct{}{}
+		c.order = append(c.order, seq)
+		c.lastAppliedSeq = seq
+		return true
+	}
+}
+
+func (c *resumingAgentEventConsumer) consumeThrough(target int64) {
+	c.t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for c.lastAppliedSeq < target && time.Now().Before(deadline) {
+		if c.applyNextFrame() {
+			continue
+		}
+		select {
+		case <-c.stream.done:
+			c.t.Fatalf("等待应用 seq=%d 时事件流结束: %q", target, c.stream.body())
+		default:
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if c.lastAppliedSeq < target {
+		c.t.Fatalf("等待应用 seq=%d 超时: last=%d order=%v body=%q", target, c.lastAppliedSeq, c.order, c.stream.body())
+	}
+}
+
 func assertCanonicalAgentEventFrames(t *testing.T, body string) {
 	t.Helper()
 	for _, block := range strings.Split(body, "\n\n") {
@@ -314,11 +409,59 @@ func TestAgentEventStreamResumeAndHeaders(t *testing.T) {
 	}
 	assertCanonicalAgentEventFrames(t, body)
 	stream.stop()
+}
 
-	stream = startAgentEventStream(t, f.engine, f.path("/events/stream?after_seq=2"), agentEventHeaders(f.admin, map[string]string{"Last-Event-ID": "not-a-number"}))
-	body = stream.waitForBody(t, "id: 3\n", 2*time.Second)
+func TestAgentEventStreamAfterSeqOverridesLastEventID(t *testing.T) {
+	f := newAgentEventAPIFixture(t)
+	for i := 1; i <= 3; i++ {
+		f.appendEvent(t, "assistant.message", map[string]any{"index": i}, false)
+	}
+	stream := startAgentEventStream(t, f.engine, f.path("/events/stream?after_seq=2"), agentEventHeaders(f.admin, map[string]string{"Last-Event-ID": "not-a-number"}))
+	body := stream.waitForBody(t, "id: 3\n", 2*time.Second)
 	if strings.Contains(body, "id: 1\n") || strings.Contains(body, "id: 2\n") || strings.Count(body, "id: 3\n") != 1 {
 		t.Fatalf("after_seq 应优先于 Last-Event-ID: %q", body)
+	}
+}
+
+func TestAgentEventStreamReconnectConsumer(t *testing.T) {
+	f := newAgentEventAPIFixture(t)
+	for i := 1; i <= 3; i++ {
+		f.appendEvent(t, "assistant.message", map[string]any{"index": i}, false)
+	}
+	consumer := newResumingAgentEventConsumer(t, f)
+	consumer.connect()
+	// 只应用到 2，丢弃首条连接中尚未处理的帧，模拟真实消费者的断线边界。
+	consumer.consumeThrough(2)
+	consumer.stop()
+
+	event4 := f.appendEvent(t, "assistant.message", map[string]any{"index": 4}, true)
+	event5 := f.appendEvent(t, "assistant.message", map[string]any{"index": 5}, false)
+	event6 := f.appendEvent(t, "assistant.message", map[string]any{"index": 6}, true)
+	consumer.connect()
+	if consumer.lastAppliedSeq != 2 {
+		t.Fatalf("重连前最后应用游标=%d, want 2", consumer.lastAppliedSeq)
+	}
+	consumer.consumeThrough(4)
+
+	// 实时 8 发现缺口后由 DB 补 7；此前 5/6 仍来自重连后的数据库重放。
+	f.appendEvent(t, "assistant.message", map[string]any{"index": 7}, false)
+	event8 := f.appendEvent(t, "assistant.message", map[string]any{"index": 8}, true)
+	consumer.consumeThrough(8)
+	f.events.PublishCommitted(event5)
+	f.events.PublishCommitted(event6)
+	f.events.PublishCommitted(event4)
+	f.events.PublishCommitted(event8)
+	f.appendEvent(t, "assistant.message", map[string]any{"index": 9}, true)
+	consumer.consumeThrough(9)
+	consumer.stop()
+
+	if len(consumer.applied) != 9 || len(consumer.order) != 9 {
+		t.Fatalf("事件必须恰好应用一次: applied=%v order=%v", consumer.applied, consumer.order)
+	}
+	for i, seq := range consumer.order {
+		if want := int64(i + 1); seq != want {
+			t.Fatalf("应用顺序不连续: index=%d got=%d want=%d order=%v", i, seq, want, consumer.order)
+		}
 	}
 }
 
