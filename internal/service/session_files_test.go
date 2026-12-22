@@ -1,0 +1,497 @@
+package service
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"gorm.io/gorm"
+
+	"github.com/Chen-kaiyuan/Litmus/internal/store"
+)
+
+type sessionFileTestFixture struct {
+	db       *gorm.DB
+	root     string
+	svc      *SessionFileService
+	events   *AgentEventService
+	actor    *Identity
+	agentSvc *AgentService
+	session  *store.AgentSession
+	run      *store.AgentRun
+}
+
+func newSessionFileTestFixture(t *testing.T, dryRun bool) *sessionFileTestFixture {
+	t.Helper()
+	sessions, agentSvc, agent := newAgentSessionFixture(t)
+	view := createAgentSessionForTest(t, sessions, agent.ID, nil, "session-file-fixture")
+	var session store.AgentSession
+	if err := sessions.db.First(&session, view.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	events := NewAgentEventService(sessions.db)
+	actor := agentRunActor()
+	runs := NewAgentRunService(sessions.db, events)
+	run, err := runs.Create(actor, CreateAgentRunInput{
+		SessionID: session.ID, Input: "生成测试产物", DryRun: dryRun, ClientRequestID: "session-file-run-0001",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(t.TempDir(), "session-files")
+	return &sessionFileTestFixture{
+		db: sessions.db, root: root, svc: NewSessionFileService(sessions.db, root, events), events: events,
+		actor: actor, agentSvc: agentSvc, session: &session, run: run,
+	}
+}
+
+func (f *sessionFileTestFixture) input(name string, content []byte) SessionFileInput {
+	return SessionFileInput{FileName: name, Size: int64(len(content)), Content: bytes.NewReader(content)}
+}
+
+type sessionFileTestState struct {
+	metadata int64
+	events   int64
+	pending  int64
+	cases    int64
+	lastSeq  int64
+	disk     int
+}
+
+func sessionFileTestDiskCount(t *testing.T, root string) int {
+	t.Helper()
+	count := 0
+	err := filepath.WalkDir(root, func(_ string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !entry.IsDir() {
+			count++
+		}
+		return nil
+	})
+	if errors.Is(err, os.ErrNotExist) {
+		return 0
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return count
+}
+
+func sessionFileTestReadState(t *testing.T, f *sessionFileTestFixture) sessionFileTestState {
+	t.Helper()
+	state := sessionFileTestState{disk: sessionFileTestDiskCount(t, f.root)}
+	for model, target := range map[any]*int64{
+		&store.AgentSessionFile{}: &state.metadata,
+		&store.AgentEvent{}:       &state.events,
+		&store.PendingAction{}:    &state.pending,
+		&store.TestCase{}:         &state.cases,
+	} {
+		if err := f.db.Model(model).Count(target).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.db.Model(&store.AgentSession{}).Select("last_seq").Where("id = ?", f.session.ID).Scan(&state.lastSeq).Error; err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+func sessionFileTestRequireNoSideEffects(t *testing.T, f *sessionFileTestFixture, before sessionFileTestState) {
+	t.Helper()
+	after := sessionFileTestReadState(t, f)
+	if after != before {
+		t.Fatalf("失败操作产生副作用:\nbefore=%+v\nafter=%+v", before, after)
+	}
+}
+
+func sessionFileTestPath(root, storagePath string) string {
+	if filepath.IsAbs(storagePath) {
+		return storagePath
+	}
+	return filepath.Join(root, storagePath)
+}
+
+func sessionFileTestRequireEvent(t *testing.T, f *sessionFileTestFixture, file *store.AgentSessionFile) {
+	t.Helper()
+	var event store.AgentEvent
+	if err := f.db.Where("session_id = ? AND type = ?", file.SessionID, "session.file_added").Order("seq DESC").First(&event).Error; err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		FileID int64  `json:"file_id"`
+		Kind   string `json:"kind"`
+		SHA256 string `json:"sha256"`
+	}
+	if err := json.Unmarshal([]byte(event.PayloadJSON), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.FileID != file.ID || payload.Kind != file.Kind || payload.SHA256 != file.SHA256 {
+		t.Fatalf("session.file_added 事件与元数据不一致: event=%+v file=%+v", event, file)
+	}
+	if file.RunID == nil && event.RunID != nil || file.RunID != nil && (event.RunID == nil || *event.RunID != *file.RunID) {
+		t.Fatalf("事件 Run 绑定错误: event=%+v file=%+v", event, file)
+	}
+	if strings.Contains(event.PayloadJSON, file.StoragePath) || strings.Contains(event.PayloadJSON, "storage_path") {
+		t.Fatalf("事件泄露存储路径: %s", event.PayloadJSON)
+	}
+}
+
+func sessionFileTestReceiveCommitted(t *testing.T, sub *AgentEventSubscription, fileID int64) {
+	t.Helper()
+	select {
+	case message := <-sub.Events:
+		if message.Event == nil || message.Event.Type != "session.file_added" {
+			t.Fatalf("发布事件异常: %+v", message)
+		}
+		var payload struct {
+			FileID int64 `json:"file_id"`
+		}
+		if err := json.Unmarshal([]byte(message.Event.PayloadJSON), &payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload.FileID != fileID {
+			t.Fatalf("发布 file_id=%d, want %d", payload.FileID, fileID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("事务提交后未发布 session.file_added")
+	}
+}
+
+func TestSessionFileUploadAndOpen(t *testing.T) {
+	f := newSessionFileTestFixture(t, false)
+	content := []byte("hello session\n")
+	sub := f.events.Subscribe(f.session.ID, 4)
+	defer f.events.Unsubscribe(sub)
+	created, err := f.svc.SaveUpload(f.actor, f.session.ID, f.input("notes.txt", content))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionFileTestReceiveCommitted(t, sub, created.ID)
+	if created.Kind != "upload" || created.SessionID != f.session.ID || created.RunID != nil || created.FileName != "notes.txt" ||
+		created.Size != int64(len(content)) || created.ContentType != "text/plain" || created.UploadedBy != f.actor.UserID {
+		t.Fatalf("上传元数据异常: %+v", created)
+	}
+	digest := sha256.Sum256(content)
+	if created.SHA256 != hex.EncodeToString(digest[:]) {
+		t.Fatalf("SHA256=%q, want %q", created.SHA256, hex.EncodeToString(digest[:]))
+	}
+	if filepath.Base(created.StoragePath) == created.FileName || strings.Contains(created.StoragePath, "notes") {
+		t.Fatalf("磁盘名使用了原始文件名: %q", created.StoragePath)
+	}
+	diskPath := sessionFileTestPath(f.root, created.StoragePath)
+	info, err := os.Stat(diskPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("文件权限=%#o, want 0600", info.Mode().Perm())
+	}
+	dirInfo, err := os.Stat(filepath.Dir(diskPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dirInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("目录权限=%#o, want 0700", dirInfo.Mode().Perm())
+	}
+	sessionFileTestRequireEvent(t, f, created)
+
+	opened, file, err := f.svc.Open(f.actor, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opened.ID != created.ID {
+		t.Fatalf("Open 元数据 ID=%d, want %d", opened.ID, created.ID)
+	}
+	got, err := io.ReadAll(file)
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, content) {
+		t.Fatalf("下载内容=%q, want %q", got, content)
+	}
+
+	duplicate, err := f.svc.SaveUpload(f.actor, f.session.ID, f.input("notes.txt", content))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if duplicate.ID == created.ID || duplicate.StoragePath == created.StoragePath {
+		t.Fatalf("上传不应按内容合并: first=%+v second=%+v", created, duplicate)
+	}
+	state := sessionFileTestReadState(t, f)
+	if state.metadata != 2 || state.disk != 2 {
+		t.Fatalf("重复上传应产生两份元数据和磁盘文件: %+v", state)
+	}
+}
+
+func TestSessionFileArtifactIsIdempotent(t *testing.T) {
+	f := newSessionFileTestFixture(t, false)
+	content := []byte(`{"ok":true}`)
+	in := f.input("result.json", content)
+	in.RunID = &f.run.ID
+	sub := f.events.Subscribe(f.session.ID, 4)
+	defer f.events.Unsubscribe(sub)
+	created, err := f.svc.SaveArtifact(f.actor, f.session.ID, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionFileTestReceiveCommitted(t, sub, created.ID)
+	if created.Kind != "artifact" || created.RunID == nil || *created.RunID != f.run.ID || created.ContentType != "application/json" {
+		t.Fatalf("产物元数据异常: %+v", created)
+	}
+	sessionFileTestRequireEvent(t, f, created)
+	before := sessionFileTestReadState(t, f)
+
+	retry := f.input("renamed.json", content)
+	retry.RunID = &f.run.ID
+	existing, err := f.svc.SaveArtifact(f.actor, f.session.ID, retry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if existing.ID != created.ID || existing.StoragePath != created.StoragePath || existing.FileName != created.FileName {
+		t.Fatalf("相同 (run_id, kind, sha256) 未返回原记录: first=%+v retry=%+v", created, existing)
+	}
+	sessionFileTestRequireNoSideEffects(t, f, before)
+	select {
+	case message := <-sub.Events:
+		t.Fatalf("幂等重试不应发布新事件: %+v", message)
+	default:
+	}
+}
+
+func TestSessionFileRejectsSizeAndLengthMismatch(t *testing.T) {
+	f := newSessionFileTestFixture(t, false)
+	before := sessionFileTestReadState(t, f)
+	tests := []struct {
+		name string
+		in   SessionFileInput
+	}{
+		{"声明大小为 10MiB+1", SessionFileInput{FileName: "large.txt", Size: MaxAttachmentSize + 1, Content: strings.NewReader("x")}},
+		{"实际内容超过声明大小", SessionFileInput{FileName: "large.txt", Size: 3, Content: strings.NewReader("four")}},
+		{"实际内容小于声明大小", SessionFileInput{FileName: "small.txt", Size: 4, Content: strings.NewReader("foo")}},
+		{"LimitReader 拦截 10MiB+1", SessionFileInput{
+			FileName: "large.txt", Size: MaxAttachmentSize,
+			Content: io.LimitReader(sessionFileTestZeroReader{}, MaxAttachmentSize+1),
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := f.svc.SaveUpload(f.actor, f.session.ID, tt.in); !errors.Is(err, ErrInvalidArgument) {
+				t.Fatalf("err=%v, want ErrInvalidArgument", err)
+			}
+			sessionFileTestRequireNoSideEffects(t, f, before)
+		})
+	}
+}
+
+type sessionFileTestZeroReader struct{}
+
+func (sessionFileTestZeroReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = 0
+	}
+	return len(p), nil
+}
+
+func TestSessionFileRejectsExtensionAndMIMESpoofing(t *testing.T) {
+	f := newSessionFileTestFixture(t, false)
+	before := sessionFileTestReadState(t, f)
+	png := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0}
+	tests := []struct {
+		name     string
+		fileName string
+		content  []byte
+	}{
+		{"扩展名不在白名单", "payload.exe", []byte("plain text")},
+		{"缺少扩展名", "payload", []byte("plain text")},
+		{"文本伪装 PNG", "fake.png", []byte("plain text")},
+		{"PNG 伪装文本", "fake.txt", png},
+		{"非法 JSON", "fake.json", []byte("not-json")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := f.svc.SaveUpload(f.actor, f.session.ID, f.input(tt.fileName, tt.content)); !errors.Is(err, ErrInvalidArgument) {
+				t.Fatalf("err=%v, want ErrInvalidArgument", err)
+			}
+			sessionFileTestRequireNoSideEffects(t, f, before)
+		})
+	}
+}
+
+func TestSessionFileRejectsUnsafeOriginalNamesEverywhere(t *testing.T) {
+	f := newSessionFileTestFixture(t, false)
+	before := sessionFileTestReadState(t, f)
+	names := []string{"../../escape.txt", "dir/escape.txt", "dir\\escape.txt", "..", "foo..bar.txt", "/tmp/escape.txt", ""}
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			content := []byte("safe")
+			upload := f.input(name, content)
+			if _, err := f.svc.SaveUpload(f.actor, f.session.ID, upload); !errors.Is(err, ErrInvalidArgument) {
+				t.Fatalf("SaveUpload err=%v, want ErrInvalidArgument", err)
+			}
+			sessionFileTestRequireNoSideEffects(t, f, before)
+
+			artifact := f.input(name, content)
+			artifact.RunID = &f.run.ID
+			if _, err := f.svc.SaveArtifact(f.actor, f.session.ID, artifact); !errors.Is(err, ErrInvalidArgument) {
+				t.Fatalf("SaveArtifact err=%v, want ErrInvalidArgument", err)
+			}
+			sessionFileTestRequireNoSideEffects(t, f, before)
+
+			contextFile := f.input(name, content)
+			contextFile.RunID = &f.run.ID
+			err := f.db.Transaction(func(tx *gorm.DB) error {
+				_, err := f.svc.saveContextSnapshot(tx, f.actor, f.session.ID, contextFile)
+				return err
+			})
+			if !errors.Is(err, ErrInvalidArgument) {
+				t.Fatalf("saveContextSnapshot err=%v, want ErrInvalidArgument", err)
+			}
+			sessionFileTestRequireNoSideEffects(t, f, before)
+		})
+	}
+}
+
+func TestSessionFileRejectsDryRunArtifact(t *testing.T) {
+	f := newSessionFileTestFixture(t, true)
+	before := sessionFileTestReadState(t, f)
+	for _, inputDryRun := range []bool{true, false} {
+		in := f.input("result.txt", []byte("must not persist"))
+		in.RunID = &f.run.ID
+		in.DryRun = inputDryRun
+		if _, err := f.svc.SaveArtifact(f.actor, f.session.ID, in); err == nil {
+			t.Fatal("dry-run 产物必须拒绝")
+		}
+		sessionFileTestRequireNoSideEffects(t, f, before)
+	}
+}
+
+func TestSessionFileOpenReauthorizesAndContainsStoragePath(t *testing.T) {
+	f := newSessionFileTestFixture(t, false)
+	created, err := f.svc.SaveUpload(f.actor, f.session.ID, f.input("private.txt", []byte("project one")))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	version := readAgentVersion(t, f.db, f.session.AgentID, 1)
+	otherProject := store.Project{ID: store.NewID(), Name: "另一个项目", Code: "OTHER", CreatedBy: f.actor.UserID}
+	if err := f.db.Create(&otherProject).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Model(&store.Project{}).Where("id = ?", otherProject.ID).Update("case_designer_enabled", true).Error; err != nil {
+		t.Fatal(err)
+	}
+	otherAgent, err := f.agentSvc.CreateAgent(f.actor, AgentInput{
+		ProjectID: otherProject.ID, Name: "另一个 Agent", Version: validAgentVersionInput(version.ModelID),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherSession, err := NewAgentSessionService(f.db).Create(f.actor, CreateAgentSessionInput{
+		AgentID: otherAgent.ID, ClientRequestID: "other-session-0001", PRDSource: "none",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherFile, err := f.svc.SaveUpload(f.actor, otherSession.ID, f.input("other.txt", []byte("project two")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	crossProjectActor := &Identity{UserID: 2, Source: SourceAPI, Scopes: []string{"cases:write"}}
+	if _, file, err := f.svc.Open(crossProjectActor, otherFile.ID); !errors.Is(err, ErrForbidden) {
+		if file != nil {
+			_ = file.Close()
+		}
+		t.Fatalf("跨项目无 cases:read 下载 err=%v, want 403 ErrForbidden", err)
+	}
+
+	outside := filepath.Join(filepath.Dir(f.root), "outside.txt")
+	if err := os.WriteFile(outside, []byte("outside secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Model(&store.AgentSessionFile{}).Where("id = ?", created.ID).Update("storage_path", "../outside.txt").Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, file, err := f.svc.Open(f.actor, created.ID); err == nil {
+		if file != nil {
+			_ = file.Close()
+		}
+		t.Fatal("Open 不应允许 storage_path 逃离 root")
+	}
+}
+
+func TestSessionFileCleansDiskWhenMetadataCreateFails(t *testing.T) {
+	f := newSessionFileTestFixture(t, false)
+	before := sessionFileTestReadState(t, f)
+	injected := errors.New("injected session file metadata failure")
+	if err := f.db.Callback().Create().Before("gorm:create").Register("test:session_file_metadata_failure", func(db *gorm.DB) {
+		if db.Statement.Table == "agent_session_files" {
+			db.Error = injected
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.SaveUpload(f.actor, f.session.ID, f.input("cleanup.txt", []byte("written before DB failure"))); !errors.Is(err, injected) {
+		t.Fatalf("err=%v, want injected DB failure", err)
+	}
+	sessionFileTestRequireNoSideEffects(t, f, before)
+}
+
+func TestSessionFileContextSnapshotUsesCallerTransaction(t *testing.T) {
+	f := newSessionFileTestFixture(t, false)
+	content := []byte(`{"prd":{"content":"snapshot"}}`)
+	in := f.input("context.json", content)
+	in.RunID = &f.run.ID
+	sub := f.events.Subscribe(f.session.ID, 4)
+	defer f.events.Unsubscribe(sub)
+	var created *store.AgentSessionFile
+	err := f.db.Transaction(func(tx *gorm.DB) error {
+		var err error
+		created, err = f.svc.saveContextSnapshot(tx, f.actor, f.session.ID, in)
+		if err != nil {
+			return err
+		}
+		select {
+		case message := <-sub.Events:
+			t.Fatalf("调用方事务提交前发布了事件: %+v", message)
+		default:
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.Kind != "context" || created.RunID == nil || *created.RunID != f.run.ID || created.ContentType != "application/json" {
+		t.Fatalf("上下文文件元数据异常: %+v", created)
+	}
+	sessionFileTestRequireEvent(t, f, created)
+	select {
+	case message := <-sub.Events:
+		t.Fatalf("内部方法不应自行发布调用方事件: %+v", message)
+	default:
+	}
+	opened, file, err := f.svc.Open(f.actor, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	got, err := io.ReadAll(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opened.ID != created.ID || !bytes.Equal(got, content) {
+		t.Fatalf("上下文文件读取异常: metadata=%+v content=%q", opened, got)
+	}
+}

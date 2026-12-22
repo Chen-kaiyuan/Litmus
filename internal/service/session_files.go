@@ -1,0 +1,451 @@
+package service
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+
+	"github.com/Chen-kaiyuan/Litmus/internal/store"
+)
+
+const (
+	maxSessionFileSize         int64 = MaxAttachmentSize
+	maxSessionFileNameLen            = 255
+	sessionFileNameRandomBytes       = 16
+)
+
+type SessionFileInput struct {
+	FileName string
+	Size     int64
+	Content  io.Reader
+	RunID    *int64
+	DryRun   bool
+}
+
+type SessionFileService struct {
+	db     *gorm.DB
+	root   string
+	events *AgentEventService
+}
+
+func NewSessionFileService(db *gorm.DB, root string, eventServices ...*AgentEventService) *SessionFileService {
+	events := NewAgentEventService(db)
+	if len(eventServices) > 0 && eventServices[0] != nil {
+		events = eventServices[0]
+	}
+	return &SessionFileService{db: db, root: root, events: events}
+}
+
+func (s *SessionFileService) eventService() *AgentEventService {
+	if s.events == nil {
+		s.events = NewAgentEventService(s.db)
+	}
+	return s.events
+}
+
+func validateSessionFileInput(in SessionFileInput) (string, error) {
+	name := in.FileName
+	if name == "" || strings.Contains(name, "/") || strings.Contains(name, "\\") || strings.Contains(name, "..") ||
+		filepath.IsAbs(name) || filepath.Base(name) != name {
+		return "", fmt.Errorf("%w: 原始文件名包含路径或父目录片段", ErrInvalidArgument)
+	}
+	if len([]rune(name)) > maxSessionFileNameLen {
+		return "", fmt.Errorf("%w: 文件名不能超过 %d 字符", ErrInvalidArgument, maxSessionFileNameLen)
+	}
+	ext := attachmentExt(name)
+	if ext == "" {
+		return "", fmt.Errorf("%w: 文件扩展名必须在白名单内（png/jpg/jpeg/webp/gif/txt/log/json）", ErrInvalidArgument)
+	}
+	if in.Size < 0 || in.Size > maxSessionFileSize {
+		return "", fmt.Errorf("%w: 文件大小必须在 0–%d 字节之间", ErrInvalidArgument, maxSessionFileSize)
+	}
+	if in.Content == nil {
+		return "", fmt.Errorf("%w: 文件内容不能为空", ErrInvalidArgument)
+	}
+	return ext, nil
+}
+
+func validateSessionFileRun(tx *gorm.DB, sessionID int64, runID *int64) (*store.AgentRun, error) {
+	if runID == nil {
+		return nil, nil
+	}
+	if *runID <= 0 {
+		return nil, fmt.Errorf("%w: run_id 非法", ErrInvalidArgument)
+	}
+	var run store.AgentRun
+	err := tx.Where("id = ? AND session_id = ?", *runID, sessionID).Take(&run).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("查询 Session 文件 Run: %w", err)
+	}
+	return &run, nil
+}
+
+func (s *SessionFileService) openSessionFileRoot(sessionID int64) (*os.Root, string, error) {
+	if s.root == "" {
+		return nil, "", fmt.Errorf("Session 文件存储根目录未配置")
+	}
+	if err := os.MkdirAll(s.root, 0o700); err != nil {
+		return nil, "", fmt.Errorf("创建 Session 文件根目录: %w", err)
+	}
+	root, err := os.OpenRoot(s.root)
+	if err != nil {
+		return nil, "", fmt.Errorf("打开 Session 文件根目录: %w", err)
+	}
+	closeWithError := func(err error) (*os.Root, string, error) {
+		_ = root.Close()
+		return nil, "", err
+	}
+	if err := root.Chmod(".", 0o700); err != nil {
+		return closeWithError(fmt.Errorf("收紧 Session 文件根目录权限: %w", err))
+	}
+	dir := strconv.FormatInt(sessionID, 10)
+	if err := root.MkdirAll(dir, 0o700); err != nil {
+		return closeWithError(fmt.Errorf("创建 Session 文件目录: %w", err))
+	}
+	if err := root.Chmod(dir, 0o700); err != nil {
+		return closeWithError(fmt.Errorf("收紧 Session 文件目录权限: %w", err))
+	}
+	return root, dir, nil
+}
+
+func createSessionFile(root *os.Root, dir, ext string) (*os.File, string, error) {
+	for range 16 {
+		var random [sessionFileNameRandomBytes]byte
+		if _, err := rand.Read(random[:]); err != nil {
+			return nil, "", fmt.Errorf("生成 Session 文件磁盘名: %w", err)
+		}
+		storagePath := filepath.Join(dir, hex.EncodeToString(random[:])+"."+ext)
+		file, err := root.OpenFile(storagePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			return file, storagePath, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, "", fmt.Errorf("创建 Session 文件: %w", err)
+		}
+	}
+	return nil, "", fmt.Errorf("生成唯一 Session 文件磁盘名冲突")
+}
+
+func writeSessionFileContent(file *os.File, content io.Reader) (int64, string, []byte, error) {
+	limited := &io.LimitedReader{R: content, N: maxSessionFileSize + 1}
+	hash := sha256.New()
+	prefix := make([]byte, 0, 512)
+	buffer := make([]byte, 32*1024)
+	var size int64
+	for {
+		n, readErr := limited.Read(buffer)
+		if n > 0 {
+			chunk := buffer[:n]
+			if len(prefix) < 512 {
+				remaining := 512 - len(prefix)
+				if len(chunk) < remaining {
+					remaining = len(chunk)
+				}
+				prefix = append(prefix, chunk[:remaining]...)
+			}
+			written, err := file.Write(chunk)
+			if err != nil {
+				return 0, "", nil, fmt.Errorf("写入 Session 文件内容: %w", err)
+			}
+			if written != len(chunk) {
+				return 0, "", nil, fmt.Errorf("写入 Session 文件内容: %w", io.ErrShortWrite)
+			}
+			_, _ = hash.Write(chunk)
+			size += int64(n)
+			if size > maxSessionFileSize {
+				return 0, "", nil, fmt.Errorf("%w: 文件实际大小超过 10MiB", ErrInvalidArgument)
+			}
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return 0, "", nil, fmt.Errorf("读取 Session 文件内容: %w", readErr)
+		}
+	}
+	return size, hex.EncodeToString(hash.Sum(nil)), prefix, nil
+}
+
+func validSessionFileJSON(root *os.Root, storagePath string) error {
+	file, err := root.Open(storagePath)
+	if err != nil {
+		return fmt.Errorf("打开 JSON Session 文件校验内容: %w", err)
+	}
+	defer file.Close()
+	decoder := json.NewDecoder(file)
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return fmt.Errorf("%w: JSON 文件内容非法", ErrInvalidArgument)
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("%w: JSON 文件不得包含尾随数据", ErrInvalidArgument)
+	}
+	return nil
+}
+
+func sessionFileContentType(root *os.Root, storagePath, ext string, prefix []byte) (string, error) {
+	expected := attachmentExts[ext]
+	detected, _, err := mime.ParseMediaType(http.DetectContentType(prefix))
+	if err != nil {
+		return "", fmt.Errorf("识别 Session 文件 MIME: %w", err)
+	}
+	if ext == "json" {
+		if detected != "text/plain" {
+			return "", fmt.Errorf("%w: JSON 文件实际 MIME 为 %s", ErrInvalidArgument, detected)
+		}
+		if err := validSessionFileJSON(root, storagePath); err != nil {
+			return "", err
+		}
+		return expected, nil
+	}
+	if detected != expected {
+		return "", fmt.Errorf("%w: 文件扩展名与实际 MIME 不符（%s != %s）", ErrInvalidArgument, detected, expected)
+	}
+	return expected, nil
+}
+
+func findSessionFileArtifact(tx *gorm.DB, runID int64, sha256 string) (*store.AgentSessionFile, error) {
+	var file store.AgentSessionFile
+	err := tx.Where("run_id = ? AND kind = ? AND sha256 = ?", runID, "artifact", sha256).Take(&file).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("查询幂等 Session 产物: %w", err)
+	}
+	return &file, nil
+}
+
+func (s *SessionFileService) save(tx *gorm.DB, actor *Identity, sessionID int64, in SessionFileInput, kind string) (
+	result *store.AgentSessionFile, committed *store.AgentEvent, err error,
+) {
+	ext, err := validateSessionFileInput(in)
+	if err != nil {
+		return nil, nil, err
+	}
+	if sessionID <= 0 {
+		return nil, nil, fmt.Errorf("%w: session_id 非法", ErrInvalidArgument)
+	}
+	if err := authorizeAgentWrite(actor); err != nil {
+		return nil, nil, err
+	}
+	if (kind == "artifact" || kind == "context") && in.RunID == nil {
+		return nil, nil, fmt.Errorf("%w: %s 文件必须绑定 run_id", ErrInvalidArgument, kind)
+	}
+	if kind == "artifact" && in.DryRun {
+		return nil, nil, fmt.Errorf("%w: dry-run 不得创建产物", ErrInvalidArgument)
+	}
+	session, err := lockAgentRunSession(tx, sessionID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := authorizeProjectResource(tx, actor, session.ProjectID, ResCases, ScopeWrite); err != nil {
+		return nil, nil, err
+	}
+	run, err := validateSessionFileRun(tx, sessionID, in.RunID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if kind == "artifact" && run != nil && run.DryRun {
+		return nil, nil, fmt.Errorf("%w: dry-run Run 不得创建产物", ErrConflict)
+	}
+
+	root, dir, err := s.openSessionFileRoot(sessionID)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer root.Close()
+	file, storagePath, err := createSessionFile(root, dir, ext)
+	if err != nil {
+		return nil, nil, err
+	}
+	keep := false
+	defer func() {
+		if keep {
+			return
+		}
+		if removeErr := root.Remove(storagePath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			err = errors.Join(err, fmt.Errorf("回收 Session 文件: %w", removeErr))
+			result = nil
+			committed = nil
+		}
+	}()
+
+	actualSize, digest, prefix, err := writeSessionFileContent(file, in.Content)
+	if err != nil {
+		_ = file.Close()
+		return nil, nil, err
+	}
+	if err := file.Close(); err != nil {
+		return nil, nil, fmt.Errorf("关闭 Session 文件: %w", err)
+	}
+	if actualSize != in.Size {
+		return nil, nil, fmt.Errorf("%w: 文件声明大小 %d 与实际大小 %d 不一致", ErrInvalidArgument, in.Size, actualSize)
+	}
+	contentType, err := sessionFileContentType(root, storagePath, ext, prefix)
+	if err != nil {
+		return nil, nil, err
+	}
+	if kind == "artifact" {
+		existing, err := findSessionFileArtifact(tx, *in.RunID, digest)
+		if err != nil {
+			return nil, nil, err
+		}
+		if existing != nil {
+			return existing, nil, nil
+		}
+	}
+
+	metadata := &store.AgentSessionFile{
+		ID: store.NewID(), SessionID: sessionID, RunID: in.RunID, Kind: kind, FileName: in.FileName,
+		Size: actualSize, ContentType: contentType, SHA256: digest, StoragePath: storagePath,
+		UploadedBy: actor.UserID, CreatedAt: time.Now(),
+	}
+	write := tx
+	if kind == "artifact" {
+		write = write.Clauses(clause.OnConflict{DoNothing: true})
+	}
+	created := write.Create(metadata)
+	if created.Error != nil {
+		return nil, nil, fmt.Errorf("写入 Session 文件元数据: %w", created.Error)
+	}
+	if kind == "artifact" && created.RowsAffected == 0 {
+		existing, err := findSessionFileArtifact(tx, *in.RunID, digest)
+		if err != nil {
+			return nil, nil, err
+		}
+		if existing == nil {
+			return nil, nil, fmt.Errorf("%w: Session 产物幂等冲突", ErrConflict)
+		}
+		return existing, nil, nil
+	}
+	event, err := s.eventService().Append(tx, AppendEventInput{
+		SessionID: sessionID, RunID: in.RunID, Type: "session.file_added",
+		Payload: map[string]any{
+			"file_id": metadata.ID, "kind": metadata.Kind, "file_name": metadata.FileName,
+			"size": metadata.Size, "content_type": metadata.ContentType, "sha256": metadata.SHA256,
+			"created_by": metadata.UploadedBy,
+		},
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	keep = true
+	return metadata, event, nil
+}
+
+func (s *SessionFileService) saveWithCommittedEvent(
+	save func(*gorm.DB) (*store.AgentSessionFile, *store.AgentEvent, error),
+) (*store.AgentSessionFile, error) {
+	var file *store.AgentSessionFile
+	var committed *store.AgentEvent
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var err error
+		file, committed, err = save(tx)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.eventService().PublishCommitted(committed)
+	return file, nil
+}
+
+func (s *SessionFileService) SaveUpload(actor *Identity, sessionID int64, in SessionFileInput) (*store.AgentSessionFile, error) {
+	return s.saveWithCommittedEvent(func(tx *gorm.DB) (*store.AgentSessionFile, *store.AgentEvent, error) {
+		return s.save(tx, actor, sessionID, in, "upload")
+	})
+}
+
+func (s *SessionFileService) saveArtifactWithEvent(
+	tx *gorm.DB, actor *Identity, sessionID int64, in SessionFileInput,
+) (*store.AgentSessionFile, *store.AgentEvent, error) {
+	return s.save(tx, actor, sessionID, in, "artifact")
+}
+
+func (s *SessionFileService) SaveArtifact(actor *Identity, sessionID int64, in SessionFileInput) (*store.AgentSessionFile, error) {
+	return s.saveWithCommittedEvent(func(tx *gorm.DB) (*store.AgentSessionFile, *store.AgentEvent, error) {
+		return s.saveArtifactWithEvent(tx, actor, sessionID, in)
+	})
+}
+
+func (s *SessionFileService) saveArtifact(tx *gorm.DB, actor *Identity, sessionID int64, in SessionFileInput) (*store.AgentSessionFile, error) {
+	file, _, err := s.saveArtifactWithEvent(tx, actor, sessionID, in)
+	return file, err
+}
+
+func (s *SessionFileService) saveContextSnapshot(tx *gorm.DB, actor *Identity, sessionID int64, in SessionFileInput) (*store.AgentSessionFile, error) {
+	file, _, err := s.save(tx, actor, sessionID, in, "context")
+	return file, err
+}
+
+func validSessionFileStoragePath(file *store.AgentSessionFile) bool {
+	if file.StoragePath == "" || filepath.IsAbs(file.StoragePath) || filepath.Clean(file.StoragePath) != file.StoragePath {
+		return false
+	}
+	return filepath.Dir(file.StoragePath) == strconv.FormatInt(file.SessionID, 10)
+}
+
+func (s *SessionFileService) Open(actor *Identity, fileID int64) (*store.AgentSessionFile, *os.File, error) {
+	if actor == nil || actor.UserID <= 0 {
+		return nil, nil, ErrForbidden
+	}
+	if fileID <= 0 {
+		return nil, nil, fmt.Errorf("%w: file_id 非法", ErrInvalidArgument)
+	}
+	var metadata store.AgentSessionFile
+	err := s.db.Where("id = ?", fileID).Take(&metadata).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("查询 Session 文件元数据: %w", err)
+	}
+	var session store.AgentSession
+	err = s.db.Select("id", "project_id").Where("id = ?", metadata.SessionID).Take(&session).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("查询 Session 文件所属会话: %w", err)
+	}
+	if err := authorizeProjectResource(s.db, actor, session.ProjectID, ResCases, ScopeRead); err != nil {
+		return nil, nil, err
+	}
+	if !validSessionFileStoragePath(&metadata) {
+		return nil, nil, fmt.Errorf("Session 文件存储路径非法")
+	}
+	root, err := os.OpenRoot(s.root)
+	if err != nil {
+		return nil, nil, fmt.Errorf("打开 Session 文件根目录: %w", err)
+	}
+	file, err := root.Open(metadata.StoragePath)
+	closeErr := root.Close()
+	if err != nil {
+		return nil, nil, fmt.Errorf("打开 Session 文件: %w", err)
+	}
+	if closeErr != nil {
+		_ = file.Close()
+		return nil, nil, fmt.Errorf("关闭 Session 文件根目录: %w", closeErr)
+	}
+	return &metadata, file, nil
+}
