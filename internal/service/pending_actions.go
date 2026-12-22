@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -100,16 +101,76 @@ func lockPendingAction(tx *gorm.DB, actionID int64) (*store.PendingAction, error
 	return &action, nil
 }
 
-func pendingActionRunID(db *gorm.DB, actionID int64) (int64, error) {
-	var action store.PendingAction
-	err := db.Select("run_id").Where("id = ?", actionID).Take(&action).Error
+type pendingActionLockScope struct {
+	Session *store.AgentSession
+	Runs    map[int64]*store.AgentRun
+	Action  *store.PendingAction
+}
+
+// lockPendingActionScope 是所有审批组合写事务的唯一锁入口：Session→Run→PendingAction。
+func lockPendingActionScope(tx *gorm.DB, sessionID int64, runIDs []int64, actionID int64) (*pendingActionLockScope, error) {
+	if sessionID <= 0 || len(runIDs) == 0 {
+		return nil, fmt.Errorf("%w: 锁作用域缺少 Session 或 Run", ErrConflict)
+	}
+	scope := &pendingActionLockScope{Runs: make(map[int64]*store.AgentRun, len(runIDs))}
+	session, err := lockAgentRunSession(tx, sessionID)
+	if err != nil && !(tx.DryRun && errors.Is(err, ErrNotFound)) {
+		return nil, err
+	}
+	if session == nil {
+		session = &store.AgentSession{ID: sessionID}
+	}
+	scope.Session = session
+
+	orderedRunIDs := append([]int64(nil), runIDs...)
+	sort.Slice(orderedRunIDs, func(i, j int) bool { return orderedRunIDs[i] < orderedRunIDs[j] })
+	for i, runID := range orderedRunIDs {
+		if runID <= 0 {
+			return nil, fmt.Errorf("%w: 锁作用域 Run ID 非法", ErrConflict)
+		}
+		if i > 0 && orderedRunIDs[i-1] == runID {
+			continue
+		}
+		run, err := lockAgentRun(tx, runID)
+		if err != nil && !(tx.DryRun && errors.Is(err, ErrNotFound)) {
+			return nil, err
+		}
+		if run == nil {
+			run = &store.AgentRun{ID: runID, SessionID: sessionID}
+		}
+		scope.Runs[runID] = run
+	}
+	if actionID > 0 {
+		action, err := lockPendingAction(tx, actionID)
+		if err != nil && !(tx.DryRun && errors.Is(err, ErrNotFound)) {
+			return nil, err
+		}
+		if action == nil {
+			action = &store.PendingAction{ID: actionID}
+		}
+		scope.Action = action
+	}
+	return scope, nil
+}
+
+type pendingActionRunLocation struct {
+	RunID     int64
+	SessionID int64
+}
+
+func findPendingActionRunLocation(db *gorm.DB, actionID int64) (*pendingActionRunLocation, error) {
+	var location pendingActionRunLocation
+	err := db.Model(&store.PendingAction{}).
+		Select("pending_actions.run_id, agent_runs.session_id").
+		Joins("JOIN agent_runs ON agent_runs.id = pending_actions.run_id").
+		Where("pending_actions.id = ?", actionID).Take(&location).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return 0, ErrNotFound
+		return nil, ErrNotFound
 	}
 	if err != nil {
-		return 0, fmt.Errorf("查询 Pending Action Run: %w", err)
+		return nil, fmt.Errorf("预查询 Pending Action 锁定位: %w", err)
 	}
-	return action.RunID, nil
+	return &location, nil
 }
 
 func pendingActionBusy(err error) bool {
@@ -163,15 +224,11 @@ func validateRunArgument(current store.AgentRun, argument store.AgentRun) error 
 	return nil
 }
 
-func lockPendingActionSession(tx *gorm.DB, run *store.AgentRun) (*store.AgentSession, error) {
-	session, err := lockAgentRunSession(tx, run.SessionID)
-	if err != nil {
-		return nil, err
+func validatePendingActionSession(session *store.AgentSession, run *store.AgentRun) error {
+	if session == nil || run == nil || run.SessionID != session.ID || session.LatestRunID == nil || *session.LatestRunID != run.ID {
+		return fmt.Errorf("%w: Agent Run 与锁定 Session 或 latest_run 不匹配", ErrConflict)
 	}
-	if session.LatestRunID == nil || *session.LatestRunID != run.ID {
-		return nil, fmt.Errorf("%w: Agent Run 不是 Session 当前 Run", ErrConflict)
-	}
-	return session, nil
+	return nil
 }
 
 func loadApprovalVersion(tx *gorm.DB, session *store.AgentSession, snapshot ApprovalSnapshot) (*store.AgentVersion, error) {
@@ -249,18 +306,22 @@ func (s *PendingActionService) Request(actor *Identity, run store.AgentRun, call
 		created = nil
 		committed = nil
 		now := s.timestamp()
-		currentRun, err := lockAgentRun(tx, run.ID)
+		scope, err := lockPendingActionScope(tx, run.SessionID, []int64{run.ID}, 0)
+		if errors.Is(err, ErrNotFound) {
+			return fmt.Errorf("%w: 调用方 Session 或 Run 绑定无效", ErrConflict)
+		}
 		if err != nil {
 			return err
 		}
+		session := scope.Session
+		currentRun := scope.Runs[run.ID]
 		if err := validateRunArgument(*currentRun, run); err != nil {
 			return err
 		}
-		if err := validatePendingActionRun(currentRun, now, "running", "waiting_approval"); err != nil {
+		if err := validatePendingActionSession(session, currentRun); err != nil {
 			return err
 		}
-		session, err := lockPendingActionSession(tx, currentRun)
-		if err != nil {
+		if err := validatePendingActionRun(currentRun, now, "running", "waiting_approval"); err != nil {
 			return err
 		}
 		if err := authorizeProjectResource(tx, actor, session.ProjectID, ResCases, ScopeWrite); err != nil {
@@ -315,7 +376,7 @@ func (s *PendingActionService) Request(actor *Identity, run store.AgentRun, call
 	return created, nil
 }
 
-func (s *PendingActionService) expireRunLocked(tx *gorm.DB, run *store.AgentRun, now time.Time, committed *[]*store.AgentEvent) (bool, error) {
+func (s *PendingActionService) expireRunLocked(tx *gorm.DB, session *store.AgentSession, run *store.AgentRun, now time.Time, committed *[]*store.AgentEvent) (bool, error) {
 	query := tx.Where("run_id = ? AND status IN ? AND completed_at IS NULL", run.ID, agentRunCloseableActions).Order("id ASC")
 	if tx.Dialector.Name() == "postgres" {
 		query = query.Clauses(clause.Locking{Strength: "UPDATE"})
@@ -333,10 +394,6 @@ func (s *PendingActionService) expireRunLocked(tx *gorm.DB, run *store.AgentRun,
 	}
 	if !hasExpiredPending {
 		return false, nil
-	}
-	session, err := lockPendingActionSession(tx, run)
-	if err != nil {
-		return false, err
 	}
 	runID := run.ID
 	for _, action := range actions {
@@ -391,7 +448,7 @@ func (s *PendingActionService) Decide(actor *Identity, actionID int64, in Decisi
 	if err != nil {
 		return fmt.Errorf("序列化审批者 PrincipalRef: %w", err)
 	}
-	runID, err := pendingActionRunID(s.db, actionID)
+	location, err := findPendingActionRunLocation(s.db, actionID)
 	if err != nil {
 		return err
 	}
@@ -402,16 +459,18 @@ func (s *PendingActionService) Decide(actor *Identity, actionID int64, in Decisi
 		expired = false
 		committed = nil
 		now := s.timestamp()
-		run, err := lockAgentRun(tx, runID)
+		scope, err := lockPendingActionScope(tx, location.SessionID, []int64{location.RunID}, actionID)
 		if err != nil {
 			return err
 		}
-		action, err := lockPendingAction(tx, actionID)
-		if err != nil {
-			return err
-		}
+		session := scope.Session
+		run := scope.Runs[location.RunID]
+		action := scope.Action
 		if action.RunID != run.ID {
 			return fmt.Errorf("%w: Pending Action Run 已变化", ErrConflict)
+		}
+		if err := validatePendingActionSession(session, run); err != nil {
+			return err
 		}
 		if err := validateApprovalDecisionRun(run, now); err != nil {
 			return err
@@ -421,11 +480,7 @@ func (s *PendingActionService) Decide(actor *Identity, actionID int64, in Decisi
 		}
 		if action.ExpiresAt != nil && !action.ExpiresAt.After(now) {
 			var err error
-			expired, err = s.expireRunLocked(tx, run, now, &committed)
-			return err
-		}
-		session, err := lockPendingActionSession(tx, run)
-		if err != nil {
+			expired, err = s.expireRunLocked(tx, session, run, now, &committed)
 			return err
 		}
 		if err := authorizeProjectResource(tx, resolved, session.ProjectID, ResCases, ScopeWrite); err != nil {
@@ -495,7 +550,7 @@ func (s *PendingActionService) Revise(actor *Identity, actionID int64, newRun st
 	if err != nil {
 		return nil, err
 	}
-	sourceRunID, err := pendingActionRunID(s.db, actionID)
+	location, err := findPendingActionRunLocation(s.db, actionID)
 	if err != nil {
 		return nil, err
 	}
@@ -506,11 +561,21 @@ func (s *PendingActionService) Revise(actor *Identity, actionID int64, newRun st
 		created = nil
 		committed = nil
 		now := s.timestamp()
-		currentRun, err := lockAgentRun(tx, newRun.ID)
+		scope, err := lockPendingActionScope(tx, newRun.SessionID, []int64{newRun.ID, location.RunID}, actionID)
+		if errors.Is(err, ErrNotFound) {
+			return fmt.Errorf("%w: 调用方 newRun 或修订谱系绑定无效", ErrConflict)
+		}
 		if err != nil {
 			return err
 		}
+		session := scope.Session
+		currentRun := scope.Runs[newRun.ID]
+		previousRun := scope.Runs[location.RunID]
+		oldAction := scope.Action
 		if err := validateRunArgument(*currentRun, newRun); err != nil {
+			return err
+		}
+		if err := validatePendingActionSession(session, currentRun); err != nil {
 			return err
 		}
 		if err := validatePendingActionRun(currentRun, now, "running"); err != nil {
@@ -521,29 +586,14 @@ func (s *PendingActionService) Revise(actor *Identity, actionID int64, newRun st
 			input.RevisionOfActionID == nil || *input.RevisionOfActionID != actionID {
 			return fmt.Errorf("%w: 持久化 newRun 的 revision_of_action_id 与当前 Action 不匹配", ErrConflict)
 		}
-		oldAction, err := lockPendingAction(tx, actionID)
-		if err != nil {
-			return err
-		}
-		if oldAction.RunID != sourceRunID || oldAction.RunID == currentRun.ID || oldAction.Status != "superseded" {
+		if oldAction.RunID != location.RunID || oldAction.RunID == currentRun.ID || oldAction.Status != "superseded" {
 			return fmt.Errorf("%w: 追问来源 Action 尚未被 superseded", ErrConflict)
 		}
 		if oldAction.ToolName != call.Name {
 			return fmt.Errorf("%w: 修订不得更换工具", ErrInvalidArgument)
 		}
-		var previousRun store.AgentRun
-		if err := tx.Select("id", "session_id", "status").Where("id = ?", oldAction.RunID).Take(&previousRun).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return ErrNotFound
-			}
-			return fmt.Errorf("读取追问来源 Run: %w", err)
-		}
-		if previousRun.SessionID != currentRun.SessionID || previousRun.Status != "superseded" {
+		if previousRun == nil || previousRun.SessionID != currentRun.SessionID || previousRun.Status != "superseded" {
 			return fmt.Errorf("%w: 追问来源 Run 与当前修订不一致", ErrConflict)
-		}
-		session, err := lockPendingActionSession(tx, currentRun)
-		if err != nil {
-			return err
 		}
 		if err := authorizeProjectResource(tx, actor, session.ProjectID, ResCases, ScopeWrite); err != nil {
 			return err
@@ -611,27 +661,32 @@ func (s *PendingActionService) ExpirePending(now time.Time) error {
 	if now.IsZero() {
 		return fmt.Errorf("%w: now 非法", ErrInvalidArgument)
 	}
-	var runIDs []int64
+	var locations []pendingActionRunLocation
 	if err := s.db.Model(&store.PendingAction{}).
-		Where("status = ? AND expires_at IS NOT NULL AND expires_at <= ?", "pending", now).
-		Distinct().Order("run_id ASC").Pluck("run_id", &runIDs).Error; err != nil {
+		Select("pending_actions.run_id, agent_runs.session_id").
+		Joins("JOIN agent_runs ON agent_runs.id = pending_actions.run_id").
+		Where("pending_actions.status = ? AND pending_actions.expires_at IS NOT NULL AND pending_actions.expires_at <= ?", "pending", now).
+		Distinct().Order("pending_actions.run_id ASC").Scan(&locations).Error; err != nil {
 		return fmt.Errorf("扫描到期 Pending Action: %w", err)
 	}
-	for _, runID := range runIDs {
+	for _, location := range locations {
 		var committed []*store.AgentEvent
 		err := s.db.Transaction(func(tx *gorm.DB) error {
 			committed = nil
-			run, err := lockAgentRun(tx, runID)
+			scope, err := lockPendingActionScope(tx, location.SessionID, []int64{location.RunID}, 0)
 			if errors.Is(err, ErrNotFound) {
 				return nil
 			}
 			if err != nil {
 				return err
 			}
-			if run.CancelRequested || run.FencingToken <= 0 || !containsAgentRunStatus(agentRunOpenStatuses, run.Status) {
+			session := scope.Session
+			run := scope.Runs[location.RunID]
+			if validatePendingActionSession(session, run) != nil || run.CancelRequested || run.FencingToken <= 0 ||
+				!containsAgentRunStatus(agentRunOpenStatuses, run.Status) {
 				return nil
 			}
-			_, err = s.expireRunLocked(tx, run, now, &committed)
+			_, err = s.expireRunLocked(tx, session, run, now, &committed)
 			return err
 		})
 		if err != nil {

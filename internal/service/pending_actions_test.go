@@ -12,6 +12,7 @@ import (
 
 	"github.com/Chen-kaiyuan/Litmus/internal/modelgateway"
 	"github.com/Chen-kaiyuan/Litmus/internal/store"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
 
@@ -156,6 +157,47 @@ func readPendingAction(t *testing.T, db *gorm.DB, id int64) store.PendingAction 
 
 func decisionInput(action *store.PendingAction, decision string) DecisionInput {
 	return DecisionInput{Revision: action.Revision, ArgsSHA256: action.ArgsSHA256, Decision: decision}
+}
+
+func TestPendingActionLockScopePostgresOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		runIDs []int64
+	}{
+		{name: "单 Run", runIDs: []int64{102}},
+		{name: "Revise 新旧 Run 排序", runIDs: []int64{103, 102}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			capture := &agentSQLCapture{}
+			db, err := gorm.Open(postgres.New(postgres.Config{
+				DSN: "host=localhost user=litmus dbname=litmus sslmode=disable", PreferSimpleProtocol: true,
+			}), &gorm.Config{DryRun: true, DisableAutomaticPing: true, Logger: capture})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := lockPendingActionScope(db, 101, tc.runIDs, 104); err != nil {
+				t.Fatalf("生成锁作用域 SQL: %v", err)
+			}
+			statements := strings.Join(capture.statements, "\n")
+			sessionAt := strings.Index(statements, `FROM "agent_sessions"`)
+			runAt := strings.Index(statements, `FROM "agent_runs"`)
+			actionAt := strings.Index(statements, `FROM "pending_actions"`)
+			if sessionAt < 0 || runAt < 0 || actionAt < 0 {
+				t.Fatalf("缺少 Session/Run/PendingAction 锁 SQL:\n%s", statements)
+			}
+			if !strings.Contains(statements[sessionAt:runAt], "FOR UPDATE") ||
+				!strings.Contains(statements[runAt:actionAt], "FOR UPDATE") ||
+				!strings.Contains(statements[actionAt:], "FOR UPDATE") {
+				t.Fatalf("锁作用域缺少 FOR UPDATE:\n%s", statements)
+			}
+			if !(sessionAt < runAt && runAt < actionAt) {
+				t.Fatalf("锁顺序不是 Session→Run→PendingAction: session=%d run=%d action=%d\n%s", sessionAt, runAt, actionAt, statements)
+			}
+			if got := strings.Count(statements, `FROM "agent_runs"`); got != len(tc.runIDs) {
+				t.Fatalf("Run 锁 SQL 数=%d, want %d（应排序且不去重遗漏）\n%s", got, len(tc.runIDs), statements)
+			}
+		})
+	}
 }
 
 func TestPendingActionCanonicalArgumentsAndTimeoutSnapshot(t *testing.T) {
