@@ -120,6 +120,19 @@ func (s *CaseDesignerService) authorizeExecution(ctx context.Context, run *store
 	if err != nil {
 		return nil, nil, err
 	}
+	var project struct {
+		ID                  int64
+		CaseDesignerEnabled bool
+	}
+	if err := s.db.Table("projects").Select("id, case_designer_enabled").Where("id = ?", projectID).Take(&project).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil, ErrNotFound
+		}
+		return nil, nil, err
+	}
+	if !project.CaseDesignerEnabled {
+		return nil, nil, fmt.Errorf("%w: 项目未启用 Case Designer", ErrConflict)
+	}
 	if err := authorizeProjectResource(s.db, requester, projectID, ResCases, ScopeWrite); err != nil {
 		return nil, nil, err
 	}
@@ -207,6 +220,13 @@ func validateCaseDesignerRun(run *store.AgentRun, fencing int64, now time.Time) 
 	return validatePendingActionRun(run, now, "running", "waiting_approval")
 }
 
+func validateApprovedActionNotExpired(action *store.PendingAction, now time.Time) error {
+	if action.ExpiresAt != nil && !action.ExpiresAt.After(now) {
+		return fmt.Errorf("%w: 审批已超时", ErrConflict)
+	}
+	return nil
+}
+
 func (s *CaseDesignerService) AssertPlanApproved(ctx context.Context, sessionID int64) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -264,10 +284,13 @@ func (s *CaseDesignerService) ExecuteApprovedPlan(ctx context.Context, actionID,
 		if action.Status != "approved" || action.ToolName != "propose_plan" {
 			return fmt.Errorf("%w: propose_plan 不是 approved", ErrConflict)
 		}
-		if err := validateCaseDesignerRun(run, fencing, time.Now()); err != nil {
+		now := time.Now()
+		if err := validateCaseDesignerRun(run, fencing, now); err != nil {
 			return err
 		}
-		now := time.Now()
+		if err := validateApprovedActionNotExpired(action, now); err != nil {
+			return err
+		}
 		updated := tx.Model(&store.PendingAction{}).Where("id = ? AND status = ?", actionID, "approved").
 			Updates(map[string]any{"status": "executed", "completed_at": &now})
 		if updated.Error != nil || updated.RowsAffected != 1 {
@@ -353,7 +376,11 @@ func (s *CaseDesignerService) ExecuteApprovedCreate(ctx context.Context, actionI
 		if action.Status != "approved" || action.ToolName != "create_case" {
 			return fmt.Errorf("%w: create_case 不是 approved", ErrConflict)
 		}
-		if err := validateCaseDesignerRun(run, fencing, time.Now()); err != nil {
+		now := time.Now()
+		if err := validateCaseDesignerRun(run, fencing, now); err != nil {
+			return err
+		}
+		if err := validateApprovedActionNotExpired(action, now); err != nil {
 			return err
 		}
 		var existing store.TestCase
@@ -397,7 +424,6 @@ func (s *CaseDesignerService) ExecuteApprovedCreate(ctx context.Context, actionI
 			return err
 		}
 		created = &value
-		now := time.Now()
 		updated := tx.Model(&store.PendingAction{}).Where("id = ? AND status = ?", actionID, "approved").
 			Updates(map[string]any{"status": "executed", "completed_at": &now})
 		if updated.Error != nil || updated.RowsAffected != 1 {

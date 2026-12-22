@@ -127,6 +127,40 @@ func TestCaseDesignerStartupCleanupRemovesOnlyOrphanFiles(t *testing.T) {
 	}
 }
 
+func TestCaseDesignerContextReuseRestoresOriginalRequesterBeforeReturn(t *testing.T) {
+	fixture, session, runs, run := newCaseDesignerContextFixture(t)
+	provider := &caseDesignerContextStub{snapshot: json.RawMessage(`{"prd":{"content":"只读取一次"},"figma":{"content":"设计快照"}}`)}
+	designer := NewCaseDesignerService(fixture.db, NewCaseService(fixture.db), NewPendingActionService(fixture.db), NewAgentEventService(fixture.db), NewSessionFileService(fixture.db, t.TempDir()), NewIdentityResolver(fixture.db), provider)
+	if err := designer.EnsureContextSnapshot(context.Background(), session.ID, run.FencingToken); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := fixture.db.Model(&store.AgentRun{}).Where("id = ?", run.ID).Updates(map[string]any{"status": "succeeded", "completed_at": &now, "lease_expires_at": nil}).Error; err != nil {
+		t.Fatal(err)
+	}
+	actor, err := NewIdentityResolver(fixture.db).Resolve(context.Background(), fixture.apiRef())
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := runs.Create(actor, CreateAgentRunInput{SessionID: session.ID, Input: "复用快照", ClientRequestID: "context-revoked-run"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err = runs.ClaimWithCredential(session.ID, "context-revoked-test", time.Now(), time.Minute, "credential-revoked")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.Model(&store.PersonalAccessToken{}).Where("id = ?", fixture.pat.ID).Update("revoked_at", time.Now()).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := designer.EnsureContextSnapshot(context.Background(), session.ID, second.FencingToken); err == nil {
+		t.Fatal("原请求者 PAT 撤销后仍能复用上下文快照")
+	}
+	if provider.calls != 1 {
+		t.Fatalf("身份恢复失败后外部读取次数=%d, want 1", provider.calls)
+	}
+}
+
 func TestCaseDesignerContextSnapshotIsPersistedOnceAcrossRuns(t *testing.T) {
 	fixture, session, runs, run := newCaseDesignerContextFixture(t)
 	provider := &caseDesignerContextStub{

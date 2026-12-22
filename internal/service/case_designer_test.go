@@ -211,6 +211,168 @@ func TestCaseDesignerExecutionRechecksRequesterAndApprover(t *testing.T) {
 	}
 }
 
+func caseDesignerApprovedCreateFixture(t *testing.T) (*identityResolverFixture, *CaseDesignerService, *store.AgentRun, *store.PendingAction) {
+	t.Helper()
+	fixture, designer, _, run, plan := caseDesignerApprovedFixture(t, "propose_plan")
+	if _, err := designer.ExecuteApprovedPlan(context.Background(), plan.ID, run.FencingToken); err != nil {
+		t.Fatal(err)
+	}
+	actor, err := NewIdentityResolver(fixture.db).Resolve(context.Background(), fixture.apiRef())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var session store.AgentSession
+	if err := fixture.db.First(&session, run.SessionID).Error; err != nil {
+		t.Fatal(err)
+	}
+	var module store.Module
+	if err := fixture.db.Where("project_id = ?", session.ProjectID).First(&module).Error; err != nil {
+		t.Fatal(err)
+	}
+	var version store.AgentVersion
+	if err := fixture.db.First(&version, session.AgentVersionID).Error; err != nil {
+		t.Fatal(err)
+	}
+	actions := NewPendingActionService(fixture.db)
+	call := modelgateway.ToolCall{ID: "call-approved-create", Name: "create_case", Arguments: []byte(`{"project_id":"` + idString(session.ProjectID) + `","module_id":"` + idString(module.ID) + `","title":"批准后到期用例","priority":"P1","steps":[{"step":"登录","expected":"成功"}]}`)}
+	action, err := actions.Request(actor, *run, call, ApprovalSnapshot{AgentVersionID: session.AgentVersionID, ModelSnapshot: run.ModelRuntimeSnapshot, ToolPolicies: version.ToolPolicies, RequesterPrincipal: fixture.apiRef(), ProjectID: session.ProjectID, ProviderToolCallID: call.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := actions.Decide(actor, action.ID, DecisionInput{Decision: "approved", Revision: 1, ArgsSHA256: action.ArgsSHA256}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.First(action, action.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	return fixture, designer, run, action
+}
+
+func TestCaseDesignerExpirePendingClosesApprovedOnlyRun(t *testing.T) {
+	fixture, _, _, run, action := caseDesignerApprovedFixture(t, "propose_plan")
+	var actionCount int64
+	if err := fixture.db.Model(&store.PendingAction{}).Where("run_id = ?", run.ID).Count(&actionCount).Error; err != nil {
+		t.Fatal(err)
+	}
+	if actionCount != 1 {
+		t.Fatalf("测试必须只有 approved action, got %d", actionCount)
+	}
+	expiresAt := time.Now().Add(-time.Minute)
+	if err := fixture.db.Model(&store.PendingAction{}).Where("id = ?", action.ID).Update("expires_at", expiresAt).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := NewPendingActionService(fixture.db).ExpirePending(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	var storedAction store.PendingAction
+	var storedRun store.AgentRun
+	if err := fixture.db.First(&storedAction, action.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.First(&storedRun, run.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if storedAction.Status != "expired" || storedRun.Status != "failed" || storedRun.ErrorCode != "approval_timeout" {
+		t.Fatalf("approved-only 到期未关闭 action=%s run=%s error=%s", storedAction.Status, storedRun.Status, storedRun.ErrorCode)
+	}
+}
+
+func TestCaseDesignerExpiredApprovedActionCannotExecuteBeforeCleanup(t *testing.T) {
+	t.Run("plan", func(t *testing.T) {
+		fixture, designer, _, run, action := caseDesignerApprovedFixture(t, "propose_plan")
+		expiresAt := time.Now().Add(-time.Minute)
+		if err := fixture.db.Model(&store.PendingAction{}).Where("id = ?", action.ID).Update("expires_at", expiresAt).Error; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := designer.ExecuteApprovedPlan(context.Background(), action.ID, run.FencingToken); err == nil {
+			t.Fatal("已到期 approved plan 在清理前仍能执行")
+		}
+		var completed int64
+		if err := fixture.db.Model(&store.AgentEvent{}).Where("run_id = ? AND type IN ?", run.ID, []string{"plan.approved", "tool.completed"}).Count(&completed).Error; err != nil {
+			t.Fatal(err)
+		}
+		if completed != 0 {
+			t.Fatalf("到期 plan 写入结果事件=%d", completed)
+		}
+	})
+	t.Run("create", func(t *testing.T) {
+		fixture, designer, run, action := caseDesignerApprovedCreateFixture(t)
+		expiresAt := time.Now().Add(-time.Minute)
+		if err := fixture.db.Model(&store.PendingAction{}).Where("id = ?", action.ID).Update("expires_at", expiresAt).Error; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := designer.ExecuteApprovedCreate(context.Background(), action.ID, run.FencingToken); err == nil {
+			t.Fatal("已到期 approved create 在清理前仍能执行")
+		}
+		var cases, artifacts int64
+		if err := fixture.db.Model(&store.TestCase{}).Count(&cases).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := fixture.db.Model(&store.AgentSessionFile{}).Where("kind = ?", "artifact").Count(&artifacts).Error; err != nil {
+			t.Fatal(err)
+		}
+		if cases != 0 || artifacts != 0 {
+			t.Fatalf("到期 create 产生业务写入 cases=%d artifacts=%d", cases, artifacts)
+		}
+	})
+}
+
+func TestCaseDesignerExecutionRechecksProjectDesignerEnabled(t *testing.T) {
+	t.Run("plan", func(t *testing.T) {
+		fixture, designer, _, run, action := caseDesignerApprovedFixture(t, "propose_plan")
+		var session store.AgentSession
+		if err := fixture.db.First(&session, run.SessionID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := fixture.db.Model(&store.Project{}).Where("id = ?", session.ProjectID).Update("case_designer_enabled", false).Error; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := designer.ExecuteApprovedPlan(context.Background(), action.ID, run.FencingToken); err == nil {
+			t.Fatal("项目关闭后 approved plan 仍能执行")
+		}
+		var completed int64
+		if err := fixture.db.Model(&store.AgentEvent{}).Where("run_id = ? AND type IN ?", run.ID, []string{"plan.approved", "tool.completed"}).Count(&completed).Error; err != nil {
+			t.Fatal(err)
+		}
+		if completed != 0 {
+			t.Fatalf("项目关闭后 plan 写入结果事件=%d", completed)
+		}
+		if err := fixture.db.Model(&store.JobRole{}).Where("name = ?", *fixture.user.JobRole).Update("permissions", store.PermList{"cases:read", "cases:write"}).Error; err != nil {
+			t.Fatal(err)
+		}
+		reader, err := NewIdentityResolver(fixture.db).Resolve(context.Background(), fixture.webRef())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := designer.ListCaseDrafts(reader, session.ID); err != nil {
+			t.Fatalf("项目关闭后历史读取被拒绝: %v", err)
+		}
+	})
+	t.Run("create", func(t *testing.T) {
+		fixture, designer, run, action := caseDesignerApprovedCreateFixture(t)
+		var session store.AgentSession
+		if err := fixture.db.First(&session, run.SessionID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := fixture.db.Model(&store.Project{}).Where("id = ?", session.ProjectID).Update("case_designer_enabled", false).Error; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := designer.ExecuteApprovedCreate(context.Background(), action.ID, run.FencingToken); err == nil {
+			t.Fatal("项目关闭后 approved create 仍能执行")
+		}
+		var cases, artifacts int64
+		if err := fixture.db.Model(&store.TestCase{}).Count(&cases).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := fixture.db.Model(&store.AgentSessionFile{}).Where("kind = ?", "artifact").Count(&artifacts).Error; err != nil {
+			t.Fatal(err)
+		}
+		if cases != 0 || artifacts != 0 {
+			t.Fatalf("项目关闭后 create 产生业务写入 cases=%d artifacts=%d", cases, artifacts)
+		}
+	})
+}
+
 func TestCaseDesignerTerminalRunNeverExecutesAction(t *testing.T) {
 	fixture, designer, _, run, action := caseDesignerApprovedFixture(t, "propose_plan")
 	if err := fixture.db.Model(&store.AgentRun{}).Where("id = ?", run.ID).Update("status", "cancelled").Error; err != nil {

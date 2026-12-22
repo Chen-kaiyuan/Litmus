@@ -145,15 +145,15 @@ func (s *CaseDesignerService) EnsureContextSnapshot(ctx context.Context, session
 		}
 		return fmt.Errorf("查询上下文 Session: %w", err)
 	}
-	if session.ContextSHA256 != "" {
-		return nil
-	}
 	actor, err := s.resolvePrincipal(ctx, run.PrincipalJSON)
 	if err != nil {
 		return err
 	}
 	if err := authorizeProjectResource(s.db, actor, session.ProjectID, ResCases, ScopeWrite); err != nil {
 		return err
+	}
+	if session.ContextSHA256 != "" {
+		return nil
 	}
 	var persisted agentSessionInputSnapshot
 	if err := json.Unmarshal([]byte(session.InputJSON), &persisted); err != nil {

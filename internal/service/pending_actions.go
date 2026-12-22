@@ -385,14 +385,14 @@ func (s *PendingActionService) expireRunLocked(tx *gorm.DB, session *store.Agent
 	if err := query.Find(&actions).Error; err != nil {
 		return false, fmt.Errorf("锁定到期 Run 的 Pending Action: %w", err)
 	}
-	hasExpiredPending := false
+	hasExpiredAction := false
 	for _, action := range actions {
-		if action.Status == "pending" && action.ExpiresAt != nil && !action.ExpiresAt.After(now) {
-			hasExpiredPending = true
+		if (action.Status == "pending" || action.Status == "approved") && action.ExpiresAt != nil && !action.ExpiresAt.After(now) {
+			hasExpiredAction = true
 			break
 		}
 	}
-	if !hasExpiredPending {
+	if !hasExpiredAction {
 		return false, nil
 	}
 	runID := run.ID
@@ -665,7 +665,7 @@ func (s *PendingActionService) ExpirePending(now time.Time) error {
 	if err := s.db.Model(&store.PendingAction{}).
 		Select("pending_actions.run_id, agent_runs.session_id").
 		Joins("JOIN agent_runs ON agent_runs.id = pending_actions.run_id").
-		Where("pending_actions.status = ? AND pending_actions.expires_at IS NOT NULL AND pending_actions.expires_at <= ?", "pending", now).
+		Where("pending_actions.status IN ? AND pending_actions.completed_at IS NULL AND pending_actions.expires_at IS NOT NULL AND pending_actions.expires_at <= ?", agentRunCloseableActions, now).
 		Distinct().Order("pending_actions.run_id ASC").Scan(&locations).Error; err != nil {
 		return fmt.Errorf("扫描到期 Pending Action: %w", err)
 	}
