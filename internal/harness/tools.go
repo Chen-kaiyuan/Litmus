@@ -169,7 +169,10 @@ func (r *ToolRegistry) Execute(ctx context.Context, call CallContext, input mode
 	if policy == service.PolicyDeny {
 		return toolFailure(input.ID, fmt.Errorf("%w: Agent 策略已拒绝工具 %s", service.ErrForbidden, input.Name))
 	}
-	if !call.DryRun && (policy == service.PolicyAsk || definition.Action != service.ScopeRead) {
+	if policy == service.PolicyAsk && (definition.Action == service.ScopeRead || !call.DryRun) {
+		return toolFailure(input.ID, fmt.Errorf("%w: %s", errToolApprovalRequired, input.Name))
+	}
+	if definition.Action != service.ScopeRead && !call.DryRun {
 		return toolFailure(input.ID, fmt.Errorf("%w: %s", errToolApprovalRequired, input.Name))
 	}
 

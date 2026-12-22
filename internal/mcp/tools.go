@@ -193,8 +193,8 @@ func (s *Server) buildTools() []ToolDefinition {
 			InputSchema: objSchema(map[string]any{
 				"project_id":   idProp("项目 ID"),
 				"module_id":    idProp("所属模块 ID"),
-				"title":        strProp("用例标题"),
-				"priority":     strProp("优先级（P0/P1/P2/P3）"),
+				"title":        map[string]any{"type": "string", "description": "用例标题", "minLength": 1, "maxLength": 256},
+				"priority":     map[string]any{"type": "string", "description": "优先级（P0/P1/P2/P3）", "enum": []string{"P0", "P1", "P2", "P3"}},
 				"steps":        stepsProp(),
 				"precondition": strProp("前置条件（可选）"),
 				"tags":         strArrProp("标签（可选）"),
@@ -566,6 +566,8 @@ func (s *Server) buildAgentTools() []ToolDefinition {
 						return nil, err
 					}
 					return map[string]any{"source": input.PRDSource, "ref": input.PRDRef, "content": content}, nil
+				case "url":
+					return nil, fmt.Errorf("%w: Session %d 的 URL PRD 缺少持久快照，请先完成 EnsureContextSnapshot", service.ErrInvalidArgument, session.ID)
 				default:
 					return nil, fmt.Errorf("%w: Session %d 没有可读取的 PRD", service.ErrInvalidArgument, session.ID)
 				}
@@ -716,12 +718,13 @@ func stepsProp() map[string]any {
 	return map[string]any{
 		"type":        "array",
 		"minItems":    1,
+		"maxItems":    100,
 		"description": "步骤表（序号由服务端按数组顺序生成）",
 		"items": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"step":     map[string]any{"type": "string", "description": "操作步骤"},
-				"expected": map[string]any{"type": "string", "description": "预期结果"},
+				"step":     map[string]any{"type": "string", "description": "操作步骤", "minLength": 1, "maxLength": 2048},
+				"expected": map[string]any{"type": "string", "description": "预期结果", "minLength": 1, "maxLength": 2048},
 			},
 			"required": []string{"step", "expected"},
 		},

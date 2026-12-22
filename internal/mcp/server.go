@@ -117,11 +117,15 @@ func (s *Server) simulateCreateCase(projectID int64, input service.CaseInput) (a
 		}
 		return nil, fmt.Errorf("查询模块: %w", err)
 	}
+	steps := make([]store.CaseStep, len(input.Steps))
+	for index, step := range input.Steps {
+		steps[index] = store.CaseStep{No: index + 1, Step: step.Step, Expected: step.Expected}
+	}
 	return map[string]any{
 		"case": map[string]any{
 			"project_id": store.ID(projectID), "module_id": store.ID(input.ModuleID),
 			"title": input.Title, "precondition": input.Precondition, "priority": input.Priority,
-			"tags": input.Tags, "requirement": input.Requirement, "steps": input.Steps,
+			"tags": input.Tags, "requirement": input.Requirement, "steps": steps,
 		},
 		"dry_run": true,
 	}, nil

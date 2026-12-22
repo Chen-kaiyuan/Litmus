@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -261,6 +263,31 @@ func TestToolRegistryPolicyDenyAndAsk(t *testing.T) {
 	}
 }
 
+func TestToolRegistryReadAskAlwaysRequiresApproval(t *testing.T) {
+	for _, dryRun := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dry_run_%t", dryRun), func(t *testing.T) {
+			registry := newTestRegistry(t, &fakeIdentityResolver{identities: []*service.Identity{testActor()}})
+			calls := 0
+			for _, name := range []string{"read_prd", "figma_context", "list_cases"} {
+				definition := registry.definitions[name]
+				definition.Run = func(ctx context.Context, id *service.Identity, args mcp.ToolArgs) (any, error) {
+					calls++
+					return map[string]any{"unexpected": true}, nil
+				}
+				registry.definitions[name] = definition
+				registry.policies[name] = service.PolicyAsk
+				result, err := executeTestTool(registry, name, dryRun, `{}`)
+				if !errors.Is(err, errToolApprovalRequired) || !result.IsError {
+					t.Errorf("%s result=%+v err=%v, want approval rejection", name, result, err)
+				}
+			}
+			if calls != 0 {
+				t.Fatalf("ask 拒绝时 Run 被调用 %d 次", calls)
+			}
+		})
+	}
+}
+
 func TestToolRegistryRejectsUnknownToolAndInvalidArguments(t *testing.T) {
 	registry := newTestRegistry(t, &fakeIdentityResolver{identities: []*service.Identity{testActor()}})
 	for _, tc := range []struct {
@@ -489,6 +516,81 @@ func TestToolRegistryCreateCaseDryRunNeverAttemptsWrites(t *testing.T) {
 	}
 }
 
+func TestToolRegistryCreateCaseDryRunValidatesAndNumbersSteps(t *testing.T) {
+	f := newToolIntegrationFixture(t)
+	valid := map[string]any{
+		"project_id": fmt.Sprint(f.project.ID), "module_id": fmt.Sprint(f.module.ID),
+		"title": "有效标题", "priority": "P1",
+		"steps": []map[string]any{{"step": "第一步", "expected": "结果一"}, {"step": "第二步", "expected": "结果二"}},
+	}
+	invalidCases := []struct {
+		name   string
+		mutate func(map[string]any)
+	}{
+		{name: "empty title", mutate: func(args map[string]any) { args["title"] = "" }},
+		{name: "title over 256", mutate: func(args map[string]any) { args["title"] = strings.Repeat("题", 257) }},
+		{name: "invalid priority", mutate: func(args map[string]any) { args["priority"] = "P4" }},
+		{name: "empty step", mutate: func(args map[string]any) {
+			args["steps"] = []map[string]any{{"step": "", "expected": "结果"}}
+		}},
+		{name: "empty expected", mutate: func(args map[string]any) {
+			args["steps"] = []map[string]any{{"step": "操作", "expected": ""}}
+		}},
+		{name: "step text over 2048", mutate: func(args map[string]any) {
+			args["steps"] = []map[string]any{{"step": strings.Repeat("步", 2049), "expected": "结果"}}
+		}},
+		{name: "too many steps", mutate: func(args map[string]any) {
+			steps := make([]map[string]any, 101)
+			for index := range steps {
+				steps[index] = map[string]any{"step": "操作", "expected": "结果"}
+			}
+			args["steps"] = steps
+		}},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			arguments := make(map[string]any, len(valid))
+			for key, value := range valid {
+				arguments[key] = value
+			}
+			tc.mutate(arguments)
+			raw, err := json.Marshal(arguments)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := f.execute("create_case", string(raw), true)
+			if !errors.Is(err, service.ErrInvalidArgument) || !result.IsError || result.Simulated {
+				t.Fatalf("result=%+v err=%v, want schema rejection", result, err)
+			}
+		})
+	}
+
+	raw, err := json.Marshal(valid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := f.execute("create_case", string(raw), true)
+	if err != nil || result.IsError || !result.Simulated {
+		t.Fatalf("有效 dry-run result=%+v err=%v", result, err)
+	}
+	var preview struct {
+		Case struct {
+			Steps []struct {
+				No       int    `json:"no"`
+				Step     string `json:"step"`
+				Expected string `json:"expected"`
+			} `json:"steps"`
+		} `json:"case"`
+	}
+	if err := json.Unmarshal([]byte(result.Content), &preview); err != nil {
+		t.Fatal(err)
+	}
+	if len(preview.Case.Steps) != 2 || preview.Case.Steps[0].No != 1 || preview.Case.Steps[1].No != 2 ||
+		preview.Case.Steps[0].Step != "第一步" || preview.Case.Steps[1].Expected != "结果二" {
+		t.Fatalf("步骤预览未按数组顺序编号: %+v", preview.Case.Steps)
+	}
+}
+
 func TestToolRegistryRealServicesDryRunDoesNotWriteAndChecksProject(t *testing.T) {
 	f := newToolIntegrationFixture(t)
 	var before int64
@@ -668,6 +770,53 @@ func TestToolRegistryRealPRDAndFigmaContextAdapters(t *testing.T) {
 		if err != nil || result.IsError || !strings.Contains(result.Content, tc.content) {
 			t.Errorf("%s result=%+v err=%v", tc.tool, result, err)
 		}
+	}
+}
+
+type toolRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f toolRoundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return f(request)
+}
+
+func TestToolRegistryURLPRDRequiresPersistedSnapshotWithoutNetwork(t *testing.T) {
+	f := newToolIntegrationFixture(t)
+	var requests atomic.Int32
+	previousTransport := http.DefaultTransport
+	http.DefaultTransport = toolRoundTripFunc(func(*http.Request) (*http.Response, error) {
+		requests.Add(1)
+		return nil, errors.New("测试禁止 URL PRD 网络请求")
+	})
+	t.Cleanup(func() { http.DefaultTransport = previousTransport })
+
+	for _, tc := range []struct {
+		name     string
+		snapshot string
+		wantData bool
+	}{
+		{name: "persisted snapshot", snapshot: `{"prd":{"source":"url","ref":"http://192.0.2.1/prd","content":"已持久化的 URL PRD"}}`, wantData: true},
+		{name: "missing snapshot", snapshot: `{}`, wantData: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			session := f.newAgentSession(t,
+				`{"project_id":"`+fmt.Sprint(f.project.ID)+`","prd_source":"url","prd_ref":"http://192.0.2.1/prd"}`, tc.snapshot)
+			result, err := f.registry.Execute(context.Background(), CallContext{
+				Principal: f.principal(), SessionID: session.ID,
+			}, modelgateway.ToolCall{ID: "url-prd", Name: "read_prd", Arguments: json.RawMessage(`{}`)})
+			if tc.wantData {
+				if err != nil || result.IsError || !strings.Contains(result.Content, "已持久化的 URL PRD") {
+					t.Fatalf("result=%+v err=%v", result, err)
+				}
+			} else {
+				if !errors.Is(err, service.ErrInvalidArgument) || !result.IsError ||
+					!strings.Contains(result.Content, "URL PRD 缺少持久快照") {
+					t.Fatalf("result=%+v err=%v, want explicit missing snapshot error", result, err)
+				}
+			}
+		})
+	}
+	if requests.Load() != 0 {
+		t.Fatalf("URL read_prd 发起了 %d 次网络请求", requests.Load())
 	}
 }
 
