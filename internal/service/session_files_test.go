@@ -2,10 +2,12 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -447,6 +449,112 @@ func TestSessionFileCleansDiskWhenMetadataCreateFails(t *testing.T) {
 		t.Fatalf("err=%v, want injected DB failure", err)
 	}
 	sessionFileTestRequireNoSideEffects(t, f, before)
+}
+
+func TestSessionFileExternalTransactionRollbackCleansDisk(t *testing.T) {
+	helpers := []struct {
+		name string
+		save func(*SessionFileService, *gorm.DB, *Identity, int64, SessionFileInput) (*store.AgentSessionFile, error)
+	}{
+		{"saveArtifact", (*SessionFileService).saveArtifact},
+		{"saveContextSnapshot", (*SessionFileService).saveContextSnapshot},
+	}
+	for _, helper := range helpers {
+		t.Run(helper.name, func(t *testing.T) {
+			f := newSessionFileTestFixture(t, false)
+			before := sessionFileTestReadState(t, f)
+			in := f.input("result.txt", []byte("rollback this file"))
+			if helper.name == "saveContextSnapshot" {
+				in = f.input("context.json", []byte(`{"rollback":true}`))
+			}
+			in.RunID = &f.run.ID
+			err := f.db.Transaction(func(tx *gorm.DB) error {
+				if _, err := helper.save(f.svc, tx, f.actor, f.session.ID, in); err != nil {
+					return err
+				}
+				if got := sessionFileTestDiskCount(t, f.root); got != before.disk+1 {
+					t.Fatalf("helper 成功时应暂存一个磁盘文件: got=%d want=%d", got, before.disk+1)
+				}
+				err := tx.Exec("INSERT INTO session_file_missing_table VALUES (1)").Error
+				if err == nil {
+					t.Fatal("测试 SQL 必须失败以触发真实回滚")
+				}
+				return err
+			})
+			if err == nil {
+				t.Fatal("外部事务应返回失败 SQL 错误")
+			}
+			sessionFileTestRequireNoSideEffects(t, f, before)
+		})
+	}
+}
+
+func TestSessionFilePublicMethodsCleanDiskWhenCommitFails(t *testing.T) {
+	for _, method := range []string{"SaveUpload", "SaveArtifact"} {
+		t.Run(method, func(t *testing.T) {
+			f := newSessionFileTestFixture(t, false)
+			before := sessionFileTestReadState(t, f)
+			ctx, cancel := context.WithCancel(context.Background())
+			db := f.db.WithContext(ctx)
+			events := NewAgentEventService(db)
+			svc := NewSessionFileService(db, f.root, events)
+			if err := db.Callback().Create().After("gorm:create").Register("test:session_file_commit_cancel", func(tx *gorm.DB) {
+				if tx.Statement.Table == "agent_events" {
+					cancel()
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			sub := events.Subscribe(f.session.ID, 4)
+			defer events.Unsubscribe(sub)
+			in := f.input("commit-failure.txt", []byte("commit must fail"))
+			if method == "SaveArtifact" {
+				in.RunID = &f.run.ID
+			}
+			var err error
+			if method == "SaveUpload" {
+				_, err = svc.SaveUpload(f.actor, f.session.ID, in)
+			} else {
+				_, err = svc.SaveArtifact(f.actor, f.session.ID, in)
+			}
+			if err == nil {
+				t.Fatal("取消事务上下文后 Commit 必须失败")
+			}
+			sessionFileTestRequireNoSideEffects(t, f, before)
+			select {
+			case message := <-sub.Events:
+				t.Fatalf("提交失败不得发布事件: %+v", message)
+			default:
+			}
+		})
+	}
+}
+
+func TestSessionFileExternalTransactionCommitKeepsMultipleFiles(t *testing.T) {
+	f := newSessionFileTestFixture(t, false)
+	before := sessionFileTestReadState(t, f)
+	err := f.db.Transaction(func(tx *gorm.DB) error {
+		for i, content := range []string{"first", "second"} {
+			in := f.input(fmt.Sprintf("result-%d.txt", i), []byte(content))
+			in.RunID = &f.run.ID
+			if _, err := f.svc.saveArtifact(tx, f.actor, f.session.ID, in); err != nil {
+				return err
+			}
+		}
+		in := f.input("context.json", []byte(`{"committed":true}`))
+		in.RunID = &f.run.ID
+		return tx.Transaction(func(nested *gorm.DB) error {
+			_, err := f.svc.saveContextSnapshot(nested, f.actor, f.session.ID, in)
+			return err
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := sessionFileTestReadState(t, f)
+	if after.disk != before.disk+3 || after.metadata != before.metadata+3 || after.events != before.events+3 || after.lastSeq != before.lastSeq+3 {
+		t.Fatalf("成功提交必须保留全部文件与事务数据: before=%+v after=%+v", before, after)
+	}
 }
 
 func TestSessionFileContextSnapshotUsesCallerTransaction(t *testing.T) {

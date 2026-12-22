@@ -1,8 +1,10 @@
 package service
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"gorm.io/gorm"
@@ -55,6 +58,121 @@ func (s *SessionFileService) eventService() *AgentEventService {
 		s.events = NewAgentEventService(s.db)
 	}
 	return s.events
+}
+
+type sessionFilePendingPath struct {
+	root        string
+	storagePath string
+}
+
+type sessionFileTxConn struct {
+	gorm.ConnPool
+	committer gorm.TxCommitter
+	tx        gorm.Tx
+
+	mu       sync.Mutex
+	pending  map[sessionFilePendingPath]struct{}
+	finished bool
+}
+
+func newSessionFileTxConn(pool gorm.ConnPool, committer gorm.TxCommitter) *sessionFileTxConn {
+	conn := &sessionFileTxConn{
+		ConnPool: pool, committer: committer, pending: make(map[sessionFilePendingPath]struct{}),
+	}
+	conn.tx, _ = pool.(gorm.Tx)
+	return conn
+}
+
+func trackSessionFileTransaction(tx *gorm.DB) (*sessionFileTxConn, error) {
+	if tx == nil || tx.Statement == nil {
+		return nil, gorm.ErrInvalidTransaction
+	}
+	switch pool := tx.Statement.ConnPool.(type) {
+	case *sessionFileTxConn:
+		return pool, nil
+	case *gorm.PreparedStmtTX:
+		if pool == nil || pool.Tx == nil {
+			return nil, gorm.ErrInvalidTransaction
+		}
+		if conn, ok := pool.Tx.(*sessionFileTxConn); ok {
+			return conn, nil
+		}
+		conn := newSessionFileTxConn(pool.Tx, pool.Tx)
+		pool.Tx = conn
+		return conn, nil
+	default:
+		committer, ok := pool.(gorm.TxCommitter)
+		if !ok || committer == nil {
+			return nil, gorm.ErrInvalidTransaction
+		}
+		conn := newSessionFileTxConn(pool, committer)
+		tx.Statement.ConnPool = conn
+		return conn, nil
+	}
+}
+
+func (c *sessionFileTxConn) track(file sessionFilePendingPath) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.finished {
+		return sql.ErrTxDone
+	}
+	c.pending[file] = struct{}{}
+	return nil
+}
+
+func cleanupSessionFilePendingPaths(paths map[sessionFilePendingPath]struct{}) error {
+	var errs []error
+	for path := range paths {
+		root, err := os.OpenRoot(path.root)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("打开待回收 Session 文件根目录: %w", err))
+			continue
+		}
+		removeErr := root.Remove(path.storagePath)
+		if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("回收未提交 Session 文件: %w", removeErr))
+		}
+		if closeErr := root.Close(); closeErr != nil {
+			errs = append(errs, fmt.Errorf("关闭待回收 Session 文件根目录: %w", closeErr))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// finishLocked 只在首个真实事务终结调用中处理文件，避免后续 ErrTxDone 误删已提交文件。
+func (c *sessionFileTxConn) finishLocked(committed bool, transactionErr error) error {
+	if c.finished {
+		return transactionErr
+	}
+	c.finished = true
+	paths := c.pending
+	c.pending = nil
+	if committed {
+		return transactionErr
+	}
+	return errors.Join(transactionErr, cleanupSessionFilePendingPaths(paths))
+}
+
+func (c *sessionFileTxConn) Commit() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	err := c.committer.Commit()
+	return c.finishLocked(err == nil, err)
+}
+
+func (c *sessionFileTxConn) Rollback() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	err := c.committer.Rollback()
+	return c.finishLocked(false, err)
+}
+
+func (c *sessionFileTxConn) StmtContext(ctx context.Context, stmt *sql.Stmt) *sql.Stmt {
+	if c.tx != nil {
+		return c.tx.StmtContext(ctx, stmt)
+	}
+	return stmt
 }
 
 func validateSessionFileInput(in SessionFileInput) (string, error) {
@@ -278,9 +396,9 @@ func (s *SessionFileService) save(tx *gorm.DB, actor *Identity, sessionID int64,
 	if err != nil {
 		return nil, nil, err
 	}
-	keep := false
+	tracked := false
 	defer func() {
-		if keep {
+		if tracked {
 			return
 		}
 		if removeErr := root.Remove(storagePath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
@@ -349,7 +467,14 @@ func (s *SessionFileService) save(tx *gorm.DB, actor *Identity, sessionID int64,
 	if err != nil {
 		return nil, nil, err
 	}
-	keep = true
+	transaction, err := trackSessionFileTransaction(tx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("绑定 Session 文件事务生命周期: %w", err)
+	}
+	if err := transaction.track(sessionFilePendingPath{root: s.root, storagePath: storagePath}); err != nil {
+		return nil, nil, fmt.Errorf("登记未提交 Session 文件: %w", err)
+	}
+	tracked = true
 	return metadata, event, nil
 }
 
