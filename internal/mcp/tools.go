@@ -12,15 +12,22 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"math"
+	"strings"
 	"time"
 
+	"gorm.io/gorm"
+
+	"github.com/Chen-kaiyuan/Litmus/internal/figma"
 	"github.com/Chen-kaiyuan/Litmus/internal/service"
 	"github.com/Chen-kaiyuan/Litmus/internal/store"
 )
 
-// tool 单个工具的注册项。
-type tool struct {
+// ToolDefinition 单个工具的可复用注册项，供 MCP HTTP 与 Harness 共用。
+type ToolDefinition struct {
 	Name        string
 	Description string
 	// Resource/Action scope 前置校验（service.CheckScopeIdentity）。
@@ -29,19 +36,54 @@ type tool struct {
 	// InputSchema JSON Schema（object）。
 	InputSchema map[string]any
 	// Run 工具执行体：直调 service；返回值 JSON 序列化为 content text。
-	Run func(ctx context.Context, id *service.Identity, args toolArgs) (any, error)
+	Run func(ctx context.Context, id *service.Identity, args ToolArgs) (any, error)
+}
+
+// ExecutionContext 传递 Harness 单次调用信息；MCP HTTP 使用零值。
+type ExecutionContext struct {
+	SessionID int64
+	RunID     int64
+	DryRun    bool
+}
+
+type executionContextKey struct{}
+
+// WithExecutionContext 标记 Harness 调用，供写工具执行无副作用模拟。
+func WithExecutionContext(ctx context.Context, execution ExecutionContext) context.Context {
+	return context.WithValue(ctx, executionContextKey{}, execution)
+}
+
+func executionFromContext(ctx context.Context) ExecutionContext {
+	execution, _ := ctx.Value(executionContextKey{}).(ExecutionContext)
+	return execution
+}
+
+var knownToolNames = func() map[string]struct{} {
+	server := &Server{}
+	definitions := append(server.buildTools(), server.buildAgentTools()...)
+	names := make(map[string]struct{}, len(definitions))
+	for _, definition := range definitions {
+		names[definition.Name] = struct{}{}
+	}
+	return names
+}()
+
+// IsKnownTool 判定名称是否属于现有 MCP 或 Agent 适配目录。
+func IsKnownTool(name string) bool {
+	_, ok := knownToolNames[name]
+	return ok
 }
 
 // buildTools 构建工具注册表（New 时调用一次）。
-func (s *Server) buildTools() []tool {
-	return []tool{
+func (s *Server) buildTools() []ToolDefinition {
+	return []ToolDefinition{
 		// --- 项目 ---
 		{
 			Name:        "list_projects",
 			Description: "列出全部项目",
 			Resource:    service.ResProjects, Action: service.ScopeRead,
 			InputSchema: objSchema(nil),
-			Run: func(ctx context.Context, id *service.Identity, args toolArgs) (any, error) {
+			Run: func(ctx context.Context, id *service.Identity, args ToolArgs) (any, error) {
 				views, err := s.projects.ListProjects(id)
 				if err != nil {
 					return nil, err
@@ -54,7 +96,7 @@ func (s *Server) buildTools() []tool {
 			Description: "查询单个项目详情（名称/短码/描述/影响端枚举）",
 			Resource:    service.ResProjects, Action: service.ScopeRead,
 			InputSchema: objSchema(map[string]any{"project_id": idProp("项目 ID")}, "project_id"),
-			Run: func(ctx context.Context, id *service.Identity, args toolArgs) (any, error) {
+			Run: func(ctx context.Context, id *service.Identity, args ToolArgs) (any, error) {
 				projectID, err := args.idValue("project_id")
 				if err != nil {
 					return nil, err
@@ -72,7 +114,7 @@ func (s *Server) buildTools() []tool {
 			Description: "列出项目内模块树平铺列表（含 parent_id 与物化路径 path）",
 			Resource:    service.ResCases, Action: service.ScopeRead,
 			InputSchema: objSchema(map[string]any{"project_id": idProp("项目 ID")}, "project_id"),
-			Run: func(ctx context.Context, id *service.Identity, args toolArgs) (any, error) {
+			Run: func(ctx context.Context, id *service.Identity, args ToolArgs) (any, error) {
 				projectID, err := args.idValue("project_id")
 				if err != nil {
 					return nil, err
@@ -97,7 +139,7 @@ func (s *Server) buildTools() []tool {
 				"limit":      intProp("分页大小（默认 20，最大 100）"),
 				"offset":     intProp("分页偏移（默认 0）"),
 			}, "project_id"),
-			Run: func(ctx context.Context, id *service.Identity, args toolArgs) (any, error) {
+			Run: func(ctx context.Context, id *service.Identity, args ToolArgs) (any, error) {
 				projectID, err := args.idValue("project_id")
 				if err != nil {
 					return nil, err
@@ -126,7 +168,7 @@ func (s *Server) buildTools() []tool {
 			Description: "查询用例详情（含全量字段与版本链摘要）",
 			Resource:    service.ResCases, Action: service.ScopeRead,
 			InputSchema: objSchema(map[string]any{"case_id": idProp("用例 ID")}, "case_id"),
-			Run: func(ctx context.Context, id *service.Identity, args toolArgs) (any, error) {
+			Run: func(ctx context.Context, id *service.Identity, args ToolArgs) (any, error) {
 				caseID, err := args.idValue("case_id")
 				if err != nil {
 					return nil, err
@@ -151,14 +193,14 @@ func (s *Server) buildTools() []tool {
 			InputSchema: objSchema(map[string]any{
 				"project_id":   idProp("项目 ID"),
 				"module_id":    idProp("所属模块 ID"),
-				"title":        strProp("用例标题"),
-				"priority":     strProp("优先级（P0/P1/P2/P3）"),
+				"title":        map[string]any{"type": "string", "description": "用例标题", "minLength": 1, "maxLength": 256},
+				"priority":     map[string]any{"type": "string", "description": "优先级（P0/P1/P2/P3）", "enum": []string{"P0", "P1", "P2", "P3"}},
 				"steps":        stepsProp(),
 				"precondition": strProp("前置条件（可选）"),
 				"tags":         strArrProp("标签（可选）"),
 				"requirement":  strProp("关联需求（可选）"),
 			}, "project_id", "module_id", "title", "priority", "steps"),
-			Run: func(ctx context.Context, id *service.Identity, args toolArgs) (any, error) {
+			Run: func(ctx context.Context, id *service.Identity, args ToolArgs) (any, error) {
 				projectID, err := args.idValue("project_id")
 				if err != nil {
 					return nil, err
@@ -182,6 +224,9 @@ func (s *Server) buildTools() []tool {
 				if in.Steps, err = args.caseSteps("steps"); err != nil {
 					return nil, err
 				}
+				if executionFromContext(ctx).DryRun {
+					return s.simulateCreateCase(projectID, in)
+				}
 				tc, err := s.cases.CreateCase(id, projectID, in)
 				if err != nil {
 					return nil, err
@@ -195,7 +240,7 @@ func (s *Server) buildTools() []tool {
 			Description: "列出项目内测试计划（含各计划执行进度统计）",
 			Resource:    service.ResPlans, Action: service.ScopeRead,
 			InputSchema: objSchema(map[string]any{"project_id": idProp("项目 ID")}, "project_id"),
-			Run: func(ctx context.Context, id *service.Identity, args toolArgs) (any, error) {
+			Run: func(ctx context.Context, id *service.Identity, args ToolArgs) (any, error) {
 				projectID, err := args.idValue("project_id")
 				if err != nil {
 					return nil, err
@@ -212,7 +257,7 @@ func (s *Server) buildTools() []tool {
 			Description: "查询计划详情（含计划项快照、执行结果汇总与逐步骤结果）",
 			Resource:    service.ResPlans, Action: service.ScopeRead,
 			InputSchema: objSchema(map[string]any{"plan_id": idProp("计划 ID")}, "plan_id"),
-			Run: func(ctx context.Context, id *service.Identity, args toolArgs) (any, error) {
+			Run: func(ctx context.Context, id *service.Identity, args ToolArgs) (any, error) {
 				planID, err := args.idValue("plan_id")
 				if err != nil {
 					return nil, err
@@ -230,15 +275,15 @@ func (s *Server) buildTools() []tool {
 			Description: "列出项目内缺陷（支持状态/严重级/关键字/指派人过滤与分页）",
 			Resource:    service.ResDefects, Action: service.ScopeRead,
 			InputSchema: objSchema(map[string]any{
-				"project_id": idProp("项目 ID"),
-				"status":     strProp("状态过滤（open/confirmed/resolved/verified/rejected/closed）"),
-				"severity":   strProp("严重级过滤（S0~S3）"),
-				"keyword":    strProp("标题关键字（模糊匹配）"),
+				"project_id":  idProp("项目 ID"),
+				"status":      strProp("状态过滤（open/confirmed/resolved/verified/rejected/closed）"),
+				"severity":    strProp("严重级过滤（S0~S3）"),
+				"keyword":     strProp("标题关键字（模糊匹配）"),
 				"assignee_id": idProp("指派人 ID 过滤"),
-				"limit":      intProp("分页大小（默认 20，最大 100）"),
-				"offset":     intProp("分页偏移（默认 0）"),
+				"limit":       intProp("分页大小（默认 20，最大 100）"),
+				"offset":      intProp("分页偏移（默认 0）"),
 			}, "project_id"),
-			Run: func(ctx context.Context, id *service.Identity, args toolArgs) (any, error) {
+			Run: func(ctx context.Context, id *service.Identity, args ToolArgs) (any, error) {
 				projectID, err := args.idValue("project_id")
 				if err != nil {
 					return nil, err
@@ -268,7 +313,7 @@ func (s *Server) buildTools() []tool {
 			Description: "查询缺陷详情（含关联用例链接、评论时间线与最新 AI 分析）",
 			Resource:    service.ResDefects, Action: service.ScopeRead,
 			InputSchema: objSchema(map[string]any{"defect_id": idProp("缺陷 ID")}, "defect_id"),
-			Run: func(ctx context.Context, id *service.Identity, args toolArgs) (any, error) {
+			Run: func(ctx context.Context, id *service.Identity, args ToolArgs) (any, error) {
 				defectID, err := args.idValue("defect_id")
 				if err != nil {
 					return nil, err
@@ -285,18 +330,18 @@ func (s *Server) buildTools() []tool {
 			Description: "在项目内创建缺陷（初始状态 open；可携带影响端与发现自用例关联）",
 			Resource:    service.ResDefects, Action: service.ScopeWrite,
 			InputSchema: objSchema(map[string]any{
-				"project_id":        idProp("项目 ID"),
-				"title":             strProp("缺陷标题"),
-				"severity":          strProp("严重级（S0~S3）"),
-				"priority":          strProp("优先级（P0~P3）"),
-				"description":       strProp("描述/复现步骤 MD（可选）"),
-				"impact_ends":       strArrProp("影响端（项目枚举内取值，可选）"),
-				"tags":              strArrProp("标签（可选）"),
-				"milestone":         strProp("里程碑（可选）"),
-				"assignee_id":       idProp("指派人 ID（可选）"),
+				"project_id":         idProp("项目 ID"),
+				"title":              strProp("缺陷标题"),
+				"severity":           strProp("严重级（S0~S3）"),
+				"priority":           strProp("优先级（P0~P3）"),
+				"description":        strProp("描述/复现步骤 MD（可选）"),
+				"impact_ends":        strArrProp("影响端（项目枚举内取值，可选）"),
+				"tags":               strArrProp("标签（可选）"),
+				"milestone":          strProp("里程碑（可选）"),
+				"assignee_id":        idProp("指派人 ID（可选）"),
 				"discovered_case_id": idProp("发现自哪个用例（可选，建 discovered 关联）"),
 			}, "project_id", "title", "severity", "priority"),
-			Run: func(ctx context.Context, id *service.Identity, args toolArgs) (any, error) {
+			Run: func(ctx context.Context, id *service.Identity, args ToolArgs) (any, error) {
 				projectID, err := args.idValue("project_id")
 				if err != nil {
 					return nil, err
@@ -336,13 +381,13 @@ func (s *Server) buildTools() []tool {
 			Description: "将缺陷草稿转为正式缺陷（discovered 关联自动建立；severity/priority 缺省 S2/P2）",
 			Resource:    service.ResDefects, Action: service.ScopeWrite,
 			InputSchema: objSchema(map[string]any{
-				"draft_id":   idProp("草稿 ID"),
-				"severity":   strProp("覆盖严重级（可选，缺省 S2）"),
-				"priority":   strProp("覆盖优先级（可选，缺省 P2）"),
+				"draft_id":    idProp("草稿 ID"),
+				"severity":    strProp("覆盖严重级（可选，缺省 S2）"),
+				"priority":    strProp("覆盖优先级（可选，缺省 P2）"),
 				"impact_ends": strArrProp("影响端（可选）"),
 				"assignee_id": idProp("指派人 ID（可选）"),
 			}, "draft_id"),
-			Run: func(ctx context.Context, id *service.Identity, args toolArgs) (any, error) {
+			Run: func(ctx context.Context, id *service.Identity, args ToolArgs) (any, error) {
 				draftID, err := args.idValue("draft_id")
 				if err != nil {
 					return nil, err
@@ -377,7 +422,7 @@ func (s *Server) buildTools() []tool {
 				"q":          strProp("检索关键词"),
 				"type":       strProp("单一源过滤（doc/defect/case，缺省三源全查）"),
 			}, "project_id", "q"),
-			Run: func(ctx context.Context, id *service.Identity, args toolArgs) (any, error) {
+			Run: func(ctx context.Context, id *service.Identity, args ToolArgs) (any, error) {
 				projectID, err := args.idValue("project_id")
 				if err != nil {
 					return nil, err
@@ -395,7 +440,7 @@ func (s *Server) buildTools() []tool {
 			Description: "列出全部测试环境（关联项目数与变量数统计；变量值不返回——脱敏）",
 			Resource:    service.ResEnvs, Action: service.ScopeRead,
 			InputSchema: objSchema(nil),
-			Run: func(ctx context.Context, id *service.Identity, args toolArgs) (any, error) {
+			Run: func(ctx context.Context, id *service.Identity, args ToolArgs) (any, error) {
 				summaries, err := s.envs.ListEnvs(id)
 				if err != nil {
 					return nil, err
@@ -409,7 +454,7 @@ func (s *Server) buildTools() []tool {
 			Description: "查询项目度量看板（模块×用例数 / 计划通过率 / 缺陷分布三 section）",
 			Resource:    service.ResProjects, Action: service.ScopeRead,
 			InputSchema: objSchema(map[string]any{"project_id": idProp("项目 ID")}, "project_id"),
-			Run: func(ctx context.Context, id *service.Identity, args toolArgs) (any, error) {
+			Run: func(ctx context.Context, id *service.Identity, args ToolArgs) (any, error) {
 				projectID, err := args.idValue("project_id")
 				if err != nil {
 					return nil, err
@@ -422,6 +467,218 @@ func (s *Server) buildTools() []tool {
 			},
 		},
 	}
+}
+
+// buildAgentCatalog 复用原定义并为 Harness 增加 Session 项目边界，不改 HTTP 工具行为。
+func (s *Server) buildAgentCatalog() []ToolDefinition {
+	catalog := append([]ToolDefinition(nil), s.tools...)
+	for index := range catalog {
+		switch catalog[index].Name {
+		case "list_modules", "list_cases", "get_case", "search_knowledge", "create_case":
+			name, run := catalog[index].Name, catalog[index].Run
+			catalog[index].Run = func(ctx context.Context, id *service.Identity, args ToolArgs) (any, error) {
+				if err := s.checkAgentToolProject(ctx, name, args); err != nil {
+					return nil, err
+				}
+				return run(ctx, id, args)
+			}
+		}
+	}
+	return append(catalog, s.buildAgentTools()...)
+}
+
+func (s *Server) checkAgentToolProject(ctx context.Context, name string, args ToolArgs) error {
+	sessionID := executionFromContext(ctx).SessionID
+	if sessionID <= 0 {
+		return fmt.Errorf("%w: 工具 %s 缺少有效 Agent Session", service.ErrInvalidArgument, name)
+	}
+	var session store.AgentSession
+	if err := s.db.Select("id", "project_id").First(&session, sessionID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return service.ErrNotFound
+		}
+		return fmt.Errorf("查询 Agent Session: %w", err)
+	}
+	var projectID int64
+	if name == "get_case" {
+		caseID, err := args.idValue("case_id")
+		if err != nil {
+			return err
+		}
+		var testCase store.TestCase
+		if err := s.db.Select("id", "project_id").First(&testCase, caseID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return service.ErrNotFound
+			}
+			return fmt.Errorf("查询用例项目: %w", err)
+		}
+		projectID = testCase.ProjectID
+	} else {
+		var err error
+		projectID, err = args.idValue("project_id")
+		if err != nil {
+			return err
+		}
+		var project store.Project
+		if err := s.db.Select("id").First(&project, projectID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return service.ErrNotFound
+			}
+			return fmt.Errorf("查询工具项目: %w", err)
+		}
+	}
+	if projectID != session.ProjectID {
+		return fmt.Errorf("%w: 工具 %s 不得访问当前 Agent Session 之外的项目", service.ErrForbidden, name)
+	}
+	return nil
+}
+
+// buildAgentTools 仅追加 Harness 白名单所需适配；原 MCP HTTP 目录保持不变。
+func (s *Server) buildAgentTools() []ToolDefinition {
+	return []ToolDefinition{
+		{
+			Name: "read_prd", Description: "读取当前 Agent Session 的 PRD 正文",
+			Resource: service.ResCases, Action: service.ScopeRead, InputSchema: objSchema(nil),
+			Run: func(ctx context.Context, id *service.Identity, _ ToolArgs) (any, error) {
+				session, input, snapshot, err := s.loadAgentToolSession(ctx, id)
+				if err != nil {
+					return nil, err
+				}
+				if snapshot.PRD != nil && snapshot.PRD.Content != "" {
+					return snapshot.PRD, nil
+				}
+				switch service.PRDSource(input.PRDSource) {
+				case service.PRDSourceText, service.PRDSourceUpload:
+					if strings.TrimSpace(input.PRDContent) == "" {
+						return nil, fmt.Errorf("%w: PRD 正文为空", service.ErrInvalidArgument)
+					}
+					return map[string]any{"source": input.PRDSource, "ref": input.PRDRef, "content": input.PRDContent}, nil
+				case service.PRDSourceFeishu:
+					var fetcher service.FeishuFetcher
+					if s.feishu != nil {
+						fetcher = s.feishu.Get()
+					}
+					if fetcher == nil {
+						return nil, fmt.Errorf("%w: 未配置飞书文档读取", service.ErrInvalidArgument)
+					}
+					content, err := fetcher(ctx, input.PRDRef)
+					if err != nil {
+						return nil, err
+					}
+					return map[string]any{"source": input.PRDSource, "ref": input.PRDRef, "content": content}, nil
+				case "url":
+					return nil, fmt.Errorf("%w: Session %d 的 URL PRD 缺少持久快照，请先完成 EnsureContextSnapshot", service.ErrInvalidArgument, session.ID)
+				default:
+					return nil, fmt.Errorf("%w: Session %d 没有可读取的 PRD", service.ErrInvalidArgument, session.ID)
+				}
+			},
+		},
+		{
+			Name: "figma_context", Description: "读取当前 Agent Session 的 Figma 设计上下文",
+			Resource: service.ResCases, Action: service.ScopeRead, InputSchema: objSchema(nil),
+			Run: func(ctx context.Context, id *service.Identity, _ ToolArgs) (any, error) {
+				_, input, snapshot, err := s.loadAgentToolSession(ctx, id)
+				if err != nil {
+					return nil, err
+				}
+				if snapshot.Figma != nil && snapshot.Figma.Content != "" {
+					return snapshot.Figma, nil
+				}
+				var fetcher figma.DesignFetcher
+				if s.figma != nil {
+					fetcher = s.figma.Get()
+				}
+				if fetcher == nil {
+					return nil, fmt.Errorf("%w: 未配置 Figma 设计读取", service.ErrInvalidArgument)
+				}
+				ref, err := figma.ParseDesignURL(input.DesignRef)
+				if err != nil {
+					return nil, err
+				}
+				design, err := fetcher.FetchSnapshot(ctx, ref)
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{
+					"ref": input.DesignRef, "content": design.Content,
+					"screenshot": design.Screenshot, "screenshot_mime": design.ScreenshotMIME,
+				}, nil
+			},
+		},
+		{
+			Name: "propose_plan", Description: "提交用例设计计划供审批；dry-run 仅规范化与校验，不写用例",
+			Resource: service.ResCases, Action: service.ScopeWrite,
+			InputSchema: objSchema(map[string]any{
+				"project_id": idProp("项目 ID"),
+				"modules":    map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+			}, "project_id", "modules"),
+			Run: func(ctx context.Context, id *service.Identity, args ToolArgs) (any, error) {
+				session, _, _, err := s.loadAgentToolSession(ctx, id)
+				if err != nil {
+					return nil, err
+				}
+				projectID, err := args.idValue("project_id")
+				if err != nil {
+					return nil, err
+				}
+				if projectID != session.ProjectID {
+					return nil, fmt.Errorf("%w: 计划项目不属于当前 Agent Session", service.ErrForbidden)
+				}
+				return map[string]any{
+					"project_id": store.ID(projectID), "modules": args["modules"],
+					"session_id": store.ID(session.ID), "dry_run": executionFromContext(ctx).DryRun,
+				}, nil
+			},
+		},
+	}
+}
+
+type agentToolSessionInput struct {
+	PRDSource  string `json:"prd_source"`
+	PRDRef     string `json:"prd_ref"`
+	PRDContent string `json:"prd_content"`
+	DesignRef  string `json:"design_ref"`
+}
+
+type agentToolContextSnapshot struct {
+	PRD *struct {
+		Source  string `json:"source"`
+		Ref     string `json:"ref"`
+		Content string `json:"content"`
+	} `json:"prd"`
+	Figma *struct {
+		Ref            string `json:"ref"`
+		Content        string `json:"content"`
+		Screenshot     []byte `json:"screenshot,omitempty"`
+		ScreenshotMIME string `json:"screenshot_mime,omitempty"`
+	} `json:"figma"`
+}
+
+func (s *Server) loadAgentToolSession(ctx context.Context, id *service.Identity) (
+	*store.AgentSession, *agentToolSessionInput, *agentToolContextSnapshot, error,
+) {
+	execution := executionFromContext(ctx)
+	if execution.SessionID <= 0 || s.db == nil {
+		return nil, nil, nil, fmt.Errorf("%w: 工具缺少有效 Agent Session", service.ErrInvalidArgument)
+	}
+	if _, err := service.NewAgentSessionService(s.db).Get(id, execution.SessionID); err != nil {
+		return nil, nil, nil, err
+	}
+	var session store.AgentSession
+	if err := s.db.First(&session, execution.SessionID).Error; err != nil {
+		return nil, nil, nil, err
+	}
+	var input agentToolSessionInput
+	if err := json.Unmarshal([]byte(session.InputJSON), &input); err != nil {
+		return nil, nil, nil, fmt.Errorf("%w: Session 输入不是有效 JSON", service.ErrInvalidArgument)
+	}
+	snapshot := &agentToolContextSnapshot{}
+	if strings.TrimSpace(session.ContextSnapshotJSON) != "" {
+		if err := json.Unmarshal([]byte(session.ContextSnapshotJSON), snapshot); err != nil {
+			return nil, nil, nil, fmt.Errorf("%w: Session 上下文不是有效 JSON", service.ErrInvalidArgument)
+		}
+	}
+	return &session, &input, snapshot, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -461,12 +718,13 @@ func stepsProp() map[string]any {
 	return map[string]any{
 		"type":        "array",
 		"minItems":    1,
+		"maxItems":    100,
 		"description": "步骤表（序号由服务端按数组顺序生成）",
 		"items": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"step":     map[string]any{"type": "string", "description": "操作步骤"},
-				"expected": map[string]any{"type": "string", "description": "预期结果"},
+				"step":     map[string]any{"type": "string", "description": "操作步骤", "minLength": 1, "maxLength": 2048},
+				"expected": map[string]any{"type": "string", "description": "预期结果", "minLength": 1, "maxLength": 2048},
 			},
 			"required": []string{"step", "expected"},
 		},
@@ -537,20 +795,20 @@ func moduleInfos(modules []store.Module) []mcpModule {
 }
 
 type mcpCase struct {
-	Id           store.ID        `json:"id"`
-	ProjectId    store.ID        `json:"project_id"`
-	ModuleId     store.ID        `json:"module_id"`
-	CaseNo       string          `json:"case_no"`
-	Title        string          `json:"title"`
-	Precondition string          `json:"precondition"`
-	Priority     string          `json:"priority"`
-	Tags         []string        `json:"tags"`
-	Requirement  string          `json:"requirement"`
+	Id           store.ID         `json:"id"`
+	ProjectId    store.ID         `json:"project_id"`
+	ModuleId     store.ID         `json:"module_id"`
+	CaseNo       string           `json:"case_no"`
+	Title        string           `json:"title"`
+	Precondition string           `json:"precondition"`
+	Priority     string           `json:"priority"`
+	Tags         []string         `json:"tags"`
+	Requirement  string           `json:"requirement"`
 	Steps        []store.CaseStep `json:"steps"`
-	Version      int             `json:"version"`
-	CreatedBy    store.ID        `json:"created_by"`
-	CreatedAt    time.Time       `json:"created_at"`
-	UpdatedAt    time.Time       `json:"updated_at"`
+	Version      int              `json:"version"`
+	CreatedBy    store.ID         `json:"created_by"`
+	CreatedAt    time.Time        `json:"created_at"`
+	UpdatedAt    time.Time        `json:"updated_at"`
 }
 
 func caseInfoOf(tc *store.TestCase) mcpCase {
@@ -628,16 +886,16 @@ func planSummaries(items []service.PlanSummary) []mcpPlanSummary {
 
 // mcpPlanDetail get_plan 结果：计划字段平铺 + items（快照 + 结果 + 步骤结果）。
 type mcpPlanDetail struct {
-	Id          store.ID     `json:"id"`
-	ProjectId   store.ID     `json:"project_id"`
-	Name        string       `json:"name"`
-	Description string       `json:"description"`
-	Status      string       `json:"status"`
-	ItemsTotal  int          `json:"items_total"`
-	ItemsDone   int          `json:"items_done"`
-	CreatedBy   store.ID     `json:"created_by"`
-	CreatedAt   time.Time    `json:"created_at"`
-	UpdatedAt   time.Time    `json:"updated_at"`
+	Id          store.ID      `json:"id"`
+	ProjectId   store.ID      `json:"project_id"`
+	Name        string        `json:"name"`
+	Description string        `json:"description"`
+	Status      string        `json:"status"`
+	ItemsTotal  int           `json:"items_total"`
+	ItemsDone   int           `json:"items_done"`
+	CreatedBy   store.ID      `json:"created_by"`
+	CreatedAt   time.Time     `json:"created_at"`
+	UpdatedAt   time.Time     `json:"updated_at"`
 	Items       []mcpPlanItem `json:"items"`
 }
 
@@ -716,7 +974,7 @@ func defectInfoOf(d *store.Defect) mcpDefect {
 		Severity: d.Severity, Priority: d.Priority, Status: d.Status,
 		Milestone: d.Milestone, Tags: nonNilStrings(d.Tags), ImpactEnds: nonNilImpactEnds(d.ImpactEnds),
 		GitlabIssueIid: d.GitlabIssueIid,
-		CreatedBy: store.ID(d.CreatedBy), CreatedAt: d.CreatedAt, UpdatedAt: d.UpdatedAt,
+		CreatedBy:      store.ID(d.CreatedBy), CreatedAt: d.CreatedAt, UpdatedAt: d.UpdatedAt,
 	}
 	if d.AssigneeID != nil {
 		v := store.ID(*d.AssigneeID)
@@ -807,10 +1065,10 @@ func defectDetailOf(d *service.DefectDetail) mcpDefectDetail {
 }
 
 type mcpSearchHit struct {
-	Type    string `json:"type"`
+	Type    string   `json:"type"`
 	Id      store.ID `json:"id"`
-	Title   string `json:"title"`
-	Snippet string `json:"snippet"`
+	Title   string   `json:"title"`
+	Snippet string   `json:"snippet"`
 }
 
 func searchHits(hits []service.SearchHit) []mcpSearchHit {
