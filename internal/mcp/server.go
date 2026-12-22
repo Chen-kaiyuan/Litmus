@@ -28,7 +28,9 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 
+	"github.com/Chen-kaiyuan/Litmus/internal/figma"
 	"github.com/Chen-kaiyuan/Litmus/internal/middleware"
 	"github.com/Chen-kaiyuan/Litmus/internal/service"
 	"github.com/Chen-kaiyuan/Litmus/internal/store"
@@ -61,19 +63,61 @@ type Server struct {
 	knowledge  *service.KnowledgeService
 	envs       *service.EnvService
 	dashboards *service.DashboardService
-	tools      []tool
+	db         *gorm.DB
+	feishu     *service.Holder[service.FeishuFetcher]
+	figma      *service.Holder[figma.DesignFetcher]
+	tools      []ToolDefinition
+	catalog    []ToolDefinition
+}
+
+// AgentToolConfig 为 Harness 共享目录注入现有数据与外部上下文服务；HTTP 原有目录不受影响。
+type AgentToolConfig struct {
+	DB     *gorm.DB
+	Feishu *service.Holder[service.FeishuFetcher]
+	Figma  *service.Holder[figma.DesignFetcher]
 }
 
 // New 构造 MCP 服务（各 service 与 cmd/server 装配的同一批实例共享）。
 func New(projects *service.ProjectService, modules *service.ModuleService, cases *service.CaseService,
 	plans *service.PlanService, defects *service.DefectService, knowledge *service.KnowledgeService,
-	envs *service.EnvService, dashboards *service.DashboardService) *Server {
+	envs *service.EnvService, dashboards *service.DashboardService, agent ...AgentToolConfig) *Server {
 	s := &Server{
 		projects: projects, modules: modules, cases: cases, plans: plans,
 		defects: defects, knowledge: knowledge, envs: envs, dashboards: dashboards,
 	}
 	s.tools = s.buildTools()
+	s.catalog = s.tools
+	if len(agent) > 0 && agent[0].DB != nil {
+		s.db, s.feishu, s.figma = agent[0].DB, agent[0].Feishu, agent[0].Figma
+		s.catalog = s.buildAgentCatalog()
+	}
 	return s
+}
+
+// Definitions 返回共享工具目录副本；MCP HTTP 与 Harness 使用同一批定义。
+func (s *Server) Definitions() []ToolDefinition {
+	return append([]ToolDefinition(nil), s.catalog...)
+}
+
+var errDryRunRollback = errors.New("dry-run rollback")
+
+func (s *Server) simulateCreateCase(id *service.Identity, projectID int64, input service.CaseInput) (any, error) {
+	if s.db == nil {
+		return nil, fmt.Errorf("%w: dry-run 未配置数据库", service.ErrInvalidArgument)
+	}
+	var result any
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		created, err := service.NewCaseService(tx).CreateCase(id, projectID, input)
+		if err != nil {
+			return err
+		}
+		result = map[string]any{"case": caseInfoOf(created), "dry_run": true}
+		return errDryRunRollback
+	})
+	if errors.Is(err, errDryRunRollback) {
+		return result, nil
+	}
+	return nil, err
 }
 
 // GinHandler 返回 /api/v1/mcp 的 gin 处理器。鉴权中间件（middleware.Auth，PAT 优先）
@@ -213,7 +257,7 @@ func (s *Server) handleToolsCall(c *gin.Context, req rpcRequest, id *service.Ide
 	}
 	c.Request.URL.Path = "/api/v1/mcp/" + params.Name
 
-	var target *tool
+	var target *ToolDefinition
 	for i := range s.tools {
 		if s.tools[i].Name == params.Name {
 			target = &s.tools[i]
@@ -232,7 +276,7 @@ func (s *Server) handleToolsCall(c *gin.Context, req rpcRequest, id *service.Ide
 		return
 	}
 	ctx := c.Request.Context()
-	result, err := target.Run(ctx, id, toolArgs(params.Arguments))
+	result, err := target.Run(ctx, id, ToolArgs(params.Arguments))
 	if err != nil {
 		// 业务哨兵（4xx 类）→ result.isError；其余为内部错误 → JSON-RPC -32603
 		if isBusinessError(err) {
@@ -275,12 +319,12 @@ func (s *Server) writeRPC(c *gin.Context, id json.RawMessage, result any, rpcErr
 	c.JSON(http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: id, Result: result, Error: rpcErr})
 }
 
-// toolArgs 工具参数（JSON object 反序列化后的 map）访问辅助。
+// ToolArgs 工具参数（JSON object 反序列化后的 map）访问辅助。
 // ID 类参数与 REST 语义一致以十进制字符串出现，同时容忍数字。
-type toolArgs map[string]any
+type ToolArgs map[string]any
 
 // string 取字符串参数（缺省/类型不符返回空串——必填性由 service 校验兜底）。
-func (a toolArgs) string(name string) string {
+func (a ToolArgs) string(name string) string {
 	if v, ok := a[name].(string); ok {
 		return v
 	}
@@ -288,7 +332,7 @@ func (a toolArgs) string(name string) string {
 }
 
 // stringOpt 可选字符串参数（未提供返回 nil；提供但非字符串视为非法）。
-func (a toolArgs) stringOpt(name string) (*string, error) {
+func (a ToolArgs) stringOpt(name string) (*string, error) {
 	v, ok := a[name]
 	if !ok || v == nil {
 		return nil, nil
@@ -301,7 +345,7 @@ func (a toolArgs) stringOpt(name string) (*string, error) {
 }
 
 // idValue 取 ID 参数（必填：字符串或数字；统一转 int64）。
-func (a toolArgs) idValue(name string) (int64, error) {
+func (a ToolArgs) idValue(name string) (int64, error) {
 	v, ok := a[name]
 	if !ok || v == nil {
 		return 0, fmt.Errorf("%w: 缺少参数 %s", service.ErrInvalidArgument, name)
@@ -310,7 +354,7 @@ func (a toolArgs) idValue(name string) (int64, error) {
 }
 
 // idOpt 可选 ID 参数（未提供返回 nil）。
-func (a toolArgs) idOpt(name string) (*int64, error) {
+func (a ToolArgs) idOpt(name string) (*int64, error) {
 	v, ok := a[name]
 	if !ok || v == nil {
 		return nil, nil
@@ -342,7 +386,7 @@ func parseIDValue(name string, v any) (int64, error) {
 }
 
 // intOpt 可选整数参数（limit/offset 等；未提供返回 0）。
-func (a toolArgs) intOpt(name string) (int, error) {
+func (a ToolArgs) intOpt(name string) (int, error) {
 	v, ok := a[name]
 	if !ok || v == nil {
 		return 0, nil
@@ -355,7 +399,7 @@ func (a toolArgs) intOpt(name string) (int, error) {
 }
 
 // stringSlice 字符串数组参数（tags/impact_ends 等；未提供返回 nil）。
-func (a toolArgs) stringSlice(name string) ([]string, error) {
+func (a ToolArgs) stringSlice(name string) ([]string, error) {
 	v, ok := a[name]
 	if !ok || v == nil {
 		return nil, nil
@@ -376,7 +420,7 @@ func (a toolArgs) stringSlice(name string) ([]string, error) {
 }
 
 // caseSteps 步骤数组参数（create_case 的 steps；每项 {step, expected}，序号由服务端重编）。
-func (a toolArgs) caseSteps(name string) ([]store.CaseStep, error) {
+func (a ToolArgs) caseSteps(name string) ([]store.CaseStep, error) {
 	v, ok := a[name]
 	if !ok || v == nil {
 		return nil, fmt.Errorf("%w: 缺少参数 %s", service.ErrInvalidArgument, name)
