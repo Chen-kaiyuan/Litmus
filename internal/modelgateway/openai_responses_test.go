@@ -41,6 +41,12 @@ type recordedResponsesRequest struct {
 	}
 }
 
+func TestOpenAIResponsesRejectsBaseURLQueryAndFragment(t *testing.T) {
+	testGatewayRejectsBaseURLQueryAndFragment(t, func(config mg.Config, client *http.Client) (mg.Gateway, error) {
+		return mg.NewOpenAIResponses(config, client)
+	}, "openai-responses")
+}
+
 func TestOpenAIResponsesStreamsTypedRequestAndFunctionCalls(t *testing.T) {
 	recorded := make(chan recordedResponsesRequest, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -219,6 +225,12 @@ func TestOpenAIResponsesRejectsMalformedJSON(t *testing.T) {
 	assertSecretAbsent(t, err, "sk-malformed")
 }
 
+func TestOpenAIResponsesRedactsURLEncodedSecretOnHTTPAndStreamErrors(t *testing.T) {
+	testGatewayURLEncodedSecretRedaction(t, func(config mg.Config, client *http.Client) (mg.Gateway, error) {
+		return mg.NewOpenAIResponses(config, client)
+	}, "openai-responses", "gpt", "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"bad SECRET\"}}}\n\n")
+}
+
 func TestOpenAIResponsesRedactsSecretOnHTTPError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusBadGateway)
@@ -257,6 +269,18 @@ func TestOpenAIResponsesParsesDataLineSplitAcrossNetworkWrites(t *testing.T) {
 
 func TestOpenAIResponsesRejectsOversizedSSELine(t *testing.T) {
 	testOversizedSSELine(t, func(config mg.Config, client *http.Client) (mg.Gateway, error) {
+		return mg.NewOpenAIResponses(config, client)
+	}, "openai-responses", "gpt")
+}
+
+func TestOpenAIResponsesRejectsAccumulatedOversizedSSEEvent(t *testing.T) {
+	testAccumulatedOversizedSSEEvent(t, func(config mg.Config, client *http.Client) (mg.Gateway, error) {
+		return mg.NewOpenAIResponses(config, client)
+	}, "openai-responses", "gpt")
+}
+
+func TestOpenAIResponsesAcceptsExactlyMaxSSELine(t *testing.T) {
+	testExactlyMaxSSELine(t, func(config mg.Config, client *http.Client) (mg.Gateway, error) {
 		return mg.NewOpenAIResponses(config, client)
 	}, "openai-responses", "gpt")
 }

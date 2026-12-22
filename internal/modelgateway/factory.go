@@ -51,7 +51,11 @@ func (f *Factory) Replace(configs map[int64]Config) error {
 }
 
 func (f *Factory) Publish(prepared map[int64]factoryEntry) {
-	f.current.Store(&prepared)
+	snapshot := make(map[int64]factoryEntry, len(prepared))
+	for modelID, entry := range prepared {
+		snapshot[modelID] = entry
+	}
+	f.current.Store(&snapshot)
 }
 
 func (f *Factory) Resolve(modelID int64) (Gateway, error) {

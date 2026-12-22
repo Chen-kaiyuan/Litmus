@@ -16,6 +16,8 @@ import (
 
 const (
 	maxSSELineBytes       = 1 << 20
+	maxSSEEventBytes      = maxSSELineBytes
+	scannerMaxTokenBytes  = maxSSELineBytes + 2
 	maxErrorResponseBytes = 1 << 20
 	errorSnippetBytes     = 512
 )
@@ -77,7 +79,7 @@ func (g *openAIChatGateway) Stream(ctx context.Context, request Request, emit fu
 	defer response.Body.Close()
 
 	type toolCallState struct {
-		id        string
+		id        strings.Builder
 		name      strings.Builder
 		arguments strings.Builder
 	}
@@ -128,9 +130,7 @@ func (g *openAIChatGateway) Stream(ctx context.Context, request Request, emit fu
 					calls[delta.Index] = state
 					order = append(order, delta.Index)
 				}
-				if delta.ID != "" && state.id == "" {
-					state.id = delta.ID
-				}
+				state.id.WriteString(delta.ID)
 				state.name.WriteString(delta.Function.Name)
 				state.arguments.WriteString(delta.Function.Arguments)
 			}
@@ -146,7 +146,7 @@ func (g *openAIChatGateway) Stream(ctx context.Context, request Request, emit fu
 	for _, index := range order {
 		state := calls[index]
 		if err := emit(StreamEvent{Type: StreamToolCall, ToolCall: &ToolCall{
-			ID: state.id, Name: state.name.String(), Arguments: rawToolArguments(state.arguments.String()),
+			ID: state.id.String(), Name: state.name.String(), Arguments: rawToolArguments(state.arguments.String()),
 		}}); err != nil {
 			return err
 		}
@@ -210,6 +210,9 @@ func normalizeGatewayConfig(config Config, client *http.Client, format string) (
 	if err != nil || !parsed.IsAbs() || parsed.Hostname() == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil {
 		return Config{}, nil, errors.New("modelgateway: base URL must be an absolute HTTP(S) URL without userinfo")
 	}
+	if parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
+		return Config{}, nil, errors.New("modelgateway: base URL must not contain query or fragment")
+	}
 	if client == nil {
 		client = http.DefaultClient
 	}
@@ -264,14 +267,16 @@ func openStreamingResponse(ctx context.Context, client *http.Client, endpoint st
 
 func readSSE(ctx context.Context, reader io.Reader, secret string, handle func(string) error) error {
 	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 64*1024), maxSSELineBytes)
-	var dataLines []string
+	scanner.Buffer(make([]byte, 64*1024), scannerMaxTokenBytes)
+	var eventData strings.Builder
+	hasData := false
 	dispatch := func() error {
-		if len(dataLines) == 0 {
+		if !hasData {
 			return nil
 		}
-		data := strings.Join(dataLines, "\n")
-		dataLines = dataLines[:0]
+		data := eventData.String()
+		eventData.Reset()
+		hasData = false
 		return handle(data)
 	}
 	for scanner.Scan() {
@@ -279,6 +284,9 @@ func readSSE(ctx context.Context, reader io.Reader, secret string, handle func(s
 			return err
 		}
 		line := scanner.Text()
+		if len(line) > maxSSELineBytes {
+			return fmt.Errorf("modelgateway: SSE line exceeds %d bytes", maxSSELineBytes)
+		}
 		if line == "" {
 			if err := dispatch(); err != nil {
 				if errors.Is(err, errStreamDone) {
@@ -298,7 +306,18 @@ func readSSE(ctx context.Context, reader io.Reader, secret string, handle func(s
 			value = value[1:]
 		}
 		if field == "data" {
-			dataLines = append(dataLines, value)
+			separatorBytes := 0
+			if hasData {
+				separatorBytes = 1
+			}
+			if eventData.Len()+separatorBytes+len(value) > maxSSEEventBytes {
+				return fmt.Errorf("modelgateway: SSE event exceeds %d bytes", maxSSEEventBytes)
+			}
+			if hasData {
+				eventData.WriteByte('\n')
+			}
+			eventData.WriteString(value)
+			hasData = true
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -338,10 +357,50 @@ func safeResponseSnippet(body []byte, secret string) string {
 }
 
 func redactSecret(value, secret string) string {
-	if secret != "" {
-		return strings.ReplaceAll(value, secret, "***")
+	if secret == "" {
+		return value
 	}
+	variants := []string{secret, url.QueryEscape(secret), url.PathEscape(secret)}
+	for _, escaped := range append([]string(nil), variants...) {
+		variants = append(variants, swapHexEscapeCase(escaped))
+	}
+	for _, variant := range variants {
+		if variant != "" && variant != secret {
+			value = strings.ReplaceAll(value, variant, "***")
+		}
+	}
+	value = strings.ReplaceAll(value, secret, "***")
 	return value
+}
+
+func swapHexEscapeCase(value string) string {
+	var swapped strings.Builder
+	for i := 0; i < len(value); i++ {
+		if i+2 < len(value) && value[i] == '%' && isHexDigit(value[i+1]) && isHexDigit(value[i+2]) {
+			swapped.WriteByte('%')
+			swapped.WriteByte(swapASCIICase(value[i+1]))
+			swapped.WriteByte(swapASCIICase(value[i+2]))
+			i += 2
+			continue
+		}
+		swapped.WriteByte(value[i])
+	}
+	return swapped.String()
+}
+
+func isHexDigit(value byte) bool {
+	return value >= '0' && value <= '9' || value >= 'a' && value <= 'f' || value >= 'A' && value <= 'F'
+}
+
+func swapASCIICase(value byte) byte {
+	switch {
+	case value >= 'a' && value <= 'z':
+		return value - ('a' - 'A')
+	case value >= 'A' && value <= 'Z':
+		return value + ('a' - 'A')
+	default:
+		return value
+	}
 }
 
 func rawToolArguments(arguments string) json.RawMessage {

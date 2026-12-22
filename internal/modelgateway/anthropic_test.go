@@ -51,6 +51,12 @@ type recordedAnthropicRequest struct {
 	}
 }
 
+func TestAnthropicRejectsBaseURLQueryAndFragment(t *testing.T) {
+	testGatewayRejectsBaseURLQueryAndFragment(t, func(config mg.Config, client *http.Client) (mg.Gateway, error) {
+		return mg.NewAnthropic(config, client)
+	}, "anthropic-messages")
+}
+
 func TestAnthropicStreamsTypedRequestAndAggregatesToolUse(t *testing.T) {
 	recorded := make(chan recordedAnthropicRequest, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -146,6 +152,12 @@ func TestAnthropicRejectsMalformedJSON(t *testing.T) {
 	assertSecretAbsent(t, err, "sk-malformed")
 }
 
+func TestAnthropicRedactsURLEncodedSecretOnHTTPAndStreamErrors(t *testing.T) {
+	testGatewayURLEncodedSecretRedaction(t, func(config mg.Config, client *http.Client) (mg.Gateway, error) {
+		return mg.NewAnthropic(config, client)
+	}, "anthropic-messages", "claude", "data: {\"type\":\"error\",\"error\":{\"message\":\"bad SECRET\"}}\n\n")
+}
+
 func TestAnthropicRedactsSecretOnHTTPError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
@@ -184,6 +196,18 @@ func TestAnthropicParsesDataLineSplitAcrossNetworkWrites(t *testing.T) {
 
 func TestAnthropicRejectsOversizedSSELine(t *testing.T) {
 	testOversizedSSELine(t, func(config mg.Config, client *http.Client) (mg.Gateway, error) {
+		return mg.NewAnthropic(config, client)
+	}, "anthropic-messages", "claude")
+}
+
+func TestAnthropicRejectsAccumulatedOversizedSSEEvent(t *testing.T) {
+	testAccumulatedOversizedSSEEvent(t, func(config mg.Config, client *http.Client) (mg.Gateway, error) {
+		return mg.NewAnthropic(config, client)
+	}, "anthropic-messages", "claude")
+}
+
+func TestAnthropicAcceptsExactlyMaxSSELine(t *testing.T) {
+	testExactlyMaxSSELine(t, func(config mg.Config, client *http.Client) (mg.Gateway, error) {
 		return mg.NewAnthropic(config, client)
 	}, "anthropic-messages", "claude")
 }

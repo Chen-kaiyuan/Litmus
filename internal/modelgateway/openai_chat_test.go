@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"strings"
 	"testing"
@@ -146,6 +147,25 @@ type recordedChatRequest struct {
 	}
 }
 
+func TestOpenAIChatRejectsBaseURLQueryAndFragment(t *testing.T) {
+	testGatewayRejectsBaseURLQueryAndFragment(t, func(config mg.Config, client *http.Client) (mg.Gateway, error) {
+		return mg.NewOpenAIChat(config, client)
+	}, "openai-chat")
+}
+
+func testGatewayRejectsBaseURLQueryAndFragment(t *testing.T, construct gatewayConstructor, format string) {
+	t.Helper()
+	for _, baseURL := range []string{"https://example.com/v1?tenant=one", "https://example.com/v1#section"} {
+		t.Run(baseURL, func(t *testing.T) {
+			_, err := construct(mg.Config{APIFormat: format, Model: "model", BaseURL: baseURL, APIKey: "secret"}, nil)
+			assertSecretAbsent(t, err, "secret")
+		})
+	}
+	if _, err := construct(mg.Config{APIFormat: format, Model: "model", BaseURL: "https://example.com/custom/prefix/", APIKey: "secret"}, nil); err != nil {
+		t.Fatalf("正常带路径 BaseURL 不应回归: %v", err)
+	}
+}
+
 func TestOpenAIChatStreamsTypedRequestAndAggregatesToolCalls(t *testing.T) {
 	recorded := make(chan recordedChatRequest, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -227,6 +247,51 @@ func TestOpenAIChatStreamsTypedRequestAndAggregatesToolCalls(t *testing.T) {
 	}
 }
 
+func TestOpenAIChatAggregatesToolCallIDFragments(t *testing.T) {
+	tests := []struct {
+		name   string
+		chunks []string
+		wantID string
+	}{
+		{
+			name: "ID 跨 chunk 追加且忽略后续空字段",
+			chunks: []string{
+				"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_\",\"function\":{\"name\":\"get_\",\"arguments\":\"{\"}}]}}]}\n\n",
+				"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"123\",\"function\":{\"name\":\"weather\",\"arguments\":\"}\"}}]}}]}\n\n",
+				"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"\",\"arguments\":\"\"}}]}}]}\n\n",
+			},
+			wantID: "call_123",
+		},
+		{
+			name: "首 chunk 完整 ID 后续仅 arguments",
+			chunks: []string{
+				"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_123\",\"function\":{\"name\":\"weather\",\"arguments\":\"\"}}]}}]}\n\n",
+				"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{}\"}}]}}]}\n\n",
+			},
+			wantID: "call_123",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				writeSSE(w, tt.chunks...)
+			}))
+			defer srv.Close()
+			gateway, err := mg.NewOpenAIChat(mg.Config{APIFormat: "openai-chat", Model: "gpt", BaseURL: srv.URL, APIKey: "sk"}, srv.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			events, err := runStream(t, gateway, mg.Request{Model: "gpt"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(events) != 1 || events[0].ToolCall == nil || events[0].ToolCall.ID != tt.wantID {
+				t.Fatalf("tool call ID 聚合异常: %+v, want %q", events, tt.wantID)
+			}
+		})
+	}
+}
+
 func TestOpenAIChatRejectsMalformedJSON(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		writeSSE(w, "data: {not-json}\n\n")
@@ -238,6 +303,51 @@ func TestOpenAIChatRejectsMalformedJSON(t *testing.T) {
 	}
 	_, err = runStream(t, gateway, mg.Request{Model: "gpt"})
 	assertSecretAbsent(t, err, "sk-malformed")
+}
+
+func TestOpenAIChatRedactsURLEncodedSecretOnHTTPAndStreamErrors(t *testing.T) {
+	testGatewayURLEncodedSecretRedaction(t, func(config mg.Config, client *http.Client) (mg.Gateway, error) {
+		return mg.NewOpenAIChat(config, client)
+	}, "openai-chat", "gpt", "data: {\"error\":{\"message\":\"bad SECRET\"}}\n\n")
+}
+
+func testGatewayURLEncodedSecretRedaction(t *testing.T, construct gatewayConstructor, format, model, streamPayload string) {
+	t.Helper()
+	secret := "sk-秘钥+/ =?"
+	variants := []string{url.QueryEscape(secret), url.PathEscape(secret)}
+	for _, escaped := range append([]string(nil), variants...) {
+		variants = append(variants, strings.ToLower(escaped))
+	}
+	for _, escaped := range variants {
+		if escaped == secret {
+			t.Fatal("测试密钥未产生 URL 转义形式")
+		}
+	}
+	t.Run("HTTP", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": strings.Join(variants, " ")})
+		}))
+		defer srv.Close()
+		gateway, err := construct(mg.Config{APIFormat: format, Model: model, BaseURL: srv.URL, APIKey: secret}, srv.Client())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = runStream(t, gateway, mg.Request{Model: model})
+		assertSecretAbsent(t, err, append([]string{secret}, variants...)...)
+	})
+	t.Run("stream", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			writeSSE(w, strings.ReplaceAll(streamPayload, "SECRET", strings.Join(variants, " ")))
+		}))
+		defer srv.Close()
+		gateway, err := construct(mg.Config{APIFormat: format, Model: model, BaseURL: srv.URL, APIKey: secret}, srv.Client())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = runStream(t, gateway, mg.Request{Model: model})
+		assertSecretAbsent(t, err, append([]string{secret}, variants...)...)
+	})
 }
 
 func TestOpenAIChatRedactsSecretOnHTTPError(t *testing.T) {
@@ -315,6 +425,58 @@ func testOversizedSSELine(t *testing.T, construct gatewayConstructor, format, mo
 	}
 	_, err = runStream(t, gateway, mg.Request{Model: model})
 	assertSecretAbsent(t, err, "sk-oversized")
+}
+
+func TestOpenAIChatRejectsAccumulatedOversizedSSEEvent(t *testing.T) {
+	testAccumulatedOversizedSSEEvent(t, func(config mg.Config, client *http.Client) (mg.Gateway, error) {
+		return mg.NewOpenAIChat(config, client)
+	}, "openai-chat", "gpt")
+}
+
+func TestOpenAIChatAcceptsExactlyMaxSSELine(t *testing.T) {
+	testExactlyMaxSSELine(t, func(config mg.Config, client *http.Client) (mg.Gateway, error) {
+		return mg.NewOpenAIChat(config, client)
+	}, "openai-chat", "gpt")
+}
+
+func testAccumulatedOversizedSSEEvent(t *testing.T, construct gatewayConstructor, format, model string) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// 两行均低于 1 MiB，但含 data 分隔符的事件正文超过 1 MiB。
+		writeSSE(w, "data: "+strings.Repeat("a", (1<<20)-32)+"\n", "data: "+strings.Repeat("b", 64)+"\n\n")
+	}))
+	defer srv.Close()
+	gateway, err := construct(mg.Config{APIFormat: format, Model: model, BaseURL: srv.URL, APIKey: "sk-event-limit"}, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = runStream(t, gateway, mg.Request{Model: model})
+	assertSecretAbsent(t, err, "sk-event-limit")
+	if !strings.Contains(err.Error(), "event exceeds") {
+		t.Fatalf("累计超限应明确报告 event exceeds，而不是由后续 JSON 解析兜底: %v", err)
+	}
+}
+
+func testExactlyMaxSSELine(t *testing.T, construct gatewayConstructor, format, model string) {
+	t.Helper()
+	const prefix = ": "
+	padding := strings.Repeat("x", (1<<20)-len(prefix))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// 恰好 1 MiB 的 heartbeat/comment 行应被接受，随后正常文本事件仍可解析。
+		writeSSE(w, prefix+padding+"\n\n")
+	}))
+	defer srv.Close()
+	gateway, err := construct(mg.Config{APIFormat: format, Model: model, BaseURL: srv.URL, APIKey: "sk-line-boundary"}, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, err := runStream(t, gateway, mg.Request{Model: model})
+	if err != nil {
+		t.Fatalf("恰好 1 MiB 行被拒绝: %v", err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("comment/[DONE] 不应产生事件: %+v", events)
+	}
 }
 
 func TestOpenAIChatStopsOnEmitError(t *testing.T) {

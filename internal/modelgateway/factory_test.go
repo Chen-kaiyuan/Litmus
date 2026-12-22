@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Chen-kaiyuan/Litmus/internal/ai"
@@ -137,6 +138,81 @@ func TestFactoryPinnedRuntimeUsesCurrentCredential(t *testing.T) {
 	if retained.Auth != "Bearer sk-old-secret" || retained.Path != "/v1/chat/completions" {
 		t.Fatalf("旧 Gateway 行为被修改: %+v", retained)
 	}
+}
+
+func TestFactoryPublishCopiesPreparedSnapshot(t *testing.T) {
+	config := mg.Config{APIFormat: "openai-chat", Model: "gpt", BaseURL: "https://example.com/v1", APIKey: "secret", CredentialSHA256: "sha"}
+	prepared, err := mg.Prepare(map[int64]mg.Config{7: config})
+	if err != nil {
+		t.Fatal(err)
+	}
+	factory := mg.NewFactory()
+	factory.Publish(prepared)
+	original, err := factory.Resolve(7)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	delete(prepared, 7)
+	prepared[8] = prepared[7]
+	if current, err := factory.Resolve(7); err != nil || current != original {
+		t.Fatalf("修改原 prepared map 破坏了已发布 Gateway: %v", err)
+	}
+	if _, err := factory.Resolve(8); err == nil {
+		t.Fatal("向原 prepared map 添加条目不应改变 Factory")
+	}
+	snapshot := mg.RuntimeSnapshot{ModelID: 7, APIFormat: "openai-chat", Model: "gpt", BaseURL: "https://example.com/v1"}
+	if resolved, err := factory.ResolvePinned(snapshot); err != nil || resolved.CredentialSHA256 != "sha" {
+		t.Fatalf("修改原 prepared map 破坏了钉版凭据: %+v err=%v", resolved, err)
+	}
+}
+
+func TestFactoryPublishedMapConcurrentCallerWritesAreSafe(t *testing.T) {
+	prepared, err := mg.Prepare(map[int64]mg.Config{
+		7: {APIFormat: "openai-chat", Model: "gpt", BaseURL: "https://example.com/v1", APIKey: "secret", CredentialSHA256: "sha"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	factory := mg.NewFactory()
+	factory.Publish(prepared)
+	snapshot := mg.RuntimeSnapshot{ModelID: 7, APIFormat: "openai-chat", Model: "gpt", BaseURL: "https://example.com/v1"}
+	const iterations = 100
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			delete(prepared, 7)
+			if current, err := mg.Prepare(map[int64]mg.Config{
+				7: {APIFormat: "openai-chat", Model: "gpt", BaseURL: "https://example.com/v1", APIKey: "secret", CredentialSHA256: "sha"},
+			}); err != nil {
+				t.Errorf("并发准备测试条目失败: %v", err)
+				return
+			} else {
+				prepared[7] = current[7]
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			if _, err := factory.Resolve(7); err != nil {
+				t.Errorf("并发 Resolve 失败: %v", err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			if _, err := factory.ResolvePinned(snapshot); err != nil {
+				t.Errorf("并发 ResolvePinned 失败: %v", err)
+				return
+			}
+		}
+	}()
+	wg.Wait()
 }
 
 func TestFactoryReplaceFailureIsAtomicAndErrorsDoNotLeakKeys(t *testing.T) {
