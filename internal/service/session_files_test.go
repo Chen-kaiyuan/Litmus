@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -527,6 +528,234 @@ func TestSessionFilePublicMethodsCleanDiskWhenCommitFails(t *testing.T) {
 			default:
 			}
 		})
+	}
+}
+
+func TestSessionFileNestedTransactionRollbackCleansOnlyNestedFiles(t *testing.T) {
+	f := newSessionFileTestFixture(t, false)
+	before := sessionFileTestReadState(t, f)
+	nestedRollback := errors.New("rollback nested context snapshot")
+	err := f.db.Transaction(func(tx *gorm.DB) error {
+		outer := f.input("outer.txt", []byte("outer file must survive"))
+		outer.RunID = &f.run.ID
+		if _, err := f.svc.saveArtifact(tx, f.actor, f.session.ID, outer); err != nil {
+			return err
+		}
+		err := tx.Transaction(func(nested *gorm.DB) error {
+			for i, content := range []string{`{"nested":1}`, `{"nested":2}`} {
+				in := f.input(fmt.Sprintf("nested-%d.json", i), []byte(content))
+				in.RunID = &f.run.ID
+				if _, err := f.svc.saveContextSnapshot(nested, f.actor, f.session.ID, in); err != nil {
+					return err
+				}
+			}
+			return nestedRollback
+		})
+		if !errors.Is(err, nestedRollback) {
+			t.Fatalf("内层事务错误=%v, want %v", err, nestedRollback)
+		}
+		if got := sessionFileTestDiskCount(t, f.root); got != before.disk+1 {
+			t.Fatalf("RollbackTo 后只应保留外层文件: got=%d want=%d", got, before.disk+1)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := sessionFileTestReadState(t, f)
+	if after.disk != before.disk+1 || after.metadata != before.metadata+1 || after.events != before.events+1 || after.lastSeq != before.lastSeq+1 {
+		t.Fatalf("嵌套回滚后仅外层文件应提交: before=%+v after=%+v", before, after)
+	}
+}
+
+func TestSessionFileExplicitSavePointRollbackCleansOnlyScopedFiles(t *testing.T) {
+	helpers := []struct {
+		name string
+		save func(*SessionFileService, *gorm.DB, *Identity, int64, SessionFileInput) (*store.AgentSessionFile, error)
+	}{
+		{"saveArtifact", (*SessionFileService).saveArtifact},
+		{"saveContextSnapshot", (*SessionFileService).saveContextSnapshot},
+	}
+	for _, helper := range helpers {
+		t.Run(helper.name, func(t *testing.T) {
+			f := newSessionFileTestFixture(t, false)
+			before := sessionFileTestReadState(t, f)
+			input := func(name, content string) SessionFileInput {
+				if helper.name == "saveContextSnapshot" {
+					name += ".json"
+					content = `{"content":` + strconv.Quote(content) + `}`
+				} else {
+					name += ".txt"
+				}
+				in := f.input(name, []byte(content))
+				in.RunID = &f.run.ID
+				return in
+			}
+			err := f.db.Transaction(func(tx *gorm.DB) error {
+				if _, err := helper.save(f.svc, tx, f.actor, f.session.ID, input("outer", "outer survives")); err != nil {
+					return err
+				}
+				if err := tx.SavePoint("session_file_explicit").Error; err != nil {
+					return err
+				}
+				for i := range 2 {
+					if _, err := helper.save(f.svc, tx, f.actor, f.session.ID, input(fmt.Sprintf("rolled-back-%d", i), fmt.Sprintf("discard %d", i))); err != nil {
+						return err
+					}
+				}
+				if err := tx.RollbackTo("session_file_explicit").Error; err != nil {
+					return err
+				}
+				if got := sessionFileTestDiskCount(t, f.root); got != before.disk+1 {
+					t.Fatalf("显式 RollbackTo 后只应保留外层文件: got=%d want=%d", got, before.disk+1)
+				}
+				if err := tx.SavePoint("session_file_committed").Error; err != nil {
+					return err
+				}
+				_, err := helper.save(f.svc, tx, f.actor, f.session.ID, input("committed", "committed savepoint"))
+				return err
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			after := sessionFileTestReadState(t, f)
+			if after.disk != before.disk+2 || after.metadata != before.metadata+2 || after.events != before.events+2 || after.lastSeq != before.lastSeq+2 {
+				t.Fatalf("回滚文件应清除且外层/成功 SavePoint 文件应保留: before=%+v after=%+v", before, after)
+			}
+		})
+	}
+}
+
+func TestSessionFileSavePointBeforeFirstFileRollback(t *testing.T) {
+	helpers := []struct {
+		name string
+		save func(*SessionFileService, *gorm.DB, *Identity, int64, SessionFileInput) (*store.AgentSessionFile, error)
+	}{
+		{"saveArtifact", (*SessionFileService).saveArtifact},
+		{"saveContextSnapshot", (*SessionFileService).saveContextSnapshot},
+	}
+	for _, helper := range helpers {
+		t.Run(helper.name, func(t *testing.T) {
+			f := newSessionFileTestFixture(t, false)
+			before := sessionFileTestReadState(t, f)
+			err := f.db.Transaction(func(tx *gorm.DB) error {
+				if err := tx.SavePoint("before_first_file").Error; err != nil {
+					return err
+				}
+				in := f.input("first.txt", []byte("rolled back"))
+				if helper.name == "saveContextSnapshot" {
+					in = f.input("first.json", []byte(`{"rolledBack":true}`))
+				}
+				in.RunID = &f.run.ID
+				if _, err := helper.save(f.svc, tx, f.actor, f.session.ID, in); err != nil {
+					return err
+				}
+				return tx.RollbackTo("before_first_file").Error
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sessionFileTestRequireNoSideEffects(t, f, before)
+		})
+	}
+}
+
+func TestSessionFileSameNameSavePointRollbackBoundaries(t *testing.T) {
+	f := newSessionFileTestFixture(t, false)
+	before := sessionFileTestReadState(t, f)
+	err := f.db.Transaction(func(tx *gorm.DB) error {
+		artifact := func(name, content string) error {
+			in := f.input(name, []byte(content))
+			in.RunID = &f.run.ID
+			_, err := f.svc.saveArtifact(tx, f.actor, f.session.ID, in)
+			return err
+		}
+		if err := artifact("outer.txt", "outer"); err != nil {
+			return err
+		}
+		if err := tx.SavePoint("same_name").Error; err != nil {
+			return err
+		}
+		if err := artifact("first.txt", "first"); err != nil {
+			return err
+		}
+		if err := tx.SavePoint("same_name").Error; err != nil {
+			return err
+		}
+		if err := artifact("second.txt", "second"); err != nil {
+			return err
+		}
+		if err := tx.RollbackTo("same_name").Error; err != nil {
+			return err
+		}
+		if got := sessionFileTestDiskCount(t, f.root); got != before.disk+2 {
+			t.Fatalf("同名 RollbackTo 应只清理最内层文件: got=%d want=%d", got, before.disk+2)
+		}
+		in := f.input("after-rollback.json", []byte(`{"rollback":true}`))
+		in.RunID = &f.run.ID
+		if _, err := f.svc.saveContextSnapshot(tx, f.actor, f.session.ID, in); err != nil {
+			return err
+		}
+		// ROLLBACK TO 保留目标 SavePoint，再次回滚仍使用同一边界。
+		return tx.RollbackTo("same_name").Error
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := sessionFileTestReadState(t, f)
+	if after.disk != before.disk+2 || after.metadata != before.metadata+2 || after.events != before.events+2 || after.lastSeq != before.lastSeq+2 {
+		t.Fatalf("同名 SavePoint 边界外的文件应提交: before=%+v after=%+v", before, after)
+	}
+}
+
+func TestSessionFileSavePointCleanupFailurePreventsCommit(t *testing.T) {
+	f := newSessionFileTestFixture(t, false)
+	before := sessionFileTestReadState(t, f)
+	var blockedPath string
+	err := f.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.SavePoint("cleanup_failure").Error; err != nil {
+			return err
+		}
+		in := f.input("blocked.txt", []byte("cleanup must fail"))
+		in.RunID = &f.run.ID
+		created, err := f.svc.saveArtifact(tx, f.actor, f.session.ID, in)
+		if err != nil {
+			return err
+		}
+		diskPath := sessionFileTestPath(f.root, created.StoragePath)
+		blockedPath = diskPath
+		if err := os.Remove(diskPath); err != nil {
+			return err
+		}
+		if err := os.Mkdir(diskPath, 0o700); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(diskPath, "blocker"), []byte("prevent removal"), 0o600); err != nil {
+			return err
+		}
+		if err := tx.RollbackTo("cleanup_failure").Error; err != nil {
+			return err
+		}
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "回收") {
+		t.Fatalf("回收失败后事务必须失败并返回清理错误: %v", err)
+	}
+	after := sessionFileTestReadState(t, f)
+	if after.metadata != before.metadata || after.events != before.events || after.lastSeq != before.lastSeq {
+		t.Fatalf("清理失败不得留下已提交 DB 副作用: before=%+v after=%+v", before, after)
+	}
+	if after.disk != before.disk+1 {
+		t.Fatalf("测试应保留不可删除的 blocker 以证明失败路径: before=%+v after=%+v", before, after)
+	}
+	if blockedPath == "" {
+		t.Fatal("测试未记录故障文件路径")
+	}
+	if err := os.RemoveAll(blockedPath); err != nil {
+		t.Fatal(err)
+	}
+	if got := sessionFileTestDiskCount(t, f.root); got != before.disk {
+		t.Fatalf("测试清理后磁盘计数=%d, want %d", got, before.disk)
 	}
 }
 

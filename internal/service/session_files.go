@@ -65,20 +65,25 @@ type sessionFilePendingPath struct {
 	storagePath string
 }
 
+type sessionFileSavePoint struct {
+	name        string
+	pendingFrom int
+}
+
 type sessionFileTxConn struct {
 	gorm.ConnPool
 	committer gorm.TxCommitter
 	tx        gorm.Tx
 
-	mu       sync.Mutex
-	pending  map[sessionFilePendingPath]struct{}
-	finished bool
+	mu                 sync.Mutex
+	pending            []sessionFilePendingPath
+	savepoints         []sessionFileSavePoint
+	deferredCleanupErr error
+	finished           bool
 }
 
 func newSessionFileTxConn(pool gorm.ConnPool, committer gorm.TxCommitter) *sessionFileTxConn {
-	conn := &sessionFileTxConn{
-		ConnPool: pool, committer: committer, pending: make(map[sessionFilePendingPath]struct{}),
-	}
+	conn := &sessionFileTxConn{ConnPool: pool, committer: committer}
 	conn.tx, _ = pool.(gorm.Tx)
 	return conn
 }
@@ -117,27 +122,30 @@ func (c *sessionFileTxConn) track(file sessionFilePendingPath) error {
 	if c.finished {
 		return sql.ErrTxDone
 	}
-	c.pending[file] = struct{}{}
+	c.pending = append(c.pending, file)
 	return nil
 }
 
-func cleanupSessionFilePendingPaths(paths map[sessionFilePendingPath]struct{}) error {
+func cleanupSessionFilePendingPaths(paths []sessionFilePendingPath) ([]sessionFilePendingPath, error) {
+	var failed []sessionFilePendingPath
 	var errs []error
-	for path := range paths {
+	for _, path := range paths {
 		root, err := os.OpenRoot(path.root)
 		if err != nil {
+			failed = append(failed, path)
 			errs = append(errs, fmt.Errorf("打开待回收 Session 文件根目录: %w", err))
 			continue
 		}
 		removeErr := root.Remove(path.storagePath)
 		if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			failed = append(failed, path)
 			errs = append(errs, fmt.Errorf("回收未提交 Session 文件: %w", removeErr))
 		}
 		if closeErr := root.Close(); closeErr != nil {
 			errs = append(errs, fmt.Errorf("关闭待回收 Session 文件根目录: %w", closeErr))
 		}
 	}
-	return errors.Join(errs...)
+	return failed, errors.Join(errs...)
 }
 
 // finishLocked 只在首个真实事务终结调用中处理文件，避免后续 ErrTxDone 误删已提交文件。
@@ -146,17 +154,23 @@ func (c *sessionFileTxConn) finishLocked(committed bool, transactionErr error) e
 		return transactionErr
 	}
 	c.finished = true
-	paths := c.pending
-	c.pending = nil
+	c.savepoints = nil
 	if committed {
+		c.pending = nil
+		c.deferredCleanupErr = nil
 		return transactionErr
 	}
-	return errors.Join(transactionErr, cleanupSessionFilePendingPaths(paths))
+	failed, cleanupErr := cleanupSessionFilePendingPaths(c.pending)
+	c.pending = failed
+	return errors.Join(transactionErr, c.deferredCleanupErr, cleanupErr)
 }
 
 func (c *sessionFileTxConn) Commit() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if !c.finished && c.deferredCleanupErr != nil {
+		return fmt.Errorf("Session 文件 SavePoint 回收失败，事务必须回滚: %w", c.deferredCleanupErr)
+	}
 	err := c.committer.Commit()
 	return c.finishLocked(err == nil, err)
 }
@@ -166,6 +180,65 @@ func (c *sessionFileTxConn) Rollback() error {
 	defer c.mu.Unlock()
 	err := c.committer.Rollback()
 	return c.finishLocked(false, err)
+}
+
+func sessionFileSavePointOperation(query string) (name string, rollback, ok bool) {
+	fields := strings.Fields(query)
+	if len(fields) == 2 && strings.EqualFold(fields[0], "SAVEPOINT") {
+		return strings.TrimSuffix(fields[1], ";"), false, true
+	}
+	if len(fields) == 4 && strings.EqualFold(fields[0], "ROLLBACK") &&
+		strings.EqualFold(fields[1], "TO") && strings.EqualFold(fields[2], "SAVEPOINT") {
+		return strings.TrimSuffix(fields[3], ";"), true, true
+	}
+	return "", false, false
+}
+
+func (c *sessionFileTxConn) rollbackToSavePointLocked(name string) error {
+	boundary := 0
+	marker := -1
+	for i := len(c.savepoints) - 1; i >= 0; i-- {
+		if c.savepoints[i].name == name {
+			boundary = c.savepoints[i].pendingFrom
+			marker = i
+			break
+		}
+	}
+	failed, cleanupErr := cleanupSessionFilePendingPaths(c.pending[boundary:])
+	retained := append([]sessionFilePendingPath(nil), c.pending[:boundary]...)
+	c.pending = append(retained, failed...)
+	if marker >= 0 {
+		// ROLLBACK TO 保留目标 SavePoint，但销毁其后创建的 SavePoint。
+		c.savepoints = c.savepoints[:marker+1]
+	} else {
+		// 未知且成功回滚的 SavePoint 必定早于本 tracker，所有登记文件都在其之后。
+		c.savepoints = []sessionFileSavePoint{{name: name}}
+	}
+	if len(failed) > 0 {
+		c.deferredCleanupErr = errors.Join(c.deferredCleanupErr, cleanupErr)
+	}
+	return cleanupErr
+}
+
+// ExecContext 跟踪 GORM SQLite/Postgres Dialector 发出的 SavePoint SQL。
+// ConnPool 由整个事务共享，因此外层 Session 的 RollbackTo 也不会绕过 tracker。
+func (c *sessionFileTxConn) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	name, rollback, ok := sessionFileSavePointOperation(query)
+	if !ok {
+		return c.ConnPool.ExecContext(ctx, query, args...)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	result, err := c.ConnPool.ExecContext(ctx, query, args...)
+	if err != nil {
+		return result, err
+	}
+	if rollback {
+		err = c.rollbackToSavePointLocked(name)
+	} else {
+		c.savepoints = append(c.savepoints, sessionFileSavePoint{name: name, pendingFrom: len(c.pending)})
+	}
+	return result, err
 }
 
 func (c *sessionFileTxConn) StmtContext(ctx context.Context, stmt *sql.Stmt) *sql.Stmt {
