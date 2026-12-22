@@ -1,0 +1,1226 @@
+package harness
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+
+	"github.com/Chen-kaiyuan/Litmus/internal/config"
+	"github.com/Chen-kaiyuan/Litmus/internal/modelgateway"
+	"github.com/Chen-kaiyuan/Litmus/internal/service"
+	"github.com/Chen-kaiyuan/Litmus/internal/store"
+)
+
+type harnessSQLCapture struct{ statements []string }
+
+func (c *harnessSQLCapture) LogMode(logger.LogLevel) logger.Interface      { return c }
+func (c *harnessSQLCapture) Info(context.Context, string, ...interface{})  {}
+func (c *harnessSQLCapture) Warn(context.Context, string, ...interface{})  {}
+func (c *harnessSQLCapture) Error(context.Context, string, ...interface{}) {}
+func (c *harnessSQLCapture) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
+	statement, _ := fc()
+	c.statements = append(c.statements, statement)
+}
+
+type harnessGatewayResolver struct {
+	runtime    modelgateway.ResolvedRuntime
+	resolveErr error
+	mu         sync.Mutex
+	snapshots  []modelgateway.RuntimeSnapshot
+}
+
+func (r *harnessGatewayResolver) ResolvePinned(snapshot modelgateway.RuntimeSnapshot) (modelgateway.ResolvedRuntime, error) {
+	r.mu.Lock()
+	r.snapshots = append(r.snapshots, snapshot)
+	err := r.resolveErr
+	r.mu.Unlock()
+	if err != nil {
+		return modelgateway.ResolvedRuntime{}, err
+	}
+	resolved := r.runtime
+	resolved.Snapshot = snapshot
+	if resolved.CredentialSHA256 == "" {
+		resolved.CredentialSHA256 = "current-credential-sha256"
+	}
+	return resolved, nil
+}
+
+func (r *harnessGatewayResolver) calls() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.snapshots)
+}
+
+type harnessCaseExecutor struct {
+	db              *gorm.DB
+	events          *service.AgentEventService
+	ensureReads     atomic.Int32
+	assertPlanCalls atomic.Int32
+	planCalls       atomic.Int32
+	createCalls     atomic.Int32
+	beforeCreate    func()
+	afterAssert     func()
+	moduleID        int64
+}
+
+func (e *harnessCaseExecutor) EnsureContextSnapshot(ctx context.Context, sessionID int64, fencing int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var session store.AgentSession
+	if err := e.db.First(&session, sessionID).Error; err != nil {
+		return err
+	}
+	if session.ContextSHA256 != "" && session.ContextSnapshotJSON != "" && session.ContextSnapshotJSON != "{}" {
+		return nil
+	}
+	e.ensureReads.Add(1)
+	snapshot := `{"prd":{"content":"persisted PRD snapshot"},"figma":{"content":"persisted Figma snapshot"}}`
+	digest := sha256.Sum256([]byte(snapshot))
+	var committed *store.AgentEvent
+	err := e.db.Transaction(func(tx *gorm.DB) error {
+		var current store.AgentSession
+		if err := tx.First(&current, sessionID).Error; err != nil {
+			return err
+		}
+		var run store.AgentRun
+		if err := tx.Where("session_id = ? AND fencing_token = ? AND status IN ?", sessionID, fencing, []string{"running", "waiting_approval"}).
+			First(&run).Error; err != nil {
+			return err
+		}
+		if current.ContextSHA256 != "" && current.ContextSnapshotJSON != "" && current.ContextSnapshotJSON != "{}" {
+			return nil
+		}
+		if err := tx.Model(&store.AgentSession{}).Where("id = ?", sessionID).Updates(map[string]any{
+			"context_snapshot_json": snapshot,
+			"context_sha256":        hex.EncodeToString(digest[:]),
+		}).Error; err != nil {
+			return err
+		}
+		var err error
+		committed, err = e.events.Append(tx, service.AppendEventInput{
+			SessionID: sessionID, RunID: &run.ID, Type: "context.snapshotted",
+			Payload: map[string]any{"context_sha256": hex.EncodeToString(digest[:])},
+		})
+		return err
+	})
+	if err == nil && committed != nil {
+		e.events.PublishCommitted(committed)
+	}
+	return err
+}
+
+func (e *harnessCaseExecutor) AssertPlanApproved(ctx context.Context, sessionID int64) error {
+	e.assertPlanCalls.Add(1)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var count int64
+	if err := e.db.Model(&store.PendingAction{}).
+		Joins("JOIN agent_runs ON agent_runs.id = pending_actions.run_id").
+		Where("agent_runs.session_id = ? AND pending_actions.tool_name = ? AND pending_actions.status = ?", sessionID, "propose_plan", "executed").
+		Where("pending_actions.completed_at IS NOT NULL AND pending_actions.decided_by IS NOT NULL AND pending_actions.decision_principal_json IS NOT NULL").
+		Count(&count).Error; err != nil {
+		return err
+	}
+	if count == 0 {
+		return fmt.Errorf("%w: 缺少已执行计划", service.ErrConflict)
+	}
+	if e.afterAssert != nil {
+		e.afterAssert()
+	}
+	return nil
+}
+
+func (e *harnessCaseExecutor) lockExecutableAction(tx *gorm.DB, actionID int64, fencing int64) (*store.PendingAction, *store.AgentRun, *store.AgentSession, error) {
+	var located store.PendingAction
+	if err := tx.First(&located, actionID).Error; err != nil {
+		return nil, nil, nil, err
+	}
+	var run store.AgentRun
+	if err := tx.First(&run, located.RunID).Error; err != nil {
+		return nil, nil, nil, err
+	}
+	var session store.AgentSession
+	if err := tx.First(&session, run.SessionID).Error; err != nil {
+		return nil, nil, nil, err
+	}
+	var action store.PendingAction
+	if err := tx.First(&action, actionID).Error; err != nil {
+		return nil, nil, nil, err
+	}
+	if action.Status != "approved" || action.RunID != run.ID || run.FencingToken != fencing ||
+		run.CancelRequested || (run.Status != "running" && run.Status != "waiting_approval") ||
+		run.LeaseOwner == "" || run.LeaseExpiresAt == nil || !run.LeaseExpiresAt.After(time.Now()) {
+		return nil, nil, nil, fmt.Errorf("%w: Run 与 PendingAction 联合条件失效", service.ErrConflict)
+	}
+	return &action, &run, &session, nil
+}
+
+func (e *harnessCaseExecutor) ExecuteApprovedPlan(ctx context.Context, actionID int64, fencing int64) (modelgateway.ToolResult, error) {
+	if err := ctx.Err(); err != nil {
+		return modelgateway.ToolResult{}, err
+	}
+	e.planCalls.Add(1)
+	result := modelgateway.ToolResult{Content: `{"plan":"approved"}`}
+	err := e.db.Transaction(func(tx *gorm.DB) error {
+		action, _, _, err := e.lockExecutableAction(tx, actionID, fencing)
+		if err != nil {
+			return err
+		}
+		now := time.Now()
+		res := tx.Model(&store.PendingAction{}).Where("id = ? AND status = ?", action.ID, "approved").
+			Updates(map[string]any{"status": "executed", "completed_at": &now})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return service.ErrConflict
+		}
+		result.ToolCallID = action.ToolCallID
+		return nil
+	})
+	return result, err
+}
+
+func (e *harnessCaseExecutor) ExecuteApprovedCreate(ctx context.Context, actionID int64, fencing int64) (*store.TestCase, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	e.createCalls.Add(1)
+	if e.beforeCreate != nil {
+		e.beforeCreate()
+	}
+	var created *store.TestCase
+	err := e.db.Transaction(func(tx *gorm.DB) error {
+		action, run, session, err := e.lockExecutableAction(tx, actionID, fencing)
+		if err != nil {
+			return err
+		}
+		var args struct {
+			Title string `json:"title"`
+		}
+		if err := json.Unmarshal([]byte(action.ArgsJSON), &args); err != nil {
+			return err
+		}
+		source := "agent"
+		testCase := &store.TestCase{
+			ProjectID: session.ProjectID, ModuleID: e.moduleID, CaseNo: fmt.Sprintf("AGENT-%d", action.ID), Title: args.Title,
+			Priority: "P1", Version: 1, Source: &source, AgentSessionID: &session.ID,
+			AgentRunID: &run.ID, OriginPendingActionID: &action.ID, CreatedBy: run.CreatedBy,
+		}
+		if err := tx.Create(testCase).Error; err != nil {
+			return err
+		}
+		now := time.Now()
+		res := tx.Model(&store.PendingAction{}).Where("id = ? AND status = ?", action.ID, "approved").
+			Updates(map[string]any{"status": "executed", "completed_at": &now})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return service.ErrConflict
+		}
+		created = testCase
+		return nil
+	})
+	return created, err
+}
+
+type harnessFixture struct {
+	db        *gorm.DB
+	actor     *service.Identity
+	session   *store.AgentSession
+	version   *store.AgentVersion
+	events    *service.AgentEventService
+	runs      *service.AgentRunService
+	actions   *service.PendingActionService
+	executor  *harnessCaseExecutor
+	gateways  *harnessGatewayResolver
+	runner    *Runner
+	mock      *modelgateway.Mock
+	requestID atomic.Int64
+}
+
+func newHarnessFixture(t *testing.T, scripts []modelgateway.Script) *harnessFixture {
+	t.Helper()
+	db, err := store.Open(config.DatabaseConfig{Type: "sqlite", SQLitePath: filepath.Join(t.TempDir(), "harness.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	admin := &store.User{ID: 1, Username: "admin", DisplayName: "Admin", IsAdmin: true}
+	if err := db.Create(admin).Error; err != nil {
+		t.Fatal(err)
+	}
+	actor := &service.Identity{UserID: admin.ID, IsAdmin: true, Source: service.SourceWeb, SessionID: strings.Repeat("h", 64)}
+	if err := db.Create(&store.Session{ID: actor.SessionID, UserID: admin.ID, ExpiresAt: time.Now().Add(time.Hour)}).Error; err != nil {
+		t.Fatal(err)
+	}
+	project := &store.Project{ID: store.NewID(), Name: "Harness", Code: "HARNESS", CreatedBy: admin.ID}
+	if err := db.Create(project).Error; err != nil {
+		t.Fatal(err)
+	}
+	module := &store.Module{ProjectID: project.ID, Name: "Agent Cases", Path: "Agent Cases", CreatedBy: admin.ID}
+	if err := db.Create(module).Error; err != nil {
+		t.Fatal(err)
+	}
+	model := &store.AIModel{
+		DisplayName: "Mock", APIFormat: "mock", ModelID: "1000", BaseURL: "https://pinned.example.com",
+		Temperature: 0.25, VisionEnabled: true, Enabled: true,
+	}
+	if err := db.Create(model).Error; err != nil {
+		t.Fatal(err)
+	}
+	agent := &store.Agent{ProjectID: project.ID, Kind: "case_designer", Name: "Harness Agent", LatestVersion: 1, CreatedBy: admin.ID}
+	if err := db.Create(agent).Error; err != nil {
+		t.Fatal(err)
+	}
+	snapshot := `{"api_format":"mock","base_url":"https://pinned.example.com","display_name":"Mock","model_id":"1000","temperature":0.25,"vision_enabled":true}`
+	policies := map[string]service.ToolPolicy{
+		"read_prd": service.PolicyAllow, "figma_context": service.PolicyAllow,
+		"search_knowledge": service.PolicyAllow, "list_modules": service.PolicyAllow,
+		"list_cases": service.PolicyAllow, "get_case": service.PolicyAllow,
+		"propose_plan": service.PolicyAsk, "create_case": service.PolicyAsk,
+	}
+	policyJSON, err := json.Marshal(policies)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version := &store.AgentVersion{
+		AgentID: agent.ID, Version: 1, SystemPrompt: "pinned system prompt", ModelID: model.ID,
+		ModelSnapshot: string(snapshot), ToolPolicies: string(policyJSON), MaxSteps: 8,
+		MaxInputTokens: 10000, MaxOutputTokens: 10000, ApprovalTimeoutSeconds: 900, CreatedBy: admin.ID,
+	}
+	if err := db.Create(version).Error; err != nil {
+		t.Fatal(err)
+	}
+	session := &store.AgentSession{
+		ProjectID: project.ID, AgentID: agent.ID, AgentVersionID: version.ID,
+		EnvironmentSnapshot: "{}", InputJSON: `{"prd_source":"text","prd_content":"source PRD"}`,
+		ContextSnapshotJSON: "{}", Status: "idle", CreatedBy: admin.ID, ClientRequestID: "harness-session-0001",
+	}
+	if err := db.Create(session).Error; err != nil {
+		t.Fatal(err)
+	}
+	events := service.NewAgentEventService(db)
+	runs := service.NewAgentRunService(db, events)
+	actions := service.NewPendingActionService(db, events)
+	identities := service.NewIdentityResolver(db)
+	registry := newTestRegistry(t, identities)
+	mock := modelgateway.NewMock(scripts)
+	gateways := &harnessGatewayResolver{runtime: modelgateway.ResolvedRuntime{Gateway: mock}}
+	executor := &harnessCaseExecutor{db: db, events: events, moduleID: module.ID}
+	runner := &Runner{
+		db: db, gateways: gateways, identities: identities, tools: registry, actions: actions,
+		cases: executor, events: events, runs: runs, cancels: make(map[int64]context.CancelFunc),
+	}
+	return &harnessFixture{
+		db: db, actor: actor, session: session, version: version, events: events, runs: runs,
+		actions: actions, executor: executor, gateways: gateways, runner: runner, mock: mock,
+	}
+}
+
+func (f *harnessFixture) newRun(t *testing.T, input string, dryRun bool) *store.AgentRun {
+	t.Helper()
+	requestID := fmt.Sprintf("harness-run-%08d", f.requestID.Add(1))
+	run, err := f.runs.Create(f.actor, service.CreateAgentRunInput{
+		SessionID: f.session.ID, Input: input, DryRun: dryRun, ClientRequestID: requestID,
+	})
+	if err != nil {
+		t.Fatalf("创建 Run: %v", err)
+	}
+	return run
+}
+
+func (f *harnessFixture) seedExecutedPlan(t *testing.T, runID int64) *store.PendingAction {
+	t.Helper()
+	now := time.Now()
+	principal, err := service.PrincipalRefFromIdentity(f.actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	principalJSON, err := json.Marshal(principal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := json.RawMessage(`{"steps":[]}`)
+	canonical, digest, err := service.CanonicalArguments(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := json.Marshal(service.ApprovalSnapshot{
+		AgentVersionID: f.version.ID, ModelSnapshot: f.version.ModelSnapshot, ToolPolicies: f.version.ToolPolicies,
+		RequesterPrincipal: principal, ProjectID: f.session.ProjectID, ProviderToolCallID: "seeded-plan",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	decisionPrincipal := string(principalJSON)
+	action := &store.PendingAction{
+		RunID: runID, ToolCallID: "seeded-plan", Revision: 1, ToolName: "propose_plan",
+		ArgsJSON: string(canonical), ArgsSHA256: digest, Status: "executed",
+		RequestSnapshotJSON: string(snapshot), DecisionPrincipalJSON: &decisionPrincipal, DecidedBy: &f.actor.UserID,
+		CreatedAt: now.Add(-time.Second), DecidedAt: &now, CompletedAt: &now,
+	}
+	if err := f.db.Create(action).Error; err != nil {
+		t.Fatal(err)
+	}
+	return action
+}
+
+func (f *harnessFixture) restartedRunner() *Runner {
+	return &Runner{
+		db: f.db, gateways: f.gateways, identities: f.runner.identities, tools: f.runner.tools,
+		actions: f.actions, cases: f.executor, events: f.events, runs: f.runs, cancels: make(map[int64]context.CancelFunc),
+	}
+}
+
+func (f *harnessFixture) currentRun(t *testing.T, runID int64) store.AgentRun {
+	t.Helper()
+	var run store.AgentRun
+	if err := f.db.First(&run, runID).Error; err != nil {
+		t.Fatal(err)
+	}
+	return run
+}
+
+func (f *harnessFixture) pendingByCall(t *testing.T, runID int64, callID string) store.PendingAction {
+	t.Helper()
+	var action store.PendingAction
+	if err := f.db.Where("run_id = ? AND tool_call_id = ?", runID, callID).First(&action).Error; err != nil {
+		t.Fatal(err)
+	}
+	return action
+}
+
+func (f *harnessFixture) approve(t *testing.T, action *store.PendingAction) {
+	t.Helper()
+	if err := f.actions.Decide(f.actor, action.ID, service.DecisionInput{
+		Revision: action.Revision, ArgsSHA256: action.ArgsSHA256, Decision: "approved",
+	}); err != nil {
+		t.Fatalf("批准 action %d: %v", action.ID, err)
+	}
+}
+
+func (f *harnessFixture) reject(t *testing.T, action *store.PendingAction, reason string) {
+	t.Helper()
+	if err := f.actions.Decide(f.actor, action.ID, service.DecisionInput{
+		Revision: action.Revision, ArgsSHA256: action.ArgsSHA256, Decision: "rejected", Reason: reason,
+	}); err != nil {
+		t.Fatalf("拒绝 action %d: %v", action.ID, err)
+	}
+}
+
+func harnessTextScript(text string) modelgateway.Script {
+	return modelgateway.Script{Events: []modelgateway.StreamEvent{{Type: modelgateway.StreamTextDelta, Text: text}}}
+}
+
+func harnessToolScript(call modelgateway.ToolCall) modelgateway.Script {
+	return modelgateway.Script{Events: []modelgateway.StreamEvent{{Type: modelgateway.StreamToolCall, ToolCall: &call}}}
+}
+
+func harnessToolsScript(calls ...modelgateway.ToolCall) modelgateway.Script {
+	script := modelgateway.Script{}
+	for i := range calls {
+		call := calls[i]
+		script.Events = append(script.Events, modelgateway.StreamEvent{Type: modelgateway.StreamToolCall, ToolCall: &call})
+	}
+	return script
+}
+
+func harnessCountEvents(t *testing.T, db *gorm.DB, runID int64, eventType string) int64 {
+	t.Helper()
+	var count int64
+	if err := db.Model(&store.AgentEvent{}).Where("run_id = ? AND type = ?", runID, eventType).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	return count
+}
+
+func harnessCountCases(t *testing.T, db *gorm.DB) int64 {
+	t.Helper()
+	var count int64
+	if err := db.Model(&store.TestCase{}).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	return count
+}
+
+func harnessWaitRunStatus(t *testing.T, db *gorm.DB, runID int64, want string) {
+	t.Helper()
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		var status string
+		if err := db.Model(&store.AgentRun{}).Where("id = ?", runID).Pluck("status", &status).Error; err != nil {
+			t.Fatal(err)
+		}
+		if status == want {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var run store.AgentRun
+	if err := db.First(&run, runID).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Fatalf("等待 Run status=%q 超时，当前 %+v", want, run)
+}
+
+type harnessBlockingGateway struct {
+	started chan struct{}
+	done    chan struct{}
+	once    sync.Once
+}
+
+func newHarnessBlockingGateway() *harnessBlockingGateway {
+	return &harnessBlockingGateway{started: make(chan struct{}), done: make(chan struct{})}
+}
+
+func (g *harnessBlockingGateway) Stream(ctx context.Context, _ modelgateway.Request, emit func(modelgateway.StreamEvent) error) error {
+	g.once.Do(func() { close(g.started) })
+	if err := emit(modelgateway.StreamEvent{Type: modelgateway.StreamTextDelta, Text: "partial"}); err != nil {
+		return err
+	}
+	<-ctx.Done()
+	close(g.done)
+	return ctx.Err()
+}
+
+type harnessControlledGateway struct {
+	started chan struct{}
+	release chan struct{}
+	result  error
+	text    string
+}
+
+func newHarnessControlledGateway(text string) *harnessControlledGateway {
+	return &harnessControlledGateway{started: make(chan struct{}), release: make(chan struct{}), text: text}
+}
+
+func (g *harnessControlledGateway) Stream(ctx context.Context, _ modelgateway.Request, emit func(modelgateway.StreamEvent) error) error {
+	close(g.started)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-g.release:
+	}
+	if g.result != nil {
+		return g.result
+	}
+	return emit(modelgateway.StreamEvent{Type: modelgateway.StreamTextDelta, Text: g.text})
+}
+
+func (f *harnessFixture) requeueAndClaim(t *testing.T, runID int64, owner string) store.AgentRun {
+	t.Helper()
+	now := time.Now()
+	if err := f.db.Model(&store.AgentRun{}).Where("id = ?", runID).Update("lease_expires_at", now.Add(-time.Second)).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.runs.RequeueExpired(now); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := f.runs.ClaimWithCredential(f.session.ID, owner, now, time.Hour, "new-generation-credential")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return *claimed
+}
+
+func TestRunnerStaleGenerationCannotFinishNewClaim(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		result    error
+		cancelOld bool
+	}{
+		{name: "成功收尾"},
+		{name: "错误收尾", result: errors.New("old generation failure")},
+		{name: "取消收尾", cancelOld: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHarnessFixture(t, nil)
+			gateway := newHarnessControlledGateway("旧执行体输出")
+			gateway.result = tc.result
+			f.gateways.runtime.Gateway = gateway
+			run := f.newRun(t, "stale 收尾", false)
+			done := make(chan error, 1)
+			go func() { done <- f.runner.Run(context.Background(), run.ID) }()
+			select {
+			case <-gateway.started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("旧执行体未进入模型")
+			}
+			old := f.currentRun(t, run.ID)
+			current := f.requeueAndClaim(t, run.ID, "new-owner")
+			if current.FencingToken <= old.FencingToken {
+				t.Fatal("新 Claim 未提升 fencing")
+			}
+			if tc.cancelOld {
+				f.runner.mu.Lock()
+				cancel := f.runner.cancels[run.ID]
+				f.runner.mu.Unlock()
+				cancel()
+			} else {
+				close(gateway.release)
+			}
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("旧执行体未退出")
+			}
+			stored := f.currentRun(t, run.ID)
+			if stored.Status != "running" || stored.FencingToken != current.FencingToken || stored.LeaseOwner != "new-owner" {
+				t.Fatalf("旧执行体污染新代际: old fencing=%d current=%+v", old.FencingToken, stored)
+			}
+			for _, eventType := range []string{"run.succeeded", "run.failed", "run.cancelled"} {
+				if got := harnessCountEvents(t, f.db, run.ID, eventType); got != 0 {
+					t.Errorf("旧执行体写入 %s=%d", eventType, got)
+				}
+			}
+		})
+	}
+}
+
+func TestRunnerCloseLeavesRunRecoverable(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{harnessTextScript("Close 后恢复")})
+	blocking := newHarnessBlockingGateway()
+	f.gateways.runtime.Gateway = blocking
+	run := f.newRun(t, "普通 Close", false)
+	if err := f.runner.Start(run.ID); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-blocking.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("模型流未启动")
+	}
+	closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := f.runner.Close(closeCtx); err != nil {
+		t.Fatal(err)
+	}
+	stored := f.currentRun(t, run.ID)
+	if stored.CancelRequested || (stored.Status != "running" && stored.Status != "waiting_approval" && stored.Status != "queued") {
+		t.Fatalf("普通 Close 写成终态或取消: %+v", stored)
+	}
+	for _, eventType := range []string{"run.cancelled", "run.failed", "run.succeeded"} {
+		if got := harnessCountEvents(t, f.db, run.ID, eventType); got != 0 {
+			t.Errorf("普通 Close 写入 %s=%d", eventType, got)
+		}
+	}
+	f.gateways.runtime.Gateway = f.mock
+	restarted := f.restartedRunner()
+	if err := restarted.RecoverStartup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	harnessWaitRunStatus(t, f.db, run.ID, "succeeded")
+	if got := len(f.mock.Requests()); got != 1 {
+		t.Fatalf("Close 后恢复模型请求数=%d, want 1", got)
+	}
+}
+
+func TestRunnerRunWriteLockScopePostgresOrder(t *testing.T) {
+	capture := &harnessSQLCapture{}
+	db, err := gorm.Open(postgres.New(postgres.Config{
+		DSN: "host=localhost user=litmus dbname=litmus sslmode=disable", PreferSimpleProtocol: true,
+	}), &gorm.Config{DryRun: true, DisableAutomaticPing: true, Logger: capture})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = lockRunnerWriteScope(db, 101, 102)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statements := strings.Join(capture.statements, "\n")
+	sessionAt := strings.Index(statements, `FROM "agent_sessions"`)
+	runAt := strings.Index(statements, `FROM "agent_runs"`)
+	if sessionAt < 0 || runAt < 0 || !(sessionAt < runAt) {
+		t.Fatalf("锁顺序不是 Session→Run: session=%d run=%d\n%s", sessionAt, runAt, statements)
+	}
+	if !strings.Contains(statements[sessionAt:runAt], "FOR UPDATE") || !strings.Contains(statements[runAt:], "FOR UPDATE") {
+		t.Fatalf("Postgres 锁 SQL 缺少 FOR UPDATE:\n%s", statements)
+	}
+}
+
+func TestRunnerFinishRunLocksSessionBeforeRun(t *testing.T) {
+	f := newHarnessFixture(t, nil)
+	run := f.newRun(t, "finish 锁顺序", false)
+	claimed, err := f.runs.ClaimWithCredential(run.SessionID, "owner", time.Now(), time.Hour, "credential")
+	if err != nil {
+		t.Fatal(err)
+	}
+	capture := &harnessSQLCapture{}
+	runner := &Runner{
+		db:     f.db.Session(&gorm.Session{DryRun: true, Logger: capture}),
+		events: f.events,
+		runs:   f.runs,
+	}
+	_ = runner.finishRun(run.ID, claimed.FencingToken, claimed.LeaseOwner, "succeeded", "", "")
+	statements := strings.Join(capture.statements, "\n")
+	sessionAt := strings.Index(statements, "SELECT * FROM `agent_sessions`")
+	runAt := strings.Index(statements, "SELECT * FROM `agent_runs`")
+	if sessionAt < 0 || runAt < 0 || !(sessionAt < runAt) {
+		t.Fatalf("finishRun 锁顺序不是 Session→Run:\n%s", statements)
+	}
+}
+
+func TestRunnerOldOwnerAndFencingCannotAppendToolEvent(t *testing.T) {
+	f := newHarnessFixture(t, nil)
+	run := f.newRun(t, "旧事件写屏障", false)
+	claimed, err := f.runs.ClaimWithCredential(run.SessionID, "old-owner", time.Now(), time.Hour, "credential")
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := f.requeueAndClaim(t, run.ID, "new-owner")
+	state := loopState{runner: f.runner, run: claimed, session: f.session}
+	call := modelgateway.ToolCall{ID: "old-event", Name: "read_prd"}
+	result := modelgateway.ToolResult{ToolCallID: call.ID, Content: "old"}
+	before := harnessCountEvents(t, f.db, run.ID, "tool.completed")
+	if err := state.appendToolEvent("tool.completed", call, result); !errors.Is(err, service.ErrConflict) {
+		t.Fatalf("旧 owner+fencing 写事件 err=%v, want ErrConflict", err)
+	}
+	if got := harnessCountEvents(t, f.db, run.ID, "tool.completed"); got != before {
+		t.Fatalf("旧 owner 写入事件 before=%d after=%d", before, got)
+	}
+	stored := f.currentRun(t, run.ID)
+	if stored.Status != "running" || stored.LeaseOwner != "new-owner" || stored.FencingToken != current.FencingToken {
+		t.Fatalf("旧事件写入影响新 Run: %+v", stored)
+	}
+}
+
+type harnessIdentityResolver struct {
+	delegate IdentityResolver
+	started  chan struct{}
+	once     sync.Once
+}
+
+func (r *harnessIdentityResolver) Resolve(ctx context.Context, ref service.PrincipalRef) (*service.Identity, error) {
+	if r.started != nil {
+		r.once.Do(func() { close(r.started) })
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return r.delegate.Resolve(ctx, ref)
+}
+
+func TestRunnerClaimedResolveCancellationRemainsRecoverable(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		parentCancel bool
+	}{
+		{name: "Close"},
+		{name: "父取消", parentCancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHarnessFixture(t, []modelgateway.Script{harnessTextScript("Resolve 取消后恢复")})
+			blocking := &harnessIdentityResolver{delegate: f.runner.identities, started: make(chan struct{})}
+			f.runner.identities = blocking
+			run := f.newRun(t, tc.name, false)
+			parent, cancelParent := context.WithCancel(context.Background())
+			t.Cleanup(cancelParent)
+			done := make(chan error, 1)
+			if tc.parentCancel {
+				go func() { done <- f.runner.Run(parent, run.ID) }()
+			} else {
+				if err := f.runner.Start(run.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case <-blocking.started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("IdentityResolver 未进入阻塞")
+			}
+			claimed := f.currentRun(t, run.ID)
+			if claimed.Status != "running" || claimed.LeaseOwner == "" {
+				t.Fatalf("测试未在 Claim 后阻塞: %+v", claimed)
+			}
+			if tc.parentCancel {
+				cancelParent()
+				select {
+				case <-done:
+				case <-time.After(2 * time.Second):
+					t.Fatal("父取消后 Runner 未退出")
+				}
+			} else {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				if err := f.runner.Close(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stored := f.currentRun(t, run.ID)
+			if stored.CancelRequested || stored.Status != "running" {
+				t.Fatalf("内部 Resolve 取消写成终态: %+v", stored)
+			}
+			for _, eventType := range []string{"run.failed", "run.cancelled", "run.succeeded"} {
+				if got := harnessCountEvents(t, f.db, run.ID, eventType); got != 0 {
+					t.Errorf("内部 Resolve 取消写入 %s=%d", eventType, got)
+				}
+			}
+			blocking.started = nil
+			restarted := f.restartedRunner()
+			if err := restarted.RecoverStartup(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			harnessWaitRunStatus(t, f.db, run.ID, "succeeded")
+			if got := len(f.mock.Requests()); got != 1 {
+				t.Fatalf("Resolve 取消恢复模型请求数=%d", got)
+			}
+		})
+	}
+}
+
+func TestRunnerIdentityResolverBusinessErrorFailsRun(t *testing.T) {
+	f := newHarnessFixture(t, nil)
+	run := f.newRun(t, "Resolver 业务错误", false)
+	if err := f.db.Where("id = ?", f.actor.SessionID).Delete(&store.Session{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.runner.Run(context.Background(), run.ID); err == nil {
+		t.Fatal("Resolver 业务错误被吞掉")
+	}
+	stored := f.currentRun(t, run.ID)
+	if stored.Status != "failed" || stored.ErrorCode != "identity_unavailable" {
+		t.Fatalf("Resolver 业务错误未 failed: %+v", stored)
+	}
+	if got := harnessCountEvents(t, f.db, run.ID, "run.failed"); got != 1 {
+		t.Fatalf("run.failed=%d, want 1", got)
+	}
+}
+
+func TestRunnerMapsProductionModelSnapshot(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{harnessTextScript("生产快照")})
+	run := f.newRun(t, "生产快照", false)
+	if run.ModelRuntimeSnapshot != f.version.ModelSnapshot {
+		t.Fatalf("Run 未使用生产版本快照: %q", run.ModelRuntimeSnapshot)
+	}
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.gateways.calls(); got != 1 {
+		t.Fatalf("ResolvePinned 次数=%d, want 1", got)
+	}
+	snapshot := f.gateways.snapshots[0]
+	if snapshot.ModelID != f.version.ModelID || snapshot.Model != "1000" ||
+		snapshot.APIFormat != "mock" || snapshot.BaseURL != "https://pinned.example.com" || snapshot.Temperature != 0.25 {
+		t.Fatalf("生产快照映射错误: %+v, 内部 model ID=%d", snapshot, f.version.ModelID)
+	}
+	requests := f.mock.Requests()
+	if len(requests) != 1 || requests[0].Model != "1000" {
+		t.Fatalf("模型请求未使用外部模型名: %+v", requests)
+	}
+}
+
+func TestRunnerResolvePinnedFailureDoesNotClaim(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{harnessTextScript("不应启动")})
+	f.gateways.resolveErr = errors.New("resolver unavailable")
+	run := f.newRun(t, "Resolver 失败", false)
+	if err := f.runner.Run(context.Background(), run.ID); err == nil {
+		t.Fatal("ResolvePinned 错误被吞掉")
+	}
+	stored := f.currentRun(t, run.ID)
+	if stored.Status != "queued" || stored.LeaseOwner != "" || stored.CredentialSHA256 != "" {
+		t.Fatalf("Resolver 失败后 Run 被 Claim: %+v", stored)
+	}
+	if got := harnessCountEvents(t, f.db, run.ID, "run.started"); got != 0 {
+		t.Fatalf("Resolver 失败后 run.started=%d, want 0", got)
+	}
+	if got := len(f.mock.Requests()); got != 0 {
+		t.Fatalf("Resolver 失败后模型请求数=%d", got)
+	}
+}
+
+func TestRunnerCancelsBlockedStreamAndSingleflight(t *testing.T) {
+	f := newHarnessFixture(t, nil)
+	blocking := newHarnessBlockingGateway()
+	f.gateways.runtime.Gateway = blocking
+	run := f.newRun(t, "阻塞流", false)
+	if err := f.runner.Start(run.ID); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-blocking.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("模型流未启动")
+	}
+	if err := f.runner.Start(run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.gateways.calls(); got != 1 {
+		t.Fatalf("singleflight gateway 解析次数=%d, want 1", got)
+	}
+	if err := f.runs.Cancel(f.actor, run.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	f.runner.mu.Lock()
+	cancel := f.runner.cancels[run.ID]
+	f.runner.mu.Unlock()
+	if cancel == nil {
+		t.Fatal("活跃 Run 未注册 cancel")
+	}
+	cancel()
+	harnessWaitRunStatus(t, f.db, run.ID, "cancelled")
+	select {
+	case <-blocking.done:
+	case <-time.After(time.Second):
+		t.Fatal("阻塞 Gateway 未收到取消")
+	}
+	if got := harnessCountEvents(t, f.db, run.ID, "assistant.delta"); got != 0 {
+		t.Fatalf("assistant delta 持久化了 %d 条", got)
+	}
+	ctx, cancelClose := context.WithTimeout(context.Background(), time.Second)
+	defer cancelClose()
+	if err := f.runner.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestRunnerCloseStopsDispatcherAndWaits(t *testing.T) {
+	f := newHarnessFixture(t, nil)
+	blocking := newHarnessBlockingGateway()
+	f.gateways.runtime.Gateway = blocking
+	run := f.newRun(t, "关闭 Runner", false)
+	f.runner.StartDispatcher(context.Background())
+	if err := f.runner.Start(run.ID); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-blocking.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("模型流未启动")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := f.runner.Close(ctx); err != nil {
+		t.Fatalf("Close 未等待活跃 Run 退出: %v", err)
+	}
+	select {
+	case <-blocking.done:
+	default:
+		t.Fatal("Close 返回时 Gateway 仍未退出")
+	}
+}
+
+func TestRunnerRecoverStartupRequeuesUnexpiredRunning(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{harnessTextScript("启动恢复")})
+	run := f.newRun(t, "旧进程仍持有租约", false)
+	claimed, err := f.runs.Claim(run.SessionID, "old-owner", time.Now(), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted := f.restartedRunner()
+	if err := restarted.RecoverStartup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	harnessWaitRunStatus(t, f.db, run.ID, "succeeded")
+	stored := f.currentRun(t, run.ID)
+	if stored.FencingToken <= claimed.FencingToken {
+		t.Fatalf("启动恢复未提升 fencing: before=%d after=%d", claimed.FencingToken, stored.FencingToken)
+	}
+	if got := harnessCountEvents(t, f.db, run.ID, "run.requeued"); got != 1 {
+		t.Fatalf("run.requeued=%d, want 1", got)
+	}
+	if got := len(f.mock.Requests()); got != 1 {
+		t.Fatalf("恢复后的模型请求数=%d, want 1", got)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := restarted.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRunnerRecoverStartupPrioritizesApprovedBeforeModel(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{
+		harnessToolScript(modelgateway.ToolCall{ID: "startup-approved", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`)}),
+		harnessTextScript("approved 优先恢复"),
+	})
+	run := f.newRun(t, "approved 启动恢复", false)
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	action := f.pendingByCall(t, run.ID, "startup-approved")
+	f.approve(t, &action)
+	if got := f.currentRun(t, run.ID).Status; got != "running" {
+		t.Fatalf("批准后 Run status=%q", got)
+	}
+	restarted := f.restartedRunner()
+	if err := restarted.RecoverStartup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.executor.planCalls.Load(); got != 1 {
+		t.Fatalf("approved 未优先执行，planCalls=%d", got)
+	}
+	if got := f.pendingByCall(t, run.ID, "startup-approved").Status; got != "executed" {
+		t.Fatalf("approved action status=%q", got)
+	}
+	requests := f.mock.Requests()
+	if len(requests) != 2 || !harnessRequestHasToolResult(requests[1], "startup-approved", "approved") {
+		t.Fatalf("启动恢复未先持久化工具结果: %+v", requests)
+	}
+	if got := f.currentRun(t, run.ID).Status; got != "succeeded" {
+		t.Fatalf("恢复后 Run status=%q", got)
+	}
+}
+
+func TestRunnerRecoverStartupKeepsWaitingWithoutModel(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{
+		harnessToolScript(modelgateway.ToolCall{ID: "startup-waiting", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`)}),
+		harnessTextScript("waiting 恢复完成"),
+	})
+	run := f.newRun(t, "waiting 启动恢复", false)
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	action := f.pendingByCall(t, run.ID, "startup-waiting")
+	restarted := f.restartedRunner()
+	if err := restarted.RecoverStartup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	stored := f.currentRun(t, run.ID)
+	if stored.Status != "waiting_approval" || stored.LeaseOwner != restarted.ownerID() ||
+		stored.LeaseExpiresAt == nil || !stored.LeaseExpiresAt.Equal(*action.ExpiresAt) {
+		t.Fatalf("waiting 启动恢复状态或租约异常: %+v, action expires=%v", stored, action.ExpiresAt)
+	}
+	if got := len(f.mock.Requests()); got != 1 {
+		t.Fatalf("waiting 无工具结果却调用模型，请求数=%d", got)
+	}
+	f.approve(t, &action)
+	if err := restarted.ResumeDecided(action.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.currentRun(t, run.ID).Status; got != "succeeded" {
+		t.Fatalf("恢复批准后 Run status=%q", got)
+	}
+}
+
+func TestRunnerWaitingApprovalOutlivesInitialLeaseWithoutModel(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{
+		harnessToolScript(modelgateway.ToolCall{ID: "long-waiting", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`)}),
+		harnessTextScript("长时间等待后完成"),
+	})
+	run := f.newRun(t, "等待超过初始租约", false)
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	action := f.pendingByCall(t, run.ID, "long-waiting")
+	initialLeaseDeadline := time.Now().Add(runnerLeaseTTL)
+	time.Sleep(time.Until(initialLeaseDeadline.Add(50 * time.Millisecond)))
+	if got := len(f.mock.Requests()); got != 1 {
+		t.Fatalf("等待期间额外模型请求数=%d, want 1", got)
+	}
+	f.approve(t, &action)
+	stored := f.currentRun(t, run.ID)
+	if stored.Status != "running" || stored.LeaseExpiresAt == nil || !stored.LeaseExpiresAt.Equal(*action.ExpiresAt) {
+		t.Fatalf("长时间等待后的审批租约异常: %+v", stored)
+	}
+	if err := f.runner.ResumeDecided(action.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.currentRun(t, run.ID).Status; got != "succeeded" {
+		t.Fatalf("长时间等待恢复后 Run status=%q", got)
+	}
+}
+
+func TestRunnerApprovalExpiryAndTerminalActionNotRecovered(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{harnessToolScript(modelgateway.ToolCall{
+		ID: "plan-expire", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`),
+	})})
+	run := f.newRun(t, "审批到期", false)
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	action := f.pendingByCall(t, run.ID, "plan-expire")
+	expiredAt := time.Now().Add(-time.Second)
+	if err := f.db.Model(&store.PendingAction{}).Where("id = ?", action.ID).Update("expires_at", &expiredAt).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.runner.RecoverStartup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	stored := f.currentRun(t, run.ID)
+	if stored.Status != "failed" || stored.ErrorCode != "approval_timeout" {
+		t.Fatalf("到期 Run=%+v", stored)
+	}
+	if got := f.pendingByCall(t, run.ID, "plan-expire").Status; got != "expired" {
+		t.Fatalf("到期 action status=%q", got)
+	}
+	if err := f.runner.ResumeDecided(action.ID); err != nil {
+		t.Fatal(err)
+	}
+	if f.executor.planCalls.Load() != 0 || harnessCountCases(t, f.db) != 0 {
+		t.Fatal("终态 Run 的 action 被恢复执行")
+	}
+}
+
+func TestRunnerApprovedCreateCannotEscapeRunActionJointGate(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		wantCreated int64
+		disrupt     func(*testing.T, *harnessFixture, *store.AgentRun, *store.PendingAction)
+	}{
+		{name: "取消", disrupt: func(t *testing.T, f *harnessFixture, run *store.AgentRun, action *store.PendingAction) {
+			if err := f.runs.Cancel(f.actor, run.SessionID); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.runner.RecoverStartup(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "审批超时", disrupt: func(t *testing.T, f *harnessFixture, run *store.AgentRun, action *store.PendingAction) {
+			current := f.currentRun(t, run.ID)
+			snapshot := service.ApprovalSnapshot{
+				AgentVersionID: f.version.ID, ModelSnapshot: f.version.ModelSnapshot, ToolPolicies: f.version.ToolPolicies,
+				RequesterPrincipal: service.PrincipalRef{UserID: f.actor.UserID, Source: service.SourceWeb, SessionID: f.actor.SessionID},
+				ProjectID:          f.session.ProjectID,
+			}
+			pending, err := f.actions.Request(f.actor, current, modelgateway.ToolCall{
+				ID: "timeout-pending", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`),
+			}, snapshot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			expiredAt := time.Now().Add(-time.Second)
+			if err := f.db.Model(&store.PendingAction{}).Where("id = ?", pending.ID).Update("expires_at", &expiredAt).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := f.runner.RecoverStartup(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "追问", disrupt: func(t *testing.T, f *harnessFixture, run *store.AgentRun, action *store.PendingAction) {
+			if _, err := f.runs.Create(f.actor, service.CreateAgentRunInput{
+				SessionID: run.SessionID, Input: "追问替代审批", ClientRequestID: "harness-revision-0001", RevisionOfActionID: &action.ID,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "崩溃恢复", wantCreated: 1, disrupt: func(t *testing.T, f *harnessFixture, run *store.AgentRun, action *store.PendingAction) {
+			expiredAt := time.Now().Add(-time.Second)
+			if err := f.db.Model(&store.AgentRun{}).Where("id = ?", run.ID).Update("lease_expires_at", &expiredAt).Error; err != nil {
+				t.Fatal(err)
+			}
+			restarted := &Runner{
+				db: f.db, gateways: f.gateways, identities: f.runner.identities, tools: f.runner.tools,
+				actions: f.actions, cases: f.executor, events: f.events, runs: f.runs, cancels: make(map[int64]context.CancelFunc),
+			}
+			if err := restarted.RecoverStartup(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if err := restarted.Close(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "终态 Run", disrupt: func(t *testing.T, f *harnessFixture, run *store.AgentRun, action *store.PendingAction) {
+			if err := f.db.Model(&store.AgentRun{}).Where("id = ?", run.ID).Updates(map[string]any{"status": "failed", "error_code": "test_terminal"}).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := f.runner.RecoverStartup(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHarnessFixture(t, []modelgateway.Script{
+				harnessToolScript(modelgateway.ToolCall{ID: "approved-create", Name: "create_case", Arguments: json.RawMessage(`{"title":"禁止逃逸","project_id":"1"}`)}),
+				harnessTextScript("恢复后不应执行旧审批"),
+			})
+			run := f.newRun(t, "审批后异常", false)
+			f.seedExecutedPlan(t, run.ID)
+			if err := f.runner.Run(context.Background(), run.ID); err != nil {
+				t.Fatal(err)
+			}
+			action := f.pendingByCall(t, run.ID, "approved-create")
+			f.approve(t, &action)
+			tc.disrupt(t, f, run, &action)
+			if err := f.runner.ResumeDecided(action.ID); err != nil && !errors.Is(err, service.ErrConflict) {
+				t.Fatalf("ResumeDecided: %v", err)
+			}
+			if got := harnessCountCases(t, f.db); got != tc.wantCreated {
+				t.Fatalf("%s 后用例数=%d, want %d", tc.name, got, tc.wantCreated)
+			}
+			if f.executor.createCalls.Load() != int32(tc.wantCreated) {
+				t.Fatalf("%s 后 ExecuteApprovedCreate 调用次数=%d, want %d", tc.name, f.executor.createCalls.Load(), tc.wantCreated)
+			}
+		})
+	}
+}
+
+func TestRunnerApprovedCreateErrorIsNotRetriedAndWritesNoModule(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{
+		harnessToolScript(modelgateway.ToolCall{ID: "create-fk-error", Name: "create_case", Arguments: json.RawMessage(`{"title":"FK error","project_id":"1"}`)}),
+		harnessTextScript("不应到达"),
+	})
+	run := f.newRun(t, "创建错误", false)
+	f.seedExecutedPlan(t, run.ID)
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	action := f.pendingByCall(t, run.ID, "create-fk-error")
+	f.approve(t, &action)
+	f.executor.moduleID = store.NewID()
+	var modulesBefore int64
+	if err := f.db.Model(&store.Module{}).Count(&modulesBefore).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.runner.ResumeDecided(action.ID); err == nil {
+		t.Fatal("非法 module FK 错误被吞掉")
+	}
+	if got := f.executor.createCalls.Load(); got != 1 {
+		t.Fatalf("ExecuteApprovedCreate 调用次数=%d, want 1", got)
+	}
+	var modulesAfter int64
+	if err := f.db.Model(&store.Module{}).Count(&modulesAfter).Error; err != nil {
+		t.Fatal(err)
+	}
+	if modulesAfter != modulesBefore || harnessCountCases(t, f.db) != 0 {
+		t.Fatalf("失败路径额外写入: modules before=%d after=%d cases=%d", modulesBefore, modulesAfter, harnessCountCases(t, f.db))
+	}
+	if got := harnessCountEvents(t, f.db, run.ID, "tool.completed"); got != 0 {
+		t.Fatalf("失败路径写入 tool.completed=%d", got)
+	}
+}
+
+func TestRunnerStaleJointCheckHasZeroBusinessWrites(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{harnessToolScript(modelgateway.ToolCall{
+		ID: "stale-create", Name: "create_case", Arguments: json.RawMessage(`{"title":"stale","project_id":"1"}`),
+	})})
+	run := f.newRun(t, "联合门禁", false)
+	f.seedExecutedPlan(t, run.ID)
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	action := f.pendingByCall(t, run.ID, "stale-create")
+	f.approve(t, &action)
+	f.executor.beforeCreate = func() {
+		_ = f.db.Model(&store.AgentRun{}).Where("id = ?", run.ID).Update("cancel_requested", true).Error
+	}
+	_ = f.runner.ResumeDecided(action.ID)
+	if got := harnessCountCases(t, f.db); got != 0 {
+		t.Fatalf("联合条件失败写入 test_cases=%d", got)
+	}
+	if got := f.pendingByCall(t, run.ID, "stale-create").Status; got != "approved" {
+		t.Fatalf("联合条件失败改写 action status=%q", got)
+	}
+	if got := harnessCountEvents(t, f.db, run.ID, "tool.completed"); got != 0 {
+		t.Fatalf("联合条件失败写入 tool.completed=%d", got)
+	}
+}

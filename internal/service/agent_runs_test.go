@@ -373,6 +373,35 @@ func TestAgentRunRejectsIllegalStateTransitions(t *testing.T) {
 	}
 }
 
+func TestAgentRunClaimWithCredentialPersistsSHAAndSingleStartedEvent(t *testing.T) {
+	svc, run := newQueuedRun(t)
+	now := time.Now()
+	claimed, err := svc.ClaimWithCredential(run.SessionID, "owner-a", now, time.Minute, "current-credential-sha256")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed.CredentialSHA256 != "current-credential-sha256" {
+		t.Fatalf("Claim 返回值缺少 credential SHA: %+v", claimed)
+	}
+	stored := readAgentRunRow(t, svc.db, run.ID)
+	if stored.Status != "running" || stored.CredentialSHA256 != "current-credential-sha256" {
+		t.Fatalf("ClaimWithCredential 持久化异常: %+v", stored)
+	}
+	events := agentRunEvents(t, svc.db, run.SessionID)
+	var started []store.AgentEvent
+	for _, event := range events {
+		if event.Type == "run.started" {
+			started = append(started, event)
+		}
+		if strings.Contains(event.PayloadJSON, stored.CredentialSHA256) {
+			t.Fatalf("事件泄露 credential SHA: %s %s", event.Type, event.PayloadJSON)
+		}
+	}
+	if len(started) != 1 {
+		t.Fatalf("run.started=%d, want 1", len(started))
+	}
+}
+
 func TestAgentRunConcurrentClaimHasSingleWinner(t *testing.T) {
 	svc, run := newQueuedRun(t)
 	const contenders = 8
@@ -435,6 +464,98 @@ func TestAgentRunLeaseRecoveryAndUnexpiredProtection(t *testing.T) {
 	}
 	if err := svc.Heartbeat(run.ID, "owner-a", claimed.FencingToken, now.Add(3*time.Minute)); !errors.Is(err, ErrConflict) {
 		t.Fatalf("旧 fencing heartbeat err=%v, want ErrConflict", err)
+	}
+}
+
+func TestAgentRunRequeueForRecoveryRequeuesOnlyRunning(t *testing.T) {
+	t.Run("running 未到期也恢复", func(t *testing.T) {
+		svc, run := newQueuedRun(t)
+		now := time.Now()
+		claimed, err := svc.Claim(run.SessionID, "old-owner", now, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids, err := svc.RequeueForRecovery("new-owner", now.Add(time.Second), 30*time.Second)
+		if err != nil || len(ids) != 1 || ids[0] != run.ID {
+			t.Fatalf("startup recovery ids=%v err=%v", ids, err)
+		}
+		stored := readAgentRunRow(t, svc.db, run.ID)
+		if stored.Status != "queued" || stored.FencingToken != claimed.FencingToken+1 || stored.LeaseOwner != "" || stored.LeaseExpiresAt != nil {
+			t.Fatalf("running 恢复字段异常: %+v", stored)
+		}
+		if got := countRunEvents(t, svc.db, run.ID, "run.requeued"); got != 1 {
+			t.Fatalf("run.requeued=%d, want 1", got)
+		}
+	})
+	for _, status := range []string{"waiting_approval", "cancelling", "succeeded"} {
+		t.Run(status+" 不重跑", func(t *testing.T) {
+			svc, run := newQueuedRun(t)
+			now := time.Now()
+			claimed, err := svc.Claim(run.SessionID, "old-owner", now, time.Hour)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if status == "cancelling" {
+				if err := svc.Cancel(agentRunActor(), run.SessionID); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				updates := map[string]any{"status": status}
+				if status == "succeeded" {
+					updates["completed_at"] = now
+				}
+				if err := svc.db.Model(&store.AgentRun{}).Where("id = ?", run.ID).Updates(updates).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			ids, err := svc.RequeueForRecovery("new-owner", now.Add(time.Second), 30*time.Second)
+			if err != nil || len(ids) != 0 {
+				t.Fatalf("%s startup recovery ids=%v err=%v", status, ids, err)
+			}
+			stored := readAgentRunRow(t, svc.db, run.ID)
+			if stored.Status != status || stored.FencingToken != claimed.FencingToken {
+				t.Fatalf("%s 被改写: %+v", status, stored)
+			}
+			if got := countRunEvents(t, svc.db, run.ID, "run.requeued"); got != 0 {
+				t.Fatalf("%s run.requeued=%d, want 0", status, got)
+			}
+		})
+	}
+}
+
+func TestAgentRunRequeueForRecoveryAdoptsWaitingApprovalLease(t *testing.T) {
+	svc, run := newQueuedRun(t)
+	now := time.Now()
+	claimed, err := svc.Claim(run.SessionID, "old-owner", now, 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.db.Model(&store.AgentRun{}).Where("id = ?", run.ID).Update("status", "waiting_approval").Error; err != nil {
+		t.Fatal(err)
+	}
+	earliest := now.Add(10 * time.Minute)
+	for i, expiresAt := range []time.Time{now.Add(15 * time.Minute), earliest} {
+		action := store.PendingAction{
+			RunID: run.ID, ToolCallID: fmt.Sprintf("waiting-%d", i), Revision: 1, ToolName: "propose_plan",
+			ArgsJSON: `{"steps":[]}`, ArgsSHA256: fmt.Sprintf("waiting-sha-%d", i), Status: "pending",
+			RequestSnapshotJSON: "{}", CreatedAt: now, ExpiresAt: &expiresAt,
+		}
+		if err := svc.db.Create(&action).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	recoveryTime := now.Add(time.Second)
+	ids, err := svc.RequeueForRecovery("new-owner", recoveryTime, 30*time.Second)
+	if err != nil || len(ids) != 0 {
+		t.Fatalf("waiting 被 requeue: ids=%v err=%v", ids, err)
+	}
+	stored := readAgentRunRow(t, svc.db, run.ID)
+	if stored.Status != "waiting_approval" || stored.FencingToken != claimed.FencingToken || stored.LeaseOwner != "new-owner" ||
+		stored.LeaseExpiresAt == nil || !stored.LeaseExpiresAt.Equal(earliest) || stored.HeartbeatAt == nil || !stored.HeartbeatAt.Equal(recoveryTime) {
+		t.Fatalf("waiting 恢复租约异常: %+v, earliest=%v", stored, earliest)
+	}
+	if got := countRunEvents(t, svc.db, run.ID, "run.requeued"); got != 0 {
+		t.Fatalf("waiting run.requeued=%d, want 0", got)
 	}
 }
 
