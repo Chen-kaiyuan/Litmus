@@ -665,8 +665,11 @@ func TestRunnerFinishRunLocksSessionBeforeRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	capture := &harnessSQLCapture{}
-	runner := *f.runner
-	runner.db = f.db.Session(&gorm.Session{DryRun: true, Logger: capture})
+	runner := &Runner{
+		db:     f.db.Session(&gorm.Session{DryRun: true, Logger: capture}),
+		events: f.events,
+		runs:   f.runs,
+	}
 	_ = runner.finishRun(run.ID, claimed.FencingToken, claimed.LeaseOwner, "succeeded", "", "")
 	statements := strings.Join(capture.statements, "\n")
 	sessionAt := strings.Index(statements, "SELECT * FROM `agent_sessions`")
@@ -729,6 +732,7 @@ func TestRunnerClaimedResolveCancellationRemainsRecoverable(t *testing.T) {
 			f.runner.identities = blocking
 			run := f.newRun(t, tc.name, false)
 			parent, cancelParent := context.WithCancel(context.Background())
+			t.Cleanup(cancelParent)
 			done := make(chan error, 1)
 			if tc.parentCancel {
 				go func() { done <- f.runner.Run(parent, run.ID) }()
