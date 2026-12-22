@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -172,6 +173,11 @@ func (s *AgentEventService) Append(tx *gorm.DB, in AppendEventInput) (*store.Age
 
 // Replay 重新鉴权后只从服务数据库连接读取已提交事件，不使用任何未提交事务句柄。
 func (s *AgentEventService) Replay(actor *Identity, sessionID, afterSeq int64, limit int) ([]store.AgentEvent, error) {
+	return s.ReplayContext(context.Background(), actor, sessionID, afterSeq, limit)
+}
+
+// ReplayContext 与 Replay 相同，并在请求取消时中断数据库读取。
+func (s *AgentEventService) ReplayContext(ctx context.Context, actor *Identity, sessionID, afterSeq int64, limit int) ([]store.AgentEvent, error) {
 	if sessionID <= 0 || afterSeq < 0 || limit < 0 {
 		return nil, fmt.Errorf("%w: session_id、after_seq 或 limit 非法", ErrInvalidArgument)
 	}
@@ -181,19 +187,20 @@ func (s *AgentEventService) Replay(actor *Identity, sessionID, afterSeq int64, l
 	if limit > 500 {
 		limit = 500
 	}
+	db := s.db.WithContext(ctx)
 	var session store.AgentSession
-	err := s.db.Select("id", "project_id").Where("id = ?", sessionID).Take(&session).Error
+	err := db.Select("id", "project_id").Where("id = ?", sessionID).Take(&session).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, fmt.Errorf("查询 Replay Agent Session: %w", err)
 	}
-	if err := authorizeProjectResource(s.db, actor, session.ProjectID, ResCases, ScopeRead); err != nil {
+	if err := authorizeProjectResource(db, actor, session.ProjectID, ResCases, ScopeRead); err != nil {
 		return nil, err
 	}
 	events := make([]store.AgentEvent, 0)
-	if err := s.db.Where("session_id = ? AND seq > ?", sessionID, afterSeq).
+	if err := db.Where("session_id = ? AND seq > ?", sessionID, afterSeq).
 		Order("seq ASC").Limit(limit).Find(&events).Error; err != nil {
 		return nil, fmt.Errorf("重放 Agent Event: %w", err)
 	}

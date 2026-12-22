@@ -17,6 +17,7 @@ type Server struct {
 	Cases        *service.CaseService
 	Plans        *service.PlanService
 	Generations  *service.GenerationService
+	AgentEvents  *service.AgentEventService
 	Attachments  *service.AttachmentService
 	DefectDrafts *service.DefectDraftService
 	Defects      *service.DefectService
