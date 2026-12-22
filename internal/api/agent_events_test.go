@@ -1,0 +1,423 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+
+	"github.com/Chen-kaiyuan/Litmus/internal/middleware"
+	"github.com/Chen-kaiyuan/Litmus/internal/service"
+	"github.com/Chen-kaiyuan/Litmus/internal/store"
+)
+
+type agentEventAPIFixture struct {
+	engine  *gin.Engine
+	db      *gorm.DB
+	auth    *service.AuthService
+	events  *service.AgentEventService
+	admin   *http.Cookie
+	adminID int64
+	session *store.AgentSession
+}
+
+func newAgentEventEngine(auth *service.AuthService, events *service.AgentEventService) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	RegisterHandlersWithOptions(engine, &Server{Auth: auth, AgentEvents: events}, GinServerOptions{
+		Middlewares: []MiddlewareFunc{MiddlewareFunc(middleware.Auth(auth))},
+	})
+	return engine
+}
+
+func newAgentEventAPIFixture(t *testing.T) *agentEventAPIFixture {
+	t.Helper()
+	db := openTestDB(t)
+	auth := service.New(db)
+	events := service.NewAgentEventService(db)
+	engine := newAgentEventEngine(auth, events)
+	admin := loginAdmin(t, engine)
+	adminID := adminUserID(t, db)
+
+	project := &store.Project{ID: store.NewID(), Name: "Agent Event 项目", Code: "AE", CreatedBy: adminID}
+	if err := db.Create(project).Error; err != nil {
+		t.Fatal(err)
+	}
+	model := &store.AIModel{
+		ID: store.NewID(), APIFormat: "openai-responses", ModelID: "event-model",
+		DisplayName: "Event Model", BaseURL: "https://model.example.com", Enabled: true,
+	}
+	if err := db.Create(model).Error; err != nil {
+		t.Fatal(err)
+	}
+	agent := &store.Agent{ID: store.NewID(), ProjectID: project.ID, Kind: "case_designer", Name: "Event Agent", LatestVersion: 1, CreatedBy: adminID}
+	if err := db.Create(agent).Error; err != nil {
+		t.Fatal(err)
+	}
+	version := &store.AgentVersion{
+		ID: store.NewID(), AgentID: agent.ID, Version: 1, SystemPrompt: "test", ModelID: model.ID,
+		ModelSnapshot: "{}", ToolPolicies: "{}", MaxSteps: 10, MaxInputTokens: 1000, MaxOutputTokens: 1000,
+		ApprovalTimeoutSeconds: 900, CreatedBy: adminID,
+	}
+	if err := db.Create(version).Error; err != nil {
+		t.Fatal(err)
+	}
+	session := &store.AgentSession{
+		ID: store.NewID(), ProjectID: project.ID, AgentID: agent.ID, AgentVersionID: version.ID,
+		InputJSON: "{}", ContextSnapshotJSON: "{}", Status: "idle", ClientRequestID: "event-api-session", CreatedBy: adminID,
+	}
+	if err := db.Create(session).Error; err != nil {
+		t.Fatal(err)
+	}
+	return &agentEventAPIFixture{engine: engine, db: db, auth: auth, events: events, admin: admin, adminID: adminID, session: session}
+}
+
+func (f *agentEventAPIFixture) path(suffix string) string {
+	return fmt.Sprintf("/api/v1/agent-sessions/%s%s", store.ID(f.session.ID).String(), suffix)
+}
+
+func (f *agentEventAPIFixture) appendEvent(t *testing.T, eventType string, payload any, publish bool) *store.AgentEvent {
+	t.Helper()
+	var event *store.AgentEvent
+	if err := f.db.Transaction(func(tx *gorm.DB) error {
+		var err error
+		event, err = f.events.Append(tx, service.AppendEventInput{SessionID: f.session.ID, Type: eventType, Payload: payload})
+		return err
+	}); err != nil {
+		t.Fatalf("提交事件失败: %v", err)
+	}
+	if publish {
+		f.events.PublishCommitted(event)
+	}
+	return event
+}
+
+type lockedAgentEventRecorder struct {
+	mu       sync.Mutex
+	recorder *httptest.ResponseRecorder
+}
+
+func newLockedAgentEventRecorder() *lockedAgentEventRecorder {
+	return &lockedAgentEventRecorder{recorder: httptest.NewRecorder()}
+}
+
+func (w *lockedAgentEventRecorder) Header() http.Header {
+	return w.recorder.Header()
+}
+
+func (w *lockedAgentEventRecorder) WriteHeader(code int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.recorder.WriteHeader(code)
+}
+
+func (w *lockedAgentEventRecorder) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.recorder.Write(p)
+}
+
+func (w *lockedAgentEventRecorder) Flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.recorder.Flush()
+}
+
+func (w *lockedAgentEventRecorder) snapshot() (int, http.Header, string, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.recorder.Code, w.recorder.Header().Clone(), w.recorder.Body.String(), w.recorder.Flushed
+}
+
+type runningAgentEventStream struct {
+	recorder *lockedAgentEventRecorder
+	cancel   context.CancelFunc
+	done     chan struct{}
+}
+
+func startAgentEventStream(t *testing.T, engine *gin.Engine, path string, headers map[string]string) *runningAgentEventStream {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodGet, path, nil).WithContext(ctx)
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	recorder := newLockedAgentEventRecorder()
+	done := make(chan struct{})
+	stream := &runningAgentEventStream{recorder: recorder, cancel: cancel, done: done}
+	go func() {
+		engine.ServeHTTP(recorder, req)
+		close(done)
+	}()
+	t.Cleanup(stream.stop)
+	return stream
+}
+
+func (s *runningAgentEventStream) stop() {
+	s.cancel()
+	<-s.done
+}
+
+func (s *runningAgentEventStream) body() string {
+	s.recorder.mu.Lock()
+	defer s.recorder.mu.Unlock()
+	return s.recorder.recorder.Body.String()
+}
+
+func (s *runningAgentEventStream) waitForBody(t *testing.T, fragment string, timeout time.Duration) string {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		body := s.body()
+		if strings.Contains(body, fragment) {
+			return body
+		}
+		select {
+		case <-s.done:
+			code, _, body, _ := s.recorder.snapshot()
+			t.Fatalf("事件流提前结束: code=%d body=%q", code, body)
+		default:
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("等待事件流内容 %q 超时，当前响应: %q", fragment, s.body())
+	return ""
+}
+
+func agentEventHeaders(cookie *http.Cookie, extra map[string]string) map[string]string {
+	headers := cookieHeader(cookie)
+	for key, value := range extra {
+		headers[key] = value
+	}
+	return headers
+}
+
+func assertCanonicalAgentEventFrames(t *testing.T, body string) {
+	t.Helper()
+	for _, block := range strings.Split(body, "\n\n") {
+		if !strings.HasPrefix(block, "id: ") {
+			continue
+		}
+		lines := strings.Split(block, "\n")
+		if len(lines) != 3 || !strings.HasPrefix(lines[0], "id: ") || !strings.HasPrefix(lines[1], "event: ") || !strings.HasPrefix(lines[2], "data: ") {
+			t.Fatalf("SSE 持久事件格式异常: %q", block)
+		}
+		data := strings.TrimPrefix(lines[2], "data: ")
+		var info AgentEventInfo
+		if err := json.Unmarshal([]byte(data), &info); err != nil {
+			t.Fatalf("SSE data 不是单行 JSON: %q: %v", data, err)
+		}
+		canonical, err := json.Marshal(info)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if data != string(canonical) {
+			t.Fatalf("SSE data 非 canonical JSON:\ngot  %s\nwant %s", data, canonical)
+		}
+	}
+}
+
+func TestAgentEventReplayHTTP(t *testing.T) {
+	f := newAgentEventAPIFixture(t)
+	for i := 1; i <= 3; i++ {
+		f.appendEvent(t, "assistant.message", map[string]any{"index": i, "text": "line1\nline2"}, false)
+	}
+
+	w := doJSON(t, f.engine, http.MethodGet, f.path("/events?after_seq=1"), "", cookieHeader(f.admin))
+	if w.Code != http.StatusOK {
+		t.Fatalf("Replay 状态码=%d body=%s", w.Code, w.Body.String())
+	}
+	var response AgentEventListResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Items) != 2 || response.Items[0].Seq != 2 || response.Items[1].Seq != 3 {
+		t.Fatalf("after_seq 重放异常: %+v", response.Items)
+	}
+	if strings.Contains(w.Body.String(), `"seq":1`) {
+		t.Fatalf("响应不应包含 seq=1: %s", w.Body.String())
+	}
+
+	w = doJSON(t, f.engine, http.MethodGet, f.path("/events?after_seq=1&limit=1"), "", cookieHeader(f.admin))
+	response.Items = nil
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != http.StatusOK || len(response.Items) != 1 || response.Items[0].Seq != 2 {
+		t.Fatalf("Replay limit 异常: code=%d items=%+v", w.Code, response.Items)
+	}
+}
+
+func TestAgentEventReplayValidationAndAuthorization(t *testing.T) {
+	f := newAgentEventAPIFixture(t)
+	f.appendEvent(t, "run.started", map[string]any{}, false)
+
+	for _, path := range []string{"/events?after_seq=-1", "/events?after_seq=bad", "/events?limit=-1"} {
+		if w := doJSON(t, f.engine, http.MethodGet, f.path(path), "", cookieHeader(f.admin)); w.Code != http.StatusBadRequest {
+			t.Errorf("%s 状态码=%d, want 400", path, w.Code)
+		}
+	}
+	if w := doJSON(t, f.engine, http.MethodGet, f.path("/events"), "", nil); w.Code != http.StatusUnauthorized {
+		t.Fatalf("匿名 Replay 状态码=%d, want 401", w.Code)
+	}
+	_, token, err := f.auth.CreatePAT(f.adminID, "write-only", []string{"cases:write"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	headers := map[string]string{"Authorization": "Bearer " + token}
+	if w := doJSON(t, f.engine, http.MethodGet, f.path("/events"), "", headers); w.Code != http.StatusForbidden {
+		t.Fatalf("无 cases:read Replay 状态码=%d, want 403", w.Code)
+	}
+	stream := startAgentEventStream(t, f.engine, f.path("/events/stream"), headers)
+	select {
+	case <-stream.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("无权限 SSE 未在首包前结束")
+	}
+	code, responseHeaders, body, _ := stream.recorder.snapshot()
+	if code != http.StatusForbidden || responseHeaders.Get("Content-Type") == "text/event-stream" || strings.Contains(body, "retry:") {
+		t.Fatalf("无权限 SSE 首包异常: code=%d headers=%v body=%q", code, responseHeaders, body)
+	}
+}
+
+func TestAgentEventStreamResumeAndHeaders(t *testing.T) {
+	f := newAgentEventAPIFixture(t)
+	for i := 1; i <= 3; i++ {
+		f.appendEvent(t, "assistant.message", map[string]any{"index": i, "text": "line1\nline2"}, false)
+	}
+
+	stream := startAgentEventStream(t, f.engine, f.path("/events/stream"), agentEventHeaders(f.admin, map[string]string{"Last-Event-ID": "1"}))
+	body := stream.waitForBody(t, "id: 3\n", 2*time.Second)
+	code, headers, _, flushed := stream.recorder.snapshot()
+	if code != http.StatusOK || !flushed {
+		t.Fatalf("SSE 首包 code=%d flushed=%v", code, flushed)
+	}
+	if headers.Get("Content-Type") != "text/event-stream" || headers.Get("Cache-Control") != "no-cache" || headers.Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("SSE headers 异常: %v", headers)
+	}
+	if !strings.HasPrefix(body, "retry: 3000\n\n") {
+		t.Fatalf("SSE 初始 retry 异常: %q", body)
+	}
+	if strings.Contains(body, "id: 1\n") || strings.Count(body, "id: 2\n") != 1 || strings.Count(body, "id: 3\n") != 1 {
+		t.Fatalf("Last-Event-ID 重放异常: %q", body)
+	}
+	if !strings.Contains(body, "event: assistant.message\n") || strings.Contains(body, "line1\nline2") {
+		t.Fatalf("SSE event/data 格式异常: %q", body)
+	}
+	assertCanonicalAgentEventFrames(t, body)
+	stream.stop()
+
+	stream = startAgentEventStream(t, f.engine, f.path("/events/stream?after_seq=2"), agentEventHeaders(f.admin, map[string]string{"Last-Event-ID": "not-a-number"}))
+	body = stream.waitForBody(t, "id: 3\n", 2*time.Second)
+	if strings.Contains(body, "id: 1\n") || strings.Contains(body, "id: 2\n") || strings.Count(body, "id: 3\n") != 1 {
+		t.Fatalf("after_seq 应优先于 Last-Event-ID: %q", body)
+	}
+}
+
+func TestAgentEventStreamGapReplay(t *testing.T) {
+	f := newAgentEventAPIFixture(t)
+	for i := 1; i <= 3; i++ {
+		f.appendEvent(t, "assistant.message", map[string]any{"index": i}, false)
+	}
+	stream := startAgentEventStream(t, f.engine, f.path("/events/stream?after_seq=3"), cookieHeader(f.admin))
+	stream.waitForBody(t, "retry: 3000\n\n", 2*time.Second)
+
+	event4 := f.appendEvent(t, "assistant.message", map[string]any{"index": 4}, true)
+	stream.waitForBody(t, "id: 4\n", 2*time.Second)
+	event5 := f.appendEvent(t, "assistant.message", map[string]any{"index": 5}, false)
+	event6 := f.appendEvent(t, "assistant.message", map[string]any{"index": 6}, true)
+	body := stream.waitForBody(t, "id: 6\n", 2*time.Second)
+	if !(strings.Index(body, "id: 4\n") < strings.Index(body, "id: 5\n") && strings.Index(body, "id: 5\n") < strings.Index(body, "id: 6\n")) {
+		t.Fatalf("缺口对账顺序异常: %q", body)
+	}
+
+	f.events.PublishCommitted(event5)
+	f.events.PublishCommitted(event6)
+	f.events.PublishCommitted(event4)
+	event7 := f.appendEvent(t, "assistant.message", map[string]any{"index": 7}, true)
+	_ = event7
+	body = stream.waitForBody(t, "id: 7\n", 2*time.Second)
+	for seq := int64(4); seq <= 7; seq++ {
+		if count := strings.Count(body, fmt.Sprintf("id: %d\n", seq)); count != 1 {
+			t.Fatalf("seq=%d 渲染次数=%d, want 1; body=%q", seq, count, body)
+		}
+	}
+	assertCanonicalAgentEventFrames(t, body)
+}
+
+func TestAgentEventStreamValidationAndAvailability(t *testing.T) {
+	f := newAgentEventAPIFixture(t)
+	for _, tc := range []struct {
+		path   string
+		header string
+	}{
+		{path: "/events/stream?after_seq=-1"},
+		{path: "/events/stream?after_seq=bad"},
+		{path: "/events/stream", header: "bad"},
+		{path: "/events/stream", header: "-1"},
+	} {
+		headers := cookieHeader(f.admin)
+		if tc.header != "" {
+			headers["Last-Event-ID"] = tc.header
+		}
+		if w := doJSON(t, f.engine, http.MethodGet, f.path(tc.path), "", headers); w.Code != http.StatusBadRequest {
+			t.Errorf("%s Last-Event-ID=%q 状态码=%d, want 400", tc.path, tc.header, w.Code)
+		}
+	}
+	if w := doJSON(t, f.engine, http.MethodGet, f.path("/events/stream"), "", nil); w.Code != http.StatusUnauthorized {
+		t.Fatalf("匿名 SSE 状态码=%d, want 401", w.Code)
+	}
+
+	unavailable := newAgentEventEngine(f.auth, nil)
+	for _, suffix := range []string{"/events", "/events/stream"} {
+		w := doJSON(t, unavailable, http.MethodGet, f.path(suffix), "", cookieHeader(f.admin))
+		if w.Code != http.StatusServiceUnavailable {
+			t.Errorf("AgentEvents=nil %s 状态码=%d, want 503", suffix, w.Code)
+		}
+		if strings.Contains(w.Header().Get("Content-Type"), "text/event-stream") {
+			t.Errorf("503 不应写 SSE headers: %v", w.Header())
+		}
+	}
+}
+
+func TestAgentEventStreamHeartbeatAndDisconnect(t *testing.T) {
+	if testing.Short() {
+		t.Skip("真实 15 秒心跳测试")
+	}
+	f := newAgentEventAPIFixture(t)
+	run := &store.AgentRun{
+		ID: store.NewID(), SessionID: f.session.ID, Attempt: 1, Status: "running", InputJSON: "{}",
+		PrincipalJSON: "{}", ModelRuntimeSnapshot: "{}", ClientRequestID: "event-stream-run", CreatedBy: f.adminID,
+	}
+	if err := f.db.Create(run).Error; err != nil {
+		t.Fatal(err)
+	}
+	stream := startAgentEventStream(t, f.engine, f.path("/events/stream"), cookieHeader(f.admin))
+	stream.waitForBody(t, "retry: 3000\n\n", 2*time.Second)
+	started := time.Now()
+	body := stream.waitForBody(t, ": heartbeat\n\n", 17*time.Second)
+	if elapsed := time.Since(started); elapsed < 14*time.Second {
+		t.Fatalf("心跳过早: %s", elapsed)
+	}
+	if strings.Count(body, ": heartbeat\n\n") != 1 {
+		t.Fatalf("心跳格式异常: %q", body)
+	}
+	stream.stop()
+
+	var stored store.AgentRun
+	if err := f.db.First(&stored, run.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status != "running" || stored.CancelRequested {
+		t.Fatalf("断流不应取消 Run: %+v", stored)
+	}
+	f.appendEvent(t, "assistant.message", map[string]any{"after": "disconnect"}, true)
+}
