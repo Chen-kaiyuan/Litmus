@@ -8,11 +8,17 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 
+	"github.com/Chen-kaiyuan/Litmus/internal/config"
+	"github.com/Chen-kaiyuan/Litmus/internal/harness"
+	"github.com/Chen-kaiyuan/Litmus/internal/mcp"
 	"github.com/Chen-kaiyuan/Litmus/internal/modelgateway"
 	"github.com/Chen-kaiyuan/Litmus/internal/service"
 	"github.com/Chen-kaiyuan/Litmus/internal/store"
@@ -65,7 +71,7 @@ func (f *caseDesignerAPIFixture) resume(t *testing.T, action PendingActionInfo) 
 	return run
 }
 
-func (f *caseDesignerAPIFixture) onePending(t *testing.T, sessionID Id, toolName string) PendingActionInfo {
+func (f *caseDesignerAPIFixture) onePending(t *testing.T, sessionID Id, toolName string, diag ...string) PendingActionInfo {
 	t.Helper()
 	actions := f.pendingActions(t, sessionID)
 	for _, action := range actions {
@@ -73,7 +79,7 @@ func (f *caseDesignerAPIFixture) onePending(t *testing.T, sessionID Id, toolName
 			return action
 		}
 	}
-	t.Fatalf("没有 %s pending action: %+v", toolName, actions)
+	t.Fatalf("没有 %s pending action: %+v %v", toolName, actions, diag)
 	return PendingActionInfo{}
 }
 
@@ -343,65 +349,92 @@ func TestCaseDesignerProjectSwitchStopsNewRunsButKeepsHistory(t *testing.T) {
 }
 
 func TestCaseDesignerRestoreApprovedAfterPATRevokedMakesNoDomainWrites(t *testing.T) {
-	f := newCaseDesignerAPIFixture(t, nil)
-	agent := f.createAgent(t)
-	session := f.createSession(t, agent.Id)
-	planArgs := map[string]any{"project_id": fmt.Sprint(f.project.Id), "modules": []map[string]any{{"module_id": fmt.Sprint(f.module.ID), "scope": "登录"}}}
-	f.gateway.SetScripts([]modelgateway.Script{caseDesignerToolScript("pat-plan", "propose_plan", planArgs)})
-	auth := service.New(f.db)
-	userID := adminUserID(t, f.db)
-	pat, rawToken, err := auth.CreatePAT(userID, "case-designer-run", []string{"cases:write", "knowledge:read"})
-	if err != nil || rawToken == "" {
-		t.Fatalf("创建 PAT: %v", err)
-	}
-	principal := service.PrincipalRef{Source: service.SourceAPI, UserID: userID, PATID: pat.ID}
-	patIdentity, err := f.identities.Resolve(context.Background(), principal)
-	if err != nil {
-		t.Fatal(err)
-	}
-	run, err := f.runs.Create(patIdentity, service.CreateAgentRunInput{SessionID: int64(session.Id), Input: "PAT 发起运行", ClientRequestID: "pat-run-restart"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := f.runner.Run(context.Background(), run.ID); err != nil {
-		t.Fatal(err)
-	}
-	pending := f.onePending(t, session.Id, "propose_plan")
-	f.decide(t, pending, "approved", false)
-	beforeModelCalls := len(f.gateway.Requests())
-	if err := auth.RevokePAT(userID, pat.ID); err != nil {
-		t.Fatal(err)
-	}
-	restarted := f.restartedRunner(t)
-	if err := restarted.RecoverStartup(context.Background()); err != nil {
-		t.Fatalf("全新 Runner 启动恢复: %v", err)
-	}
-	if err := restarted.ResumeDecided(int64(pending.Id)); err != nil && err != service.ErrUnauthenticated {
-		t.Fatalf("恢复 dispatch: %v", err)
-	}
-	var storedRun store.AgentRun
-	var storedAction store.PendingAction
-	if err := f.db.First(&storedRun, run.ID).Error; err != nil {
-		t.Fatal(err)
-	}
-	if err := f.db.First(&storedAction, pending.Id).Error; err != nil {
-		t.Fatal(err)
-	}
-	if storedRun.Status != "failed" || storedAction.Status != "failed" {
-		t.Fatalf("PAT 撤销后未安全失败关闭 run=%s action=%s", storedRun.Status, storedAction.Status)
-	}
-	var cases, artifacts int64
-	if err := f.db.Model(&store.TestCase{}).Where("project_id = ?", f.project.Id).Count(&cases).Error; err != nil {
-		t.Fatal(err)
-	}
-	if err := f.db.Model(&store.AgentSessionFile{}).Where("session_id = ? AND kind = ?", session.Id, "artifact").Count(&artifacts).Error; err != nil {
-		t.Fatal(err)
-	}
-	if cases != 0 || artifacts != 0 {
-		t.Fatalf("恢复产生业务写入 cases=%d artifacts=%d", cases, artifacts)
-	}
-	if after := len(f.gateway.Requests()); after != beforeModelCalls {
-		t.Fatalf("身份恢复拒绝后仍调用外部模型 before=%d after=%d", beforeModelCalls, after)
+	for _, mode := range []string{"recover-startup", "resume-decided"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newCaseDesignerAPIFixture(t, nil)
+			agent := f.createAgent(t)
+			session := f.createSession(t, agent.Id)
+			planArgs := map[string]any{"project_id": fmt.Sprint(f.project.Id), "modules": []map[string]any{{"module_id": fmt.Sprint(f.module.ID), "scope": "登录"}}}
+			f.gateway.SetScripts([]modelgateway.Script{caseDesignerToolScript("pat-plan", "propose_plan", planArgs)})
+			auth := service.New(f.db)
+			userID := adminUserID(t, f.db)
+			pat, rawToken, err := auth.CreatePAT(userID, "case-designer-run", []string{"cases:write", "knowledge:read"})
+			if err != nil || rawToken == "" {
+				t.Fatalf("创建 PAT: %v", err)
+			}
+			principal := service.PrincipalRef{Source: service.SourceAPI, UserID: userID, PATID: pat.ID}
+			patIdentity, err := f.identities.Resolve(context.Background(), principal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			run, err := f.runs.Create(patIdentity, service.CreateAgentRunInput{SessionID: int64(session.Id), Input: "PAT 发起运行", ClientRequestID: "pat-run-restart"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.runner.Run(context.Background(), run.ID); err != nil {
+				t.Fatal(err)
+			}
+			pending := f.onePending(t, session.Id, "propose_plan")
+			f.decide(t, pending, "approved", false)
+			beforeModelCalls := len(f.gateway.Requests())
+			if err := auth.RevokePAT(userID, pat.ID); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "recover-startup" {
+				restarted := f.restartedRunner(t)
+				defer func() {
+					cctx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+					defer stop()
+					_ = restarted.Close(cctx)
+				}()
+				if err := restarted.RecoverStartup(context.Background()); err != nil {
+					t.Fatalf("全新 Runner 启动恢复: %v", err)
+				}
+			} else {
+				restarted, err := harness.NewRunner(harness.RunnerConfig{
+					DB: f.db, Gateways: caseDesignerMockResolver{factory: f.factory, gateway: f.gateway}, Identities: f.identities,
+					Tools: runnerToolsForFixture(t, f), Actions: f.actions, Cases: f.designer, Events: f.events, Runs: f.runs,
+					OwnerID: "pat-restart-owner",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() {
+					cctx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+					defer stop()
+					_ = restarted.Close(cctx)
+				}()
+				// 仅将持久租约转交给新 Runner 实例，不预先关闭任何 Action，再单独调用 ResumeDecided。
+				if err := f.db.Model(&store.AgentRun{}).Where("id = ?", run.ID).Update("lease_owner", "pat-restart-owner").Error; err != nil {
+					t.Fatal(err)
+				}
+				_ = restarted.ResumeDecided(int64(pending.Id))
+			}
+			var storedRun store.AgentRun
+			var storedAction store.PendingAction
+			if err := f.db.First(&storedRun, run.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := f.db.First(&storedAction, pending.Id).Error; err != nil {
+				t.Fatal(err)
+			}
+			if storedRun.Status != "failed" || storedAction.Status != "failed" {
+				t.Fatalf("PAT 撤销后未安全失败关闭 run=%s action=%s", storedRun.Status, storedAction.Status)
+			}
+			var cases, artifacts int64
+			if err := f.db.Model(&store.TestCase{}).Where("project_id = ?", f.project.Id).Count(&cases).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := f.db.Model(&store.AgentSessionFile{}).Where("session_id = ? AND kind = ?", session.Id, "artifact").Count(&artifacts).Error; err != nil {
+				t.Fatal(err)
+			}
+			if cases != 0 || artifacts != 0 {
+				t.Fatalf("恢复产生业务写入 cases=%d artifacts=%d", cases, artifacts)
+			}
+			if after := len(f.gateway.Requests()); after != beforeModelCalls {
+				t.Fatalf("身份恢复拒绝后仍调用外部模型 before=%d after=%d", beforeModelCalls, after)
+			}
+		})
 	}
 }
 
@@ -451,6 +484,293 @@ func uploadCaseDesignerFile(t *testing.T, engine *gin.Engine, sessionID Id, cook
 	response := httptest.NewRecorder()
 	engine.ServeHTTP(response, req)
 	return response
+}
+
+func startFixtureDispatcher(t *testing.T, runner *harness.Runner) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	runner.StartDispatcher(ctx)
+	t.Cleanup(func() {
+		cancel()
+		closeCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		_ = runner.Close(closeCtx)
+	})
+}
+
+func wireFixtureRunnerCallbacks(f *caseDesignerAPIFixture) {
+	f.srv.OnActionDecided = f.runner.NotifyDecided
+	f.srv.OnRunCancel = f.runner.CancelRun
+	f.srv.OnRunCreated = func(runID int64) {
+		_ = f.runner.Start(runID)
+	}
+}
+
+func waitForCondition(t *testing.T, timeout time.Duration, description string, check func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if check() {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("超时未满足条件: %s", description)
+}
+
+func TestCaseDesignerHTTPApproveAndRejectWithRealDispatcher(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		decision string
+	}{
+		{name: "approve", decision: "approved"},
+		{name: "reject", decision: "rejected"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCaseDesignerAPIFixture(t, nil)
+			f.gateway.SetScripts([]modelgateway.Script{
+				caseDesignerToolScript("disp-plan-"+tc.name, "propose_plan", map[string]any{"project_id": fmt.Sprint(f.project.Id), "modules": []map[string]any{{"scope": "登录"}}}),
+				caseDesignerTextScript("调度器恢复已完成"),
+			})
+			wireFixtureRunnerCallbacks(f)
+			startFixtureDispatcher(t, f.runner)
+			agent := f.createAgent(t)
+			session := f.createSession(t, agent.Id)
+			run := f.createRun(t, session.Id, "通过 HTTP 创建并自动调度", false, nil)
+			waitForCondition(t, 5*time.Second, "出现 pending 计划审批", func() bool {
+				for _, action := range f.pendingActions(t, session.Id) {
+					if action.Status == "pending" {
+						return true
+					}
+				}
+				return false
+			})
+			action := f.onePending(t, session.Id, "propose_plan")
+			f.decide(t, action, tc.decision, false)
+			waitForCondition(t, 5*time.Second, "Run 到达 succeeded", func() bool {
+				var stored store.AgentRun
+				return f.db.First(&stored, run.Id).Error == nil && stored.Status == "succeeded"
+			})
+			var sessionRow store.AgentSession
+			if err := f.db.First(&sessionRow, session.Id).Error; err != nil {
+				t.Fatal(err)
+			}
+			if sessionRow.Status != "completed" {
+				t.Fatalf("Session 投影状态=%s, want completed", sessionRow.Status)
+			}
+			if got := len(f.gateway.Requests()); got != 2 {
+				t.Fatalf("模型调用次数=%d, want 2（初始 + 恢复各一次）", got)
+			}
+			if got := f.figma.calls.Load(); got != 1 {
+				t.Fatalf("Figma 上下文读取次数=%d, want 1", got)
+			}
+		})
+	}
+}
+
+func TestCaseDesignerRejectedDecisionCrashRecoveredByNewDispatcher(t *testing.T) {
+	f := newCaseDesignerAPIFixture(t, nil)
+	f.gateway.SetScripts([]modelgateway.Script{
+		caseDesignerToolScript("crash-reject-plan", "propose_plan", map[string]any{"project_id": fmt.Sprint(f.project.Id), "modules": []map[string]any{{"scope": "登录"}}}),
+		caseDesignerTextScript("崩溃兜底恢复完成"),
+	})
+	agent := f.createAgent(t)
+	session := f.createSession(t, agent.Id)
+	run := f.createRun(t, session.Id, "原 Runner 等待审批", false, nil)
+	f.dispatch(t, run.Id)
+	action := f.onePending(t, session.Id, "propose_plan")
+	actor, err := f.identities.Resolve(context.Background(), service.PrincipalRef{
+		Source: service.SourceWeb, UserID: adminUserID(t, f.db), SessionID: sessionIDOfAdmin(t, f.db),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 直接提交 Decide 而不发送 NotifyDecided，模拟进程在提交后、通知前崩溃。
+	if err := f.actions.Decide(actor, int64(action.Id), service.DecisionInput{
+		Decision: "rejected", Revision: action.Revision, ArgsSHA256: action.ArgsSha256,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	closeCtx, stopClose := context.WithTimeout(context.Background(), 3*time.Second)
+	_ = f.runner.Close(closeCtx)
+	stopClose()
+	if before := len(f.gateway.Requests()); before != 1 {
+		t.Fatalf("原 Runner 关闭前模型调用=%d, want 1", before)
+	}
+
+	restarted := f.restartedRunner(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		cctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		_ = restarted.Close(cctx)
+	}()
+	restarted.StartDispatcher(ctx)
+	waitForCondition(t, 5*time.Second, "新 Runner dispatcher 兜底恢复 rejected Run", func() bool {
+		var stored store.AgentRun
+		return f.db.First(&stored, run.Id).Error == nil && stored.Status == "succeeded"
+	})
+	// 再经过多个扫描周期，确认不会重复触发模型。
+	time.Sleep(1200 * time.Millisecond)
+	if got := len(f.gateway.Requests()); got != 2 {
+		t.Fatalf("模型调用次数=%d, want 2（仅兜底恢复一次）", got)
+	}
+	var failedCount int64
+	if err := f.db.Model(&store.AgentEvent{}).Where("run_id = ? AND type = ?", run.Id, "tool.failed").Count(&failedCount).Error; err != nil {
+		t.Fatal(err)
+	}
+	if failedCount != 1 {
+		t.Fatalf("rejected tool.failed 事件=%d, want 1", failedCount)
+	}
+}
+
+func sessionIDOfAdmin(t *testing.T, db *gorm.DB) string {
+	t.Helper()
+	var s store.Session
+	if err := db.Where("user_id = ?", adminUserID(t, db)).First(&s).Error; err != nil {
+		t.Fatal(err)
+	}
+	return s.ID
+}
+
+func TestCaseDesignerHTTPRejectDoesNotRepeatModelAfterResult(t *testing.T) {
+	f := newCaseDesignerAPIFixture(t, nil)
+	f.gateway.SetScripts([]modelgateway.Script{
+		caseDesignerToolScript("rej-old", "propose_plan", map[string]any{"project_id": fmt.Sprint(f.project.Id), "modules": []map[string]any{{"scope": "A"}}}),
+		caseDesignerToolScript("rej-second", "propose_plan", map[string]any{"project_id": fmt.Sprint(f.project.Id), "modules": []map[string]any{{"scope": "B"}}}),
+		caseDesignerTextScript("第二轮处理"),
+	})
+	agent := f.createAgent(t)
+	session := f.createSession(t, agent.Id)
+	run := f.createRun(t, session.Id, "拒绝后再次等待", false, nil)
+	f.dispatch(t, run.Id)
+	oldAction := f.onePending(t, session.Id, "propose_plan")
+	actor, err := f.identities.Resolve(context.Background(), service.PrincipalRef{
+		Source: service.SourceWeb, UserID: adminUserID(t, f.db), SessionID: sessionIDOfAdmin(t, f.db),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.actions.Decide(actor, int64(oldAction.Id), service.DecisionInput{Decision: "rejected", Revision: 1, ArgsSHA256: oldAction.ArgsSha256}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.runner.ResumeDecided(int64(oldAction.Id)); err != nil {
+		t.Fatal(err)
+	}
+	second := f.onePending(t, session.Id, "propose_plan", func() string {
+		var ev []store.AgentEvent
+		f.db.Where("run_id = ?", run.Id).Find(&ev)
+		return fmt.Sprintf("%v", ev)
+	}())
+	if second.ToolCallId == oldAction.ToolCallId {
+		t.Fatalf("应产生新的审批调用: old=%s second=%s", oldAction.ToolCallId, second.ToolCallId)
+	}
+	// 再次通知旧的 rejected action：此时它已有结果事件且 Run 有新 pending，绝不能唤醒模型。
+	f.runner.NotifyDecided(int64(oldAction.Id))
+	time.Sleep(300 * time.Millisecond)
+	if got := len(f.gateway.Requests()); got != 2 {
+		t.Fatalf("旧 rejected 通知导致模型重复调用: %d, want 2", got)
+	}
+}
+
+type httpBlockingGateway struct {
+	started  chan struct{}
+	emitDone chan struct{}
+	once     sync.Once
+}
+
+func (g *httpBlockingGateway) Stream(ctx context.Context, req modelgateway.Request, emit func(modelgateway.StreamEvent) error) error {
+	g.once.Do(func() { close(g.started) })
+	if err := emit(modelgateway.StreamEvent{Type: modelgateway.StreamTextDelta, Text: "在途首段"}); err != nil {
+		return err
+	}
+	<-ctx.Done()
+	_ = emit(modelgateway.StreamEvent{Type: modelgateway.StreamTextDelta, Text: "取消后增量"})
+	close(g.emitDone)
+	return ctx.Err()
+}
+
+func TestCaseDesignerHTTPCancelInflightStreamReturnsExactRun(t *testing.T) {
+	f := newCaseDesignerAPIFixture(t, nil)
+	gw := &httpBlockingGateway{started: make(chan struct{}), emitDone: make(chan struct{})}
+	// 替换 Runner 的 GatewayResolver 以使用可控在途流 Gateway。
+	runner, err := harness.NewRunner(harness.RunnerConfig{
+		DB: f.db, Gateways: staticGatewayResolver{gw: gw}, Identities: f.identities, Tools: runnerToolsForFixture(t, f),
+		Actions: f.actions, Cases: f.designer, Events: f.events, Runs: f.runs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.runner = runner
+	agent := f.createAgent(t)
+	session := f.createSession(t, agent.Id)
+	// 快照固化发生在第一次模型调用前，构造真实 Runner 不含 MockResolver 包装，因此 gateway Stream 第一次就会进入阻塞。
+	// 使用 subscribe 监听 session delta。
+	liveSub := f.events.Subscribe(int64(session.Id), 32)
+	defer f.events.Unsubscribe(liveSub)
+
+	wireFixtureRunnerCallbacks(f)
+	startFixtureDispatcher(t, f.runner)
+	run := f.createRun(t, session.Id, "取消在途流", false, nil)
+	select {
+	case <-gw.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("模型流未启动")
+	}
+	w := doJSON(t, f.engine, http.MethodPost, fmt.Sprintf("/api/v1/agent-sessions/%d/cancel", session.Id), `{}`, cookieHeader(f.admin))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("HTTP 取消状态=%d body=%s", w.Code, w.Body.String())
+	}
+	var cancelled RunInfo
+	if err := json.Unmarshal(w.Body.Bytes(), &cancelled); err != nil {
+		t.Fatal(err)
+	}
+	if cancelled.Id != run.Id || !cancelled.CancelRequested {
+		t.Fatalf("取消响应未返回刚取消的 Run: got=%+v want run=%d", cancelled, run.Id)
+	}
+	select {
+	case <-gw.emitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("HTTP 取消未取消在途模型 Stream 的 context")
+	}
+	drainUntil := time.After(150 * time.Millisecond)
+drain:
+	for {
+		select {
+		case msg := <-liveSub.Events:
+			if msg.Delta != nil && strings.Contains(msg.Delta.Delta, "取消后增量") {
+				t.Fatalf("取消后仍发布 delta: %q", msg.Delta.Delta)
+			}
+		case <-drainUntil:
+			break drain
+		}
+	}
+	waitForCondition(t, 5*time.Second, "取消后 Run 到 cancelled", func() bool {
+		var stored store.AgentRun
+		return f.db.First(&stored, run.Id).Error == nil && stored.Status == "cancelled"
+	})
+}
+
+type staticGatewayResolver struct {
+	gw interface {
+		Stream(context.Context, modelgateway.Request, func(modelgateway.StreamEvent) error) error
+	}
+}
+
+func (r staticGatewayResolver) ResolvePinned(snapshot modelgateway.RuntimeSnapshot) (modelgateway.ResolvedRuntime, error) {
+	return modelgateway.ResolvedRuntime{Gateway: r.gw, Snapshot: snapshot, CredentialSHA256: "static-cred"}, nil
+}
+
+func runnerToolsForFixture(t *testing.T, f *caseDesignerAPIFixture) *harness.ToolRegistry {
+	t.Helper()
+	projects := service.NewProjectService(f.db)
+	catalog := mcp.New(projects, service.NewModuleService(f.db), service.NewCaseService(f.db), service.NewPlanService(f.db, nil), service.NewDefectService(f.db, service.NewHolder(service.AIRuntime{}), nil, nil), service.NewKnowledgeService(f.db), service.NewEnvService(f.db, config.SecurityConfig{}), service.NewDashboardService(f.db), mcp.AgentToolConfig{DB: f.db, Feishu: f.holders.FeishuFetch, Figma: f.holders.Figma})
+	tools, err := harness.NewToolRegistryWithOptions(catalog.Definitions(), harness.ToolRegistryOptions{Identities: f.identities, Context: f.designer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tools
 }
 
 func TestCaseDesignerSessionFileHTTPValidatesAndDownloads(t *testing.T) {

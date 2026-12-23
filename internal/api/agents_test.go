@@ -79,6 +79,7 @@ func (r caseDesignerMockResolver) ResolvePinned(snapshot modelgateway.RuntimeSna
 }
 
 type caseDesignerAPIFixture struct {
+	srv        *Server
 	engine     *gin.Engine
 	db         *gorm.DB
 	admin      *http.Cookie
@@ -159,12 +160,13 @@ func newCaseDesignerAPIFixture(t *testing.T, scripts []modelgateway.Script) *cas
 	}
 	auth := service.New(db)
 	agentEngine := gin.New()
-	RegisterHandlersWithOptions(agentEngine, &Server{
+	srv := &Server{
 		Auth: auth, Users: service.NewUserService(db), Projects: projects, Modules: modules, Cases: cases,
 		Agents: service.NewAgentService(db), Sessions: service.NewAgentSessionService(db), Runs: runs,
 		Actions: actions, Files: files, CaseDesigner: designer, AgentEvents: events,
-	}, GinServerOptions{Middlewares: []MiddlewareFunc{MiddlewareFunc(middleware.Auth(auth))}})
-	return &caseDesignerAPIFixture{engine: agentEngine, db: db, admin: admin, project: project, module: *module, model: model, factory: factory, holders: holders, settings: settings, gateway: gateway, runner: runner, designer: designer, figma: figmaStub, events: events, actions: actions, runs: runs, files: files, identities: identities}
+	}
+	RegisterHandlersWithOptions(agentEngine, srv, GinServerOptions{Middlewares: []MiddlewareFunc{MiddlewareFunc(middleware.Auth(auth))}})
+	return &caseDesignerAPIFixture{srv: srv, engine: agentEngine, db: db, admin: admin, project: project, module: *module, model: model, factory: factory, holders: holders, settings: settings, gateway: gateway, runner: runner, designer: designer, figma: figmaStub, events: events, actions: actions, runs: runs, files: files, identities: identities}
 }
 
 func (f *caseDesignerAPIFixture) createAgent(t *testing.T) AgentInfo {

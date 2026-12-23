@@ -46,6 +46,7 @@ type RunnerConfig struct {
 	Cases      CaseExecutor
 	Events     *service.AgentEventService
 	Runs       *service.AgentRunService
+	OwnerID    string
 }
 
 func NewRunner(config RunnerConfig) (*Runner, error) {
@@ -56,7 +57,7 @@ func NewRunner(config RunnerConfig) (*Runner, error) {
 	return &Runner{
 		db: config.DB, gateways: config.Gateways, identities: config.Identities, tools: config.Tools,
 		actions: config.Actions, cases: config.Cases, events: config.Events, runs: config.Runs,
-		cancels: make(map[int64]context.CancelFunc),
+		owner: config.OwnerID, cancels: make(map[int64]context.CancelFunc),
 	}, nil
 }
 
@@ -147,6 +148,60 @@ func (r *Runner) ResumeDecided(actionID int64) error {
 	return r.resumeDecided(actionID, false)
 }
 
+func (r *Runner) launch(fn func()) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return false
+	}
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		fn()
+	}()
+	return true
+}
+
+func (r *Runner) NotifyDecided(actionID int64) {
+	if actionID <= 0 {
+		return
+	}
+	r.launch(func() {
+		_ = r.resumeDecided(actionID, true)
+	})
+}
+
+func (r *Runner) shouldResumeRejected(run *store.AgentRun, action *store.PendingAction) (bool, error) {
+	if run.CancelRequested || (run.Status != "running" && run.Status != "waiting_approval" && run.Status != "queued") {
+		return false, nil
+	}
+	var pendingCount int64
+	if err := r.db.Model(&store.PendingAction{}).Where("run_id = ? AND status = ?", run.ID, "pending").Count(&pendingCount).Error; err != nil {
+		return false, err
+	}
+	if pendingCount > 0 {
+		return false, nil
+	}
+	callID, err := persistedProviderCallID(*action)
+	if err != nil {
+		return false, err
+	}
+	var events []store.AgentEvent
+	if err := r.db.Select("payload_json").Where("run_id = ? AND type IN ?", run.ID, []string{"tool.completed", "tool.failed", "tool.simulated"}).Find(&events).Error; err != nil {
+		return false, err
+	}
+	for _, event := range events {
+		var payload toolEventPayload
+		if err := json.Unmarshal([]byte(event.PayloadJSON), &payload); err != nil {
+			continue
+		}
+		if payload.ToolCallID == callID || payload.Result.ToolCallID == callID {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func (r *Runner) resumeDecided(actionID int64, allowQueued bool) error {
 	var action store.PendingAction
 	if err := r.db.First(&action, actionID).Error; err != nil {
@@ -157,6 +212,16 @@ func (r *Runner) resumeDecided(actionID int64, allowQueued bool) error {
 	}
 	if action.Status != "approved" && action.Status != "rejected" {
 		return nil
+	}
+	if action.Status == "rejected" {
+		var run store.AgentRun
+		if err := r.db.First(&run, action.RunID).Error; err != nil {
+			return err
+		}
+		ok, err := r.shouldResumeRejected(&run, &action)
+		if err != nil || !ok {
+			return err
+		}
 	}
 	runCtx, cancel, active, err := r.register(context.Background(), action.RunID)
 	if err != nil || active {
@@ -213,6 +278,12 @@ func (r *Runner) execute(ctx context.Context, runID, resumeActionID int64, allow
 		}
 		if (action.Status != "approved" && action.Status != "rejected") || action.RunID != run.ID {
 			return nil
+		}
+		if action.Status == "rejected" {
+			ok, err := r.shouldResumeRejected(&run, &action)
+			if err != nil || !ok {
+				return err
+			}
 		}
 	}
 	if run.CancelRequested || run.Status == "cancelling" {
@@ -648,6 +719,61 @@ func (r *Runner) RecoverStartup(ctx context.Context) error {
 	return r.scan(ctx, true)
 }
 
+// ReconcileStartup 只做状态接管与到期清理，不执行任何模型循环。
+func (r *Runner) ReconcileStartup(ctx context.Context) error {
+	var errs []error
+	if err := r.finalizeCancelling(); err != nil {
+		errs = append(errs, err)
+	}
+	if err := r.actions.ExpirePending(time.Now()); err != nil {
+		errs = append(errs, err)
+	}
+	if _, err := r.runs.RequeueExpired(time.Now()); err != nil {
+		errs = append(errs, err)
+	}
+	if _, err := r.runs.RequeueForRecovery(r.ownerID(), time.Now(), runnerLeaseTTL); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return ctx.Err()
+}
+
+// scanDispatcher 每轮非阻塞派发 approved/未结清 rejected/queued；任何单项或维护失败都不提前退出本轮。
+func (r *Runner) scanDispatcher(ctx context.Context) {
+	if err := ctx.Err(); err != nil {
+		return
+	}
+	_ = r.finalizeCancelling()
+	_ = r.actions.ExpirePending(time.Now())
+	_, _ = r.runs.RequeueExpired(time.Now())
+
+	var decided []struct {
+		ID     int64
+		Status string
+	}
+	if err := r.db.WithContext(ctx).Table("pending_actions").
+		Select("pending_actions.id, pending_actions.status").
+		Joins("JOIN agent_runs ON agent_runs.id = pending_actions.run_id").
+		Where("pending_actions.status IN ? AND agent_runs.status IN ? AND agent_runs.cancel_requested = ?",
+			[]string{"approved", "rejected"}, []string{"queued", "running", "waiting_approval"}, false).
+		Order("pending_actions.id ASC").Scan(&decided).Error; err == nil {
+		for _, item := range decided {
+			id := item.ID
+			r.launch(func() {
+				_ = r.resumeDecided(id, true)
+			})
+		}
+	}
+	var queued []int64
+	if err := r.db.WithContext(ctx).Model(&store.AgentRun{}).Where("status = ?", "queued").Order("id ASC").Pluck("id", &queued).Error; err == nil {
+		for _, runID := range queued {
+			_ = r.Start(runID)
+		}
+	}
+}
+
 func (r *Runner) StartDispatcher(ctx context.Context) {
 	r.mu.Lock()
 	if r.closed || r.dispatcherCancel != nil {
@@ -660,10 +786,12 @@ func (r *Runner) StartDispatcher(ctx context.Context) {
 	r.mu.Unlock()
 	go func() {
 		defer r.wg.Done()
-		ticker := time.NewTicker(time.Second)
+		// 首次启动时接管一次崩溃前遗留租约（requeue running / 接管 waiting_approval lease owner），后续周期不再全量 requeue。
+		_, _ = r.runs.RequeueForRecovery(r.ownerID(), time.Now(), runnerLeaseTTL)
+		ticker := time.NewTicker(500 * time.Millisecond)
 		defer ticker.Stop()
 		for {
-			_ = r.scan(dispatcherCtx, false)
+			r.scanDispatcher(dispatcherCtx)
 			select {
 			case <-dispatcherCtx.Done():
 				return

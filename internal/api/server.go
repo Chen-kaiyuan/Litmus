@@ -10,23 +10,26 @@ import (
 
 // Server 实现 oapi-codegen 生成的 ServerInterface（路由与类型见 gen.go）。
 type Server struct {
-	Auth         *service.AuthService
-	Users        *service.UserService
-	Projects     *service.ProjectService
-	Modules      *service.ModuleService
-	Cases        *service.CaseService
-	Plans        *service.PlanService
-	Generations  *service.GenerationService
-	AgentEvents  *service.AgentEventService
-	Agents       *service.AgentService
-	Sessions     *service.AgentSessionService
-	Runs         *service.AgentRunService
-	Actions      *service.PendingActionService
-	Files        *service.SessionFileService
-	CaseDesigner *service.CaseDesignerService
-	Attachments  *service.AttachmentService
-	DefectDrafts *service.DefectDraftService
-	Defects      *service.DefectService
+	Auth            *service.AuthService
+	Users           *service.UserService
+	Projects        *service.ProjectService
+	Modules         *service.ModuleService
+	Cases           *service.CaseService
+	Plans           *service.PlanService
+	Generations     *service.GenerationService
+	AgentEvents     *service.AgentEventService
+	Agents          *service.AgentService
+	Sessions        *service.AgentSessionService
+	Runs            *service.AgentRunService
+	Actions         *service.PendingActionService
+	Files           *service.SessionFileService
+	CaseDesigner    *service.CaseDesignerService
+	OnActionDecided func(int64)
+	OnRunCancel     func(int64)
+	OnRunCreated    func(int64)
+	Attachments     *service.AttachmentService
+	DefectDrafts    *service.DefectDraftService
+	Defects         *service.DefectService
 	// GitlabSync GitLab 双向同步服务（webhook 入向 + DefectService 出向持有同一实例；
 	// nil=未配置，webhook 一律 401、出向不触发）
 	GitlabSync *service.GitlabSyncService

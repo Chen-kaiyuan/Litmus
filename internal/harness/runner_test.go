@@ -1732,6 +1732,194 @@ func TestRunnerSessionProjectionUsesCompletedWhenRunSucceeds(t *testing.T) {
 	}
 }
 
+type fnStreamGateway struct {
+	mu    sync.Mutex
+	fn    func(context.Context, modelgateway.Request, func(modelgateway.StreamEvent) error) error
+	calls int
+}
+
+func (g *fnStreamGateway) Stream(ctx context.Context, req modelgateway.Request, emit func(modelgateway.StreamEvent) error) error {
+	g.mu.Lock()
+	g.calls++
+	g.mu.Unlock()
+	return g.fn(ctx, req, emit)
+}
+
+func TestRunnerDispatcherDoesNotStarveQueuedBehindBlockedApproved(t *testing.T) {
+	gateStarted := make(chan struct{})
+	var once sync.Once
+	gateway := &fnStreamGateway{fn: func(ctx context.Context, req modelgateway.Request, emit func(modelgateway.StreamEvent) error) error {
+		// Session B 输入带独特标识；Run A 首次返回 propose_plan，批准后的第二次模型请求阻塞。
+		hasBlockRun := false
+		hasToolResult := false
+		for _, msg := range req.Messages {
+			for _, part := range msg.Content {
+				if strings.Contains(part.Text, "BLOCK_RUN_MARKER") {
+					hasBlockRun = true
+				}
+			}
+			if msg.ToolResult != nil {
+				hasToolResult = true
+			}
+		}
+		if hasBlockRun {
+			// 若消息里已有工具结果，说明这是批准后的恢复，进入阻塞。
+			if hasToolResult {
+				once.Do(func() { close(gateStarted) })
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return emit(modelgateway.StreamEvent{Type: modelgateway.StreamToolCall, ToolCall: &modelgateway.ToolCall{
+				ID: "block-plan", Name: "propose_plan", Arguments: json.RawMessage(`{"project_id":"1","modules":[]}`),
+			}})
+		}
+		return emitTextOnly(emit, "队列 B 完成")
+	}}
+	f := newHarnessFixture(t, nil)
+	f.gateways.runtime.Gateway = gateway
+	f.useProductionCaseDesigner(t)
+	runA := f.newRun(t, "BLOCK_RUN_MARKER 阻塞计划", false)
+	if err := f.runner.Run(context.Background(), runA.ID); err != nil {
+		t.Fatal(err)
+	}
+	action := f.pendingByCall(t, runA.ID, "block-plan")
+	f.approve(t, &action)
+	// 这里 Run A 由 dispatcher 启动 approved 恢复，测试只需新开一个空 Session 供 Run B。
+	var sessionB store.AgentSession
+	if err := f.db.First(&sessionB, f.session.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	sessionB.ID = store.NewID()
+	sessionB.ClientRequestID = "queue-b-session"
+	sessionB.ContextSHA256 = ""
+	sessionB.ContextSnapshotJSON = ""
+	if err := f.db.Omit("created_at", "updated_at").Create(&sessionB).Error; err != nil {
+		t.Fatal(err)
+	}
+	// 预先确保 Session B 上下文存在，避免上下文读取网络。
+	if err := f.db.Model(&store.AgentSession{}).Where("id = ?", sessionB.ID).Updates(map[string]any{
+		"context_sha256": "b-sha", "context_snapshot_json": `{"prd":{"content":"B PRD"},"figma":null}`,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	runB, err := f.runs.Create(f.actor, service.CreateAgentRunInput{SessionID: sessionB.ID, Input: "B 队列任务", ClientRequestID: "queue-b-run-0001"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Session B 必须让快照先就绪：EnsureContextSnapshot 若发现已有 SHA 会直接复用。
+	ctx, cancel := context.WithCancel(context.Background())
+	f.runner.StartDispatcher(ctx)
+	t.Cleanup(func() {
+		cancel()
+		cctx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+		defer stop()
+		_ = f.runner.Close(cctx)
+	})
+	select {
+	case <-gateStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Session A 的 approved 恢复未进入阻塞模型流")
+	}
+	harnessWaitRunStatus(t, f.db, runB.ID, "succeeded")
+}
+
+func emitTextOnly(emit func(modelgateway.StreamEvent) error, text string) error {
+	return emit(modelgateway.StreamEvent{Type: modelgateway.StreamTextDelta, Text: text})
+}
+
+type selectiveFailExecutor struct {
+	delegate CaseExecutor
+	failID   int64
+}
+
+func (e *selectiveFailExecutor) EnsureContextSnapshot(ctx context.Context, sessionID, fencing int64) error {
+	return e.delegate.EnsureContextSnapshot(ctx, sessionID, fencing)
+}
+func (e *selectiveFailExecutor) AssertPlanApproved(ctx context.Context, sessionID int64) error {
+	return e.delegate.AssertPlanApproved(ctx, sessionID)
+}
+func (e *selectiveFailExecutor) ExecuteApprovedPlan(ctx context.Context, actionID, fencing int64) (modelgateway.ToolResult, error) {
+	if actionID == e.failID {
+		return modelgateway.ToolResult{}, errors.New("非白名单内部故障")
+	}
+	return e.delegate.ExecuteApprovedPlan(ctx, actionID, fencing)
+}
+func (e *selectiveFailExecutor) ExecuteApprovedCreate(ctx context.Context, actionID, fencing int64) (*store.TestCase, error) {
+	return e.delegate.ExecuteApprovedCreate(ctx, actionID, fencing)
+}
+
+func TestRunnerScanDispatcherIgnoresFailingApprovedBeforeQueued(t *testing.T) {
+	f := newHarnessFixture(t, nil)
+	f.useProductionCaseDesigner(t)
+	f.useMockScripts([]modelgateway.Script{
+		harnessToolScript(modelgateway.ToolCall{ID: "front-fail-plan", Name: "propose_plan", Arguments: json.RawMessage(`{"project_id":"1","modules":[]}`)}),
+	})
+	frontRun := f.newRun(t, "排前面的 approved Run", false)
+	if err := f.runner.Run(context.Background(), frontRun.ID); err != nil {
+		t.Fatal(err)
+	}
+	action := f.pendingByCall(t, frontRun.ID, "front-fail-plan")
+	f.approve(t, &action)
+
+	sessionB := *f.session
+	sessionB.ID = store.NewID()
+	sessionB.ClientRequestID = "scan-b-session"
+	sessionB.LatestRunID = nil
+	sessionB.LastSeq = 0
+	if err := f.db.Omit("created_at", "updated_at").Create(&sessionB).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Model(&store.AgentSession{}).Where("id = ?", sessionB.ID).Updates(map[string]any{
+		"context_sha256": "scan-b", "context_snapshot_json": `{"prd":{"content":"B"},"figma":null}`,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	queuedRun, err := f.runs.Create(f.actor, service.CreateAgentRunInput{SessionID: sessionB.ID, Input: "排在后面的 queued Run", ClientRequestID: "scan-b-run-00001"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.runner.cases = &selectiveFailExecutor{delegate: f.runner.cases, failID: action.ID}
+	f.gateways.runtime.Gateway = &fnStreamGateway{fn: func(ctx context.Context, req modelgateway.Request, emit func(modelgateway.StreamEvent) error) error {
+		return emitTextOnly(emit, "后续 Run 正常完成")
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for i := 0; i < 4; i++ {
+		f.runner.scanDispatcher(ctx)
+	}
+	harnessWaitRunStatus(t, f.db, queuedRun.ID, "succeeded")
+}
+
+func TestRunnerReconcileStartupDoesNotCallModel(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{
+		harnessToolScript(modelgateway.ToolCall{ID: "reconcile-plan", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`)}),
+		harnessTextScript("不应被 Reconcile 调用"),
+	})
+	run := f.newRun(t, "等待审批后接管", false)
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	beforeRequests := len(f.mock.Requests())
+	runner := f.restartedRunner()
+	start := time.Now()
+	if err := runner.ReconcileStartup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("ReconcileStartup 耗时异常: %v", elapsed)
+	}
+	if got := len(f.mock.Requests()); got != beforeRequests {
+		t.Fatalf("ReconcileStartup 不应触发模型调用，before=%d after=%d", beforeRequests, got)
+	}
+	stored := f.currentRun(t, run.ID)
+	if stored.Status != "waiting_approval" || stored.LeaseOwner != runner.ownerID() {
+		t.Fatalf("ReconcileStartup 接管租约后状态异常: status=%s owner=%s", stored.Status, stored.LeaseOwner)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = runner.Close(ctx)
+}
+
 func TestRunnerDoesNotDuplicateCaseDesignerCommittedResultEvents(t *testing.T) {
 	f := newHarnessFixture(t, []modelgateway.Script{{Events: []modelgateway.StreamEvent{{Type: modelgateway.StreamToolCall, ToolCall: &modelgateway.ToolCall{ID: "plan-call", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`)}}}}})
 	run := f.newRun(t, "生成计划", false)

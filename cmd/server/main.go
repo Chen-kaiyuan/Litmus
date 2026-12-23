@@ -175,12 +175,20 @@ func main() {
 		DB: db, Gateways: integrationHolders.ModelGateway, Identities: identityResolver, Tools: toolRegistry,
 		Actions: pendingActionSvc, Cases: caseDesignerSvc, Events: agentEventSvc, Runs: agentRunSvc,
 	})
+	onRunCreated := func(runID int64) {
+		if startErr := runner.Start(runID); startErr != nil {
+			slog.Warn("启动 Agent Run 失败", "run_id", runID, "err", startErr)
+		}
+	}
 	if err != nil {
 		slog.Error("初始化 Agent Runner 失败", "err", err)
 		os.Exit(1)
 	}
-	if err := runner.RecoverStartup(context.Background()); err != nil {
-		slog.Error("恢复 Agent Run 失败", "err", err)
+	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 30*time.Second)
+	reconcileErr := runner.ReconcileStartup(startupCtx)
+	cancelStartup()
+	if reconcileErr != nil {
+		slog.Error("接管 Agent Run 状态失败", "err", reconcileErr)
 		os.Exit(1)
 	}
 
@@ -199,6 +207,7 @@ func main() {
 		CodeAnalyses: codeAnalysisSvc, CodeDims: codeDimSvc, LarkAuth: larkAuthSvc,
 		Agents: agentSvc, Sessions: agentSessionSvc, Runs: agentRunSvc, Actions: pendingActionSvc,
 		Files: sessionFileSvc, CaseDesigner: caseDesignerSvc, AgentEvents: agentEventSvc,
+		OnActionDecided: runner.NotifyDecided, OnRunCancel: runner.CancelRun, OnRunCreated: onRunCreated,
 	}, api.GinServerOptions{
 		Middlewares: []api.MiddlewareFunc{api.MiddlewareFunc(middleware.Auth(authSvc))},
 	})

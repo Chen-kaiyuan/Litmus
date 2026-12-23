@@ -671,6 +671,31 @@ func (s *CaseDesignerService) GetPendingAction(actor *Identity, actionID int64) 
 	return action, session, nil
 }
 
+func (s *CaseDesignerService) GetCancelledRun(actor *Identity, sessionID, preferredID int64) (*store.AgentRun, error) {
+	run, err := s.GetLatestRun(actor, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	var session store.AgentSession
+	if err := s.db.First(&session, sessionID).Error; err != nil {
+		return nil, err
+	}
+	if err := authorizeProjectResource(s.db, actor, session.ProjectID, ResCases, ScopeRead); err != nil {
+		return nil, err
+	}
+	if preferredID > 0 {
+		var preferred store.AgentRun
+		if err := s.db.Where("id = ? AND session_id = ? AND cancel_requested = ?", preferredID, sessionID, true).First(&preferred).Error; err == nil {
+			return &preferred, nil
+		}
+	}
+	var cancelled store.AgentRun
+	if err := s.db.Where("session_id = ? AND cancel_requested = ?", sessionID, true).Order("id DESC").First(&cancelled).Error; err != nil {
+		return run, nil
+	}
+	return &cancelled, nil
+}
+
 func (s *CaseDesignerService) GetLatestRun(actor *Identity, sessionID int64) (*store.AgentRun, error) {
 	var session store.AgentSession
 	if err := s.db.First(&session, sessionID).Error; err != nil {

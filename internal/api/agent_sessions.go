@@ -187,19 +187,30 @@ func (s *Server) CreateAgentRun(c *gin.Context, sessionID Id) {
 		respondAgentError(c, s, err)
 		return
 	}
+	if s.OnRunCreated != nil {
+		s.OnRunCreated(run.ID)
+	}
 	c.JSON(http.StatusAccepted, runInfoOf(run))
 }
 
 func (s *Server) CancelAgentRun(c *gin.Context, sessionID Id) {
 	actor := middleware.GetIdentity(c)
+	prior, err := s.CaseDesigner.GetLatestRun(actor, int64(sessionID))
+	var priorID int64
+	if err == nil && prior != nil {
+		priorID = prior.ID
+	}
 	if err := s.Runs.Cancel(actor, int64(sessionID)); err != nil {
 		respondAgentError(c, s, err)
 		return
 	}
-	run, err := s.CaseDesigner.GetLatestRun(actor, int64(sessionID))
+	run, err := s.CaseDesigner.GetCancelledRun(actor, int64(sessionID), priorID)
 	if err != nil {
 		respondAgentError(c, s, err)
 		return
+	}
+	if s.OnRunCancel != nil {
+		s.OnRunCancel(run.ID)
 	}
 	c.JSON(http.StatusAccepted, runInfoOf(run))
 }
@@ -248,6 +259,9 @@ func (s *Server) DecidePendingAction(c *gin.Context, actionID Id) {
 		respondAgentError(c, s, err)
 		return
 	}
+	if s.OnActionDecided != nil {
+		s.OnActionDecided(int64(actionID))
+	}
 	action, session, err := s.CaseDesigner.GetPendingAction(actor, int64(actionID))
 	if err != nil {
 		respondAgentError(c, s, err)
@@ -293,6 +307,9 @@ func (s *Server) DecideCaseDraft(c *gin.Context, actionID Id) {
 	if err := s.CaseDesigner.DecideCaseDraft(actor, int64(actionID), decisionInputOf(req)); err != nil {
 		respondAgentError(c, s, err)
 		return
+	}
+	if s.OnActionDecided != nil {
+		s.OnActionDecided(int64(actionID))
 	}
 	view, err := s.CaseDesigner.GetCaseDraft(actor, int64(actionID))
 	if err != nil {
