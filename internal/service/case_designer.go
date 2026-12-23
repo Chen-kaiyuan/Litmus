@@ -186,8 +186,11 @@ func (s *CaseDesignerService) FailExecutionAuthorization(actionID, fencing int64
 }
 
 func (s *CaseDesignerService) failExecutionAuthorization(actionID, fencing int64, cause error) error {
+	return s.failExecution(actionID, fencing, cause, "identity_or_permission_revoked", "执行身份或权限已失效")
+}
+
+func (s *CaseDesignerService) failExecution(actionID, fencing int64, cause error, code, publicMessage string) error {
 	var committed []*store.AgentEvent
-	publicMessage := "执行身份或权限已失效"
 	err := s.transaction(func(tx *gorm.DB) error {
 		committed = nil
 		var located struct {
@@ -225,7 +228,7 @@ func (s *CaseDesignerService) failExecutionAuthorization(actionID, fencing int64
 			return ErrConflict
 		}
 		if err := updateAgentRunFenced(tx, run.ID, fencing, []string{run.Status}, map[string]any{
-			"status": "failed", "error_code": "identity_or_permission_revoked", "error_message": publicMessage,
+			"status": "failed", "error_code": code, "error_message": publicMessage,
 			"lease_owner": "", "lease_expires_at": nil, "heartbeat_at": nil, "completed_at": &now, "updated_at": now,
 		}); err != nil {
 			return err
@@ -237,7 +240,7 @@ func (s *CaseDesignerService) failExecutionAuthorization(actionID, fencing int64
 			return err
 		}
 		return s.appendEvent(tx, &committed, AppendEventInput{SessionID: run.SessionID, RunID: &run.ID, Type: "run.failed", SessionStatus: "failed", Payload: map[string]any{
-			"action_id": action.ID, "error_code": "identity_or_permission_revoked",
+			"action_id": action.ID, "error_code": code,
 		}})
 	})
 	if err != nil {
@@ -468,123 +471,131 @@ func (s *CaseDesignerService) ExecuteApprovedCreate(ctx context.Context, actionI
 	}
 	var created *store.TestCase
 	var committed []*store.AgentEvent
-	err = s.transaction(func(tx *gorm.DB) error {
-		created = nil
-		committed = nil
-		_, err := lockAgentRunSession(tx, session.ID)
-		if err != nil {
-			return err
-		}
-		run, err := lockAgentRun(tx, locatedAction.RunID)
-		if err != nil {
-			return err
-		}
-		action, err := lockCaseDesignerAction(tx, actionID)
-		if err != nil {
-			return err
-		}
-		if action.RunID != run.ID || run.SessionID != session.ID {
-			return ErrNotFound
-		}
-		if action.Status == "executed" {
+	for attempt := 1; attempt <= caseDesignerMaxTransactionAttempts; attempt++ {
+		err = s.transaction(func(tx *gorm.DB) error {
+			created = nil
+			committed = nil
+			_, err := lockAgentRunSession(tx, session.ID)
+			if err != nil {
+				return err
+			}
+			run, err := lockAgentRun(tx, locatedAction.RunID)
+			if err != nil {
+				return err
+			}
+			action, err := lockCaseDesignerAction(tx, actionID)
+			if err != nil {
+				return err
+			}
+			if action.RunID != run.ID || run.SessionID != session.ID {
+				return ErrNotFound
+			}
+			if action.Status == "executed" {
+				var existing store.TestCase
+				if err := tx.Where("origin_pending_action_id = ?", actionID).Take(&existing).Error; err != nil {
+					return fmt.Errorf("%w: executed create_case 缺少唯一来源用例", ErrConflict)
+				}
+				created = &existing
+				return nil
+			}
+			if action.Status != "approved" || action.ToolName != "create_case" {
+				return fmt.Errorf("%w: create_case 不是 approved", ErrConflict)
+			}
+			now := time.Now()
+			if err := validateCaseDesignerRun(run, fencing, now); err != nil {
+				return err
+			}
+			if err := validateApprovedActionNotExpired(action, now); err != nil {
+				return err
+			}
 			var existing store.TestCase
-			if err := tx.Where("origin_pending_action_id = ?", actionID).Take(&existing).Error; err != nil {
-				return fmt.Errorf("%w: executed create_case 缺少唯一来源用例", ErrConflict)
+			err = tx.Where("origin_pending_action_id = ?", actionID).Take(&existing).Error
+			if err == nil {
+				created = &existing
+				return nil
 			}
-			created = &existing
-			return nil
-		}
-		if action.Status != "approved" || action.ToolName != "create_case" {
-			return fmt.Errorf("%w: create_case 不是 approved", ErrConflict)
-		}
-		now := time.Now()
-		if err := validateCaseDesignerRun(run, fencing, now); err != nil {
-			return err
-		}
-		if err := validateApprovedActionNotExpired(action, now); err != nil {
-			return err
-		}
-		var existing store.TestCase
-		err = tx.Where("origin_pending_action_id = ?", actionID).Take(&existing).Error
-		if err == nil {
-			created = &existing
-			return nil
-		}
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
-		}
-		projectID, input, err := decodeCaseDesignerInput(action)
-		if err != nil {
-			return err
-		}
-		if projectID != session.ProjectID {
-			return fmt.Errorf("%w: create_case 项目与 Session 不一致", ErrForbidden)
-		}
-		if err := requireExecutedApprovedPlan(tx, session.ID); err != nil {
-			return err
-		}
-		var project store.Project
-		if err := tx.First(&project, projectID).Error; err != nil {
-			return err
-		}
-		if _, err := loadModuleInProject(tx, input.ModuleID, projectID); err != nil {
-			return err
-		}
-		if err := validateTitle(input.Title); err != nil {
-			return err
-		}
-		if err := validatePriority(input.Priority); err != nil {
-			return err
-		}
-		if err := validateSteps(input.Steps); err != nil {
-			return err
-		}
-		input.Steps = normalizeSteps(input.Steps)
-		value, err := createCaseInTx(tx, requester, &project, input, &CaseProvenance{SessionID: session.ID, RunID: run.ID, PendingActionID: action.ID})
-		if err != nil {
-			return err
-		}
-		created = &value
-		updated := tx.Model(&store.PendingAction{}).Where("id = ? AND status = ?", actionID, "approved").
-			Updates(map[string]any{"status": "executed", "completed_at": &now})
-		if updated.Error != nil || updated.RowsAffected != 1 {
-			if updated.Error != nil {
-				return updated.Error
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
 			}
-			return ErrConflict
-		}
-		artifact, err := json.Marshal(map[string]any{
-			"case_id": value.ID, "project_id": value.ProjectID, "module_id": value.ModuleID,
-			"case_no": value.CaseNo, "title": value.Title, "version": value.Version,
-			"source": "case_designer", "session_id": session.ID, "run_id": run.ID, "origin_pending_action_id": action.ID,
+			projectID, input, err := decodeCaseDesignerInput(action)
+			if err != nil {
+				return err
+			}
+			if projectID != session.ProjectID {
+				return fmt.Errorf("%w: create_case 项目与 Session 不一致", ErrForbidden)
+			}
+			if err := requireExecutedApprovedPlan(tx, session.ID); err != nil {
+				return err
+			}
+			var project store.Project
+			if err := tx.First(&project, projectID).Error; err != nil {
+				return err
+			}
+			if _, err := loadModuleInProject(tx, input.ModuleID, projectID); err != nil {
+				return err
+			}
+			if err := validateTitle(input.Title); err != nil {
+				return err
+			}
+			if err := validatePriority(input.Priority); err != nil {
+				return err
+			}
+			if err := validateSteps(input.Steps); err != nil {
+				return err
+			}
+			input.Steps = normalizeSteps(input.Steps)
+			value, err := createCaseInTx(tx, requester, &project, input, &CaseProvenance{SessionID: session.ID, RunID: run.ID, PendingActionID: action.ID})
+			if err != nil {
+				return err
+			}
+			created = &value
+			updated := tx.Model(&store.PendingAction{}).Where("id = ? AND status = ?", actionID, "approved").
+				Updates(map[string]any{"status": "executed", "completed_at": &now})
+			if updated.Error != nil || updated.RowsAffected != 1 {
+				if updated.Error != nil {
+					return updated.Error
+				}
+				return ErrConflict
+			}
+			artifact, err := json.Marshal(map[string]any{
+				"case_id": value.ID, "project_id": value.ProjectID, "module_id": value.ModuleID,
+				"case_no": value.CaseNo, "title": value.Title, "version": value.Version,
+				"source": "case_designer", "session_id": session.ID, "run_id": run.ID, "origin_pending_action_id": action.ID,
+			})
+			if err != nil {
+				return err
+			}
+			file, fileEvent, err := s.files.saveArtifactWithEvent(tx, requester, session.ID, SessionFileInput{FileName: "case-review.json", Size: int64(len(artifact)), Content: bytes.NewReader(artifact), RunID: &run.ID})
+			if err != nil {
+				return err
+			}
+			committed = append(committed, fileEvent)
+			callID, err := providerCallID(action)
+			if err != nil {
+				return err
+			}
+			result := modelgateway.ToolResult{ToolCallID: callID}
+			content, err := json.Marshal(map[string]any{"case_id": value.ID, "title": value.Title})
+			if err != nil {
+				return err
+			}
+			result.Content = string(content)
+			if err := s.appendEvent(tx, &committed, AppendEventInput{SessionID: session.ID, RunID: &run.ID, Type: "case.created", Payload: map[string]any{
+				"action_id": action.ID, "case_id": value.ID, "session_file_id": file.ID, "source": "case_designer",
+			}}); err != nil {
+				return err
+			}
+			return s.appendEvent(tx, &committed, AppendEventInput{SessionID: session.ID, RunID: &run.ID, Type: "tool.completed", Payload: map[string]any{
+				"action_id": action.ID, "tool_call_id": callID, "tool_name": action.ToolName, "result": result,
+			}})
 		})
-		if err != nil {
-			return err
+		if !errors.Is(err, errCaseNoTaken) || attempt == caseDesignerMaxTransactionAttempts {
+			break
 		}
-		file, fileEvent, err := s.files.saveArtifactWithEvent(tx, requester, session.ID, SessionFileInput{FileName: "case-review.json", Size: int64(len(artifact)), Content: bytes.NewReader(artifact), RunID: &run.ID})
-		if err != nil {
-			return err
-		}
-		committed = append(committed, fileEvent)
-		callID, err := providerCallID(action)
-		if err != nil {
-			return err
-		}
-		result := modelgateway.ToolResult{ToolCallID: callID}
-		content, err := json.Marshal(map[string]any{"case_id": value.ID, "title": value.Title})
-		if err != nil {
-			return err
-		}
-		result.Content = string(content)
-		if err := s.appendEvent(tx, &committed, AppendEventInput{SessionID: session.ID, RunID: &run.ID, Type: "case.created", Payload: map[string]any{
-			"action_id": action.ID, "case_id": value.ID, "session_file_id": file.ID, "source": "case_designer",
-		}}); err != nil {
-			return err
-		}
-		return s.appendEvent(tx, &committed, AppendEventInput{SessionID: session.ID, RunID: &run.ID, Type: "tool.completed", Payload: map[string]any{
-			"action_id": action.ID, "tool_call_id": callID, "tool_name": action.ToolName, "result": result,
-		}})
-	})
+	}
+	if errors.Is(err, errCaseNoTaken) {
+		return nil, s.failExecution(actionID, fencing, fmt.Errorf("%w: 用例编号冲突重试耗尽", ErrConflict), "case_no_conflict", "用例编号分配持续冲突")
+	}
 	if errors.Is(err, errApprovedActionExpired) {
 		return nil, s.closeExpiredExecution(actionID, fencing)
 	}

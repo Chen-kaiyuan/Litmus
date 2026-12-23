@@ -35,6 +35,11 @@ type CaseDesignerContextProvider struct {
 	urlSafetyCheck func(context.Context, *url.URL) error
 }
 
+var ssrfBlockedPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("255.255.255.255/32"),
+}
+
 func isSafeSSRFIP(ip net.IP) bool {
 	if ip == nil {
 		return false
@@ -44,6 +49,11 @@ func isSafeSSRFIP(ip net.IP) bool {
 		return false
 	}
 	addr = addr.Unmap()
+	for _, prefix := range ssrfBlockedPrefixes {
+		if prefix.Contains(addr) {
+			return false
+		}
+	}
 	return !(addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
 		addr.IsMulticast() || addr.IsUnspecified())
 }
@@ -302,6 +312,17 @@ func (s *CaseDesignerService) EnsureContextSnapshot(ctx context.Context, session
 	}
 	digest := sha256.Sum256(snapshot)
 	contextSHA := hex.EncodeToString(digest[:])
+	fileContents := make([][]byte, len(files))
+	for i := range files {
+		if _, err := validateSessionFileInput(files[i]); err != nil {
+			return err
+		}
+		content, err := io.ReadAll(files[i].Content)
+		if err != nil {
+			return err
+		}
+		fileContents[i] = content
+	}
 	var committed []*store.AgentEvent
 	err = s.transaction(func(tx *gorm.DB) error {
 		committed = nil
@@ -321,9 +342,10 @@ func (s *CaseDesignerService) EnsureContextSnapshot(ctx context.Context, session
 			return nil
 		}
 		if !run.DryRun {
-			for _, file := range files {
+			for i, file := range files {
 				runID := run.ID
 				file.RunID = &runID
+				file.Content = bytes.NewReader(fileContents[i])
 				_, fileEvent, err := s.files.save(tx, actor, sessionID, file, "context")
 				if err != nil {
 					return err

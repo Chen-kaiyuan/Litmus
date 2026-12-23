@@ -30,11 +30,15 @@ func modelRuntimeSnapshotOf(raw string) ModelRuntimeSnapshot {
 	return snapshot
 }
 
+func agentToolPolicyPtr(policy AgentToolPolicy) *AgentToolPolicy {
+	return &policy
+}
+
 func agentVersionInfoOf(version *store.AgentVersion) AgentVersionInfo {
 	policies := AgentToolPolicies{
-		ReadPrd: Allow, FigmaContext: Allow, SearchKnowledge: Allow,
-		ListModules: Allow, ListCases: Allow, GetCase: Allow,
-		ProposePlan: Ask, CreateCase: Ask,
+		ReadPrd: agentToolPolicyPtr(Allow), FigmaContext: agentToolPolicyPtr(Allow), SearchKnowledge: agentToolPolicyPtr(Allow),
+		ListModules: agentToolPolicyPtr(Allow), ListCases: agentToolPolicyPtr(Allow), GetCase: agentToolPolicyPtr(Allow),
+		ProposePlan: agentToolPolicyPtr(Ask), CreateCase: agentToolPolicyPtr(Ask),
 	}
 	_ = json.Unmarshal([]byte(version.ToolPolicies), &policies)
 	return AgentVersionInfo{Id: store.ID(version.ID), AgentId: store.ID(version.AgentID), Version: version.Version,

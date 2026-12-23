@@ -713,7 +713,7 @@ func TestCaseDesignerHTTPApproveAndRejectWithRealDispatcher(t *testing.T) {
 	}
 }
 
-func TestCaseDesignerRejectedDecisionCrashRecoveredByNewDispatcher(t *testing.T) {
+func TestCaseDesignerRejectedDecisionCrashRecoveredByStartupReconcileAndDispatcher(t *testing.T) {
 	f := newCaseDesignerAPIFixture(t, nil)
 	f.gateway.SetScripts([]modelgateway.Script{
 		caseDesignerToolScript("crash-reject-plan", "propose_plan", map[string]any{"project_id": fmt.Sprint(f.project.Id), "modules": []map[string]any{{"scope": "登录"}}}),
@@ -751,8 +751,11 @@ func TestCaseDesignerRejectedDecisionCrashRecoveredByNewDispatcher(t *testing.T)
 		defer stop()
 		_ = restarted.Close(cctx)
 	}()
+	if err := restarted.ReconcileStartup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	restarted.StartDispatcher(ctx)
-	waitForCondition(t, 5*time.Second, "新 Runner dispatcher 兜底恢复 rejected Run", func() bool {
+	waitForCondition(t, 5*time.Second, "新 Runner 启动接管后 dispatcher 兜底恢复 rejected Run", func() bool {
 		var stored store.AgentRun
 		return f.db.First(&stored, run.Id).Error == nil && stored.Status == "succeeded"
 	})

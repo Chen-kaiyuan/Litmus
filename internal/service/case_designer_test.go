@@ -327,6 +327,90 @@ func caseDesignerApprovedCreateFixture(t *testing.T) (*identityResolverFixture, 
 	return fixture, designer, run, action
 }
 
+func injectCaseNoTaken(t *testing.T, db *gorm.DB, failures int) *int {
+	t.Helper()
+	attempts := 0
+	name := fmt.Sprintf("test:case_no_taken_%d", store.NewID())
+	if err := db.Callback().Create().Before("gorm:create").Register(name, func(tx *gorm.DB) {
+		if tx.Statement.Table == "test_cases" {
+			attempts++
+			if attempts <= failures {
+				tx.Error = errCaseNoTaken
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Callback().Create().Remove(name) })
+	return &attempts
+}
+
+func TestCaseDesignerExecuteApprovedCreateRetriesWholeTransactionOnCaseNoConflict(t *testing.T) {
+	fixture, designer, run, action := caseDesignerApprovedCreateFixture(t)
+	attempts := injectCaseNoTaken(t, fixture.db, 2)
+	created, err := designer.ExecuteApprovedCreate(context.Background(), action.ID, run.FencingToken)
+	if err != nil {
+		t.Fatalf("前两次编号冲突后应重试成功: %v", err)
+	}
+	if created == nil || *attempts != 3 {
+		t.Fatalf("编号冲突整事务重试次数=%d created=%+v, want 3", *attempts, created)
+	}
+	var storedAction store.PendingAction
+	if err := fixture.db.First(&storedAction, action.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	var cases, artifacts int64
+	if err := fixture.db.Model(&store.TestCase{}).Where("origin_pending_action_id = ?", action.ID).Count(&cases).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.Model(&store.AgentSessionFile{}).Where("run_id = ? AND kind = ?", run.ID, "artifact").Count(&artifacts).Error; err != nil {
+		t.Fatal(err)
+	}
+	if storedAction.Status != "executed" || cases != 1 || artifacts != 1 {
+		t.Fatalf("重试成功提交异常: action=%s cases=%d artifacts=%d", storedAction.Status, cases, artifacts)
+	}
+}
+
+func TestCaseDesignerExecuteApprovedCreateCaseNoConflictExhaustionClosesRunAndAction(t *testing.T) {
+	fixture, designer, run, action := caseDesignerApprovedCreateFixture(t)
+	attempts := injectCaseNoTaken(t, fixture.db, 100)
+	_, err := designer.ExecuteApprovedCreate(context.Background(), action.ID, run.FencingToken)
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("编号冲突耗尽 err=%v, want ErrConflict", err)
+	}
+	if *attempts != 3 {
+		t.Fatalf("编号冲突重试次数=%d, want 3", *attempts)
+	}
+	var storedAction store.PendingAction
+	var storedRun store.AgentRun
+	if err := fixture.db.First(&storedAction, action.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.First(&storedRun, run.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if storedRun.Status != "failed" || storedRun.ErrorCode != "case_no_conflict" || storedAction.Status != "failed" || storedAction.CompletedAt == nil {
+		t.Fatalf("编号冲突耗尽未一致关闭: run=%+v action=%+v", storedRun, storedAction)
+	}
+	var cases, artifacts int64
+	if err := fixture.db.Model(&store.TestCase{}).Count(&cases).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.Model(&store.AgentSessionFile{}).Where("kind = ?", "artifact").Count(&artifacts).Error; err != nil {
+		t.Fatal(err)
+	}
+	if cases != 0 || artifacts != 0 {
+		t.Fatalf("编号冲突耗尽遗留业务写入: cases=%d artifacts=%d", cases, artifacts)
+	}
+	var failedEvents int64
+	if err := fixture.db.Model(&store.AgentEvent{}).Where("run_id = ? AND type = ?", run.ID, "run.failed").Count(&failedEvents).Error; err != nil {
+		t.Fatal(err)
+	}
+	if failedEvents != 1 {
+		t.Fatalf("run.failed=%d, want 1", failedEvents)
+	}
+}
+
 func TestCaseDesignerExpirePendingClosesApprovedOnlyRun(t *testing.T) {
 	fixture, _, _, run, action := caseDesignerApprovedFixture(t, "propose_plan")
 	var actionCount int64

@@ -115,8 +115,8 @@ func TestAgentCreateWritesVersionOneAtomically(t *testing.T) {
 	if v1.SystemPrompt != "v1" || v1.ApprovalTimeoutSeconds != 900 {
 		t.Fatalf("v1 默认值异常: %+v", v1)
 	}
-	if v1.ToolPolicies != `{"create_case":"ask","list_cases":"allow"}` {
-		t.Fatalf("tool policy 未按 key 规范化: %s", v1.ToolPolicies)
+	if v1.ToolPolicies != `{"create_case":"ask","figma_context":"allow","get_case":"allow","list_cases":"allow","list_modules":"allow","propose_plan":"ask","read_prd":"allow","search_knowledge":"allow"}` {
+		t.Fatalf("tool policy 未按 key 规范化并补齐八项默认值: %s", v1.ToolPolicies)
 	}
 	var model store.AIModel
 	if err := svc.db.First(&model, v1.ModelID).Error; err != nil {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -14,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"gorm.io/gorm"
 
 	"github.com/Chen-kaiyuan/Litmus/internal/store"
 )
@@ -135,6 +138,60 @@ func TestCaseDesignerStartupCleanupRemovesOnlyOrphanFiles(t *testing.T) {
 	}
 }
 
+func TestCaseDesignerContextRetryReplaysFileContent(t *testing.T) {
+	fixture, session, _, run := newCaseDesignerContextFixture(t)
+	root := t.TempDir()
+	content := []byte("\x89PNG\r\n\x1a\n")
+	provider := &caseDesignerContextStub{
+		snapshot: json.RawMessage(`{"prd":{"content":"PRD"},"figma":{"content":"design"}}`),
+		files:    []SessionFileInput{{FileName: "context.png", Size: int64(len(content)), Content: bytes.NewReader(content)}},
+	}
+	designer := NewCaseDesignerService(fixture.db, NewCaseService(fixture.db), NewPendingActionService(fixture.db), NewAgentEventService(fixture.db), NewSessionFileService(fixture.db, root), NewIdentityResolver(fixture.db), provider)
+	attempts := 0
+	name := fmt.Sprintf("test:context-retry-%d", store.NewID())
+	if err := fixture.db.Callback().Create().Before("gorm:create").Register(name, func(tx *gorm.DB) {
+		if tx.Statement.Table == "agent_session_files" {
+			attempts++
+			if attempts == 1 {
+				tx.Error = agentSessionSQLStateError{state: "40001"}
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = fixture.db.Callback().Create().Remove(name) })
+
+	if err := designer.EnsureContextSnapshot(context.Background(), session.ID, run.FencingToken); err != nil {
+		t.Fatalf("事务重试后应重新提供完整文件内容: %v", err)
+	}
+	if attempts != 2 || provider.calls != 1 {
+		t.Fatalf("上下文重试次数异常: attempts=%d provider=%d", attempts, provider.calls)
+	}
+	var stored store.AgentSessionFile
+	if err := fixture.db.Where("session_id = ? AND kind = ?", session.ID, "context").First(&stored).Error; err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(root, stored.StoragePath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, content) {
+		t.Fatalf("重试落盘内容=%v, want %v", got, content)
+	}
+}
+
+func TestCaseDesignerContextRejectsNilFileContent(t *testing.T) {
+	fixture, session, _, run := newCaseDesignerContextFixture(t)
+	provider := &caseDesignerContextStub{
+		snapshot: json.RawMessage(`{"prd":{"content":"PRD"},"figma":{"content":"design"}}`),
+		files:    []SessionFileInput{{FileName: "context.txt", Size: 0}},
+	}
+	designer := NewCaseDesignerService(fixture.db, NewCaseService(fixture.db), NewPendingActionService(fixture.db), NewAgentEventService(fixture.db), NewSessionFileService(fixture.db, t.TempDir()), NewIdentityResolver(fixture.db), provider)
+	if err := designer.EnsureContextSnapshot(context.Background(), session.ID, run.FencingToken); err == nil {
+		t.Fatal("nil 文件内容不得被转换为空文件后提交")
+	}
+}
+
 func TestCaseDesignerContextReuseRestoresOriginalRequesterBeforeReturn(t *testing.T) {
 	fixture, session, runs, run := newCaseDesignerContextFixture(t)
 	provider := &caseDesignerContextStub{snapshot: json.RawMessage(`{"prd":{"content":"只读取一次"},"figma":{"content":"设计快照"}}`)}
@@ -170,7 +227,7 @@ func TestCaseDesignerContextReuseRestoresOriginalRequesterBeforeReturn(t *testin
 }
 
 func TestCaseDesignerSSRFValidationRejectsPrivateAndNonHTTP(t *testing.T) {
-	for _, ip := range []string{"127.0.0.1", "::1", "10.1.2.3", "172.16.0.1", "192.168.1.10", "fc00::1", "fdff::1", "169.254.169.254", "fe80::1", "0.0.0.0", "::", "224.0.0.1"} {
+	for _, ip := range []string{"127.0.0.1", "::1", "10.1.2.3", "172.16.0.1", "192.168.1.10", "fc00::1", "fdff::1", "169.254.169.254", "fe80::1", "0.0.0.0", "::", "224.0.0.1", "100.64.0.1", "100.127.255.254", "255.255.255.255"} {
 		if isSafeSSRFIP(net.ParseIP(ip)) {
 			t.Fatalf("危险 IP 未被拒绝: %s", ip)
 		}

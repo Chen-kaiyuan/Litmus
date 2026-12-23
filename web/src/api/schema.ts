@@ -2326,14 +2326,14 @@ export interface components {
         AgentToolPolicy: "allow" | "ask" | "deny";
         /** @description Case Designer 八项白名单工具的规范化策略（支持部分键，未传键按只读默认 allow、写工具默认 ask 补齐）；六个只读工具仅允许 allow/deny，写工具 propose_plan/create_case 仅允许 ask/deny */
         AgentToolPolicies: {
-            read_prd: components["schemas"]["AgentToolPolicy"];
-            figma_context: components["schemas"]["AgentToolPolicy"];
-            search_knowledge: components["schemas"]["AgentToolPolicy"];
-            list_modules: components["schemas"]["AgentToolPolicy"];
-            list_cases: components["schemas"]["AgentToolPolicy"];
-            get_case: components["schemas"]["AgentToolPolicy"];
-            propose_plan: components["schemas"]["AgentToolPolicy"];
-            create_case: components["schemas"]["AgentToolPolicy"];
+            read_prd?: components["schemas"]["AgentToolPolicy"];
+            figma_context?: components["schemas"]["AgentToolPolicy"];
+            search_knowledge?: components["schemas"]["AgentToolPolicy"];
+            list_modules?: components["schemas"]["AgentToolPolicy"];
+            list_cases?: components["schemas"]["AgentToolPolicy"];
+            get_case?: components["schemas"]["AgentToolPolicy"];
+            propose_plan?: components["schemas"]["AgentToolPolicy"];
+            create_case?: components["schemas"]["AgentToolPolicy"];
         };
         /** @description 钉版模型运行时非敏感配置；绝不包含 API Key、凭据密文或凭据摘要 */
         ModelRuntimeSnapshot: {
@@ -2357,7 +2357,7 @@ export interface components {
             model_id: components["schemas"]["Id"];
             /** @description Case Designer system prompt */
             system_prompt: string;
-            tool_policies: components["schemas"]["AgentToolPolicies"];
+            tool_policies?: components["schemas"]["AgentToolPolicies"];
             /**
              * @description 单次 Run 最大模型/工具循环步数
              * @default 20

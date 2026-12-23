@@ -18,12 +18,17 @@ import (
 	"github.com/Chen-kaiyuan/Litmus/internal/store"
 )
 
-const runnerLeaseTTL = 30 * time.Second
+const (
+	runnerLeaseTTL      = 30 * time.Second
+	conflictRetryLimit  = 5
+	conflictRetryWindow = time.Minute
+)
 
 var (
-	errWaitingApproval       = errors.New("harness: waiting for approval")
-	errApprovedActionsRemain = errors.New("harness: other approved actions remain")
-	errBudgetExceeded        = errors.New("harness: budget exceeded")
+	errWaitingApproval        = errors.New("harness: waiting for approval")
+	errApprovedActionsRemain  = errors.New("harness: other approved actions remain")
+	errBudgetExceeded         = errors.New("harness: budget exceeded")
+	errConflictRetryExhausted = errors.New("harness: conflict retry budget exhausted")
 )
 
 type GatewayResolver interface {
@@ -402,8 +407,9 @@ func (r *Runner) execute(ctx context.Context, runID, resumeActionID int64, allow
 	var current store.AgentRun
 	if loadErr := r.db.Select("status", "cancel_requested", "fencing_token", "lease_owner").First(&current, run.ID).Error; loadErr == nil {
 		if errors.Is(err, errWaitingApproval) {
-			if current.Status == "waiting_approval" && current.FencingToken == run.FencingToken && current.LeaseOwner == run.LeaseOwner {
-				if err := r.extendApprovalLease(&run); err != nil {
+			if (current.Status == "running" || current.Status == "waiting_approval") && !current.CancelRequested &&
+				current.FencingToken == run.FencingToken && current.LeaseOwner == run.LeaseOwner {
+				if err := r.persistWaitingApproval(&run); err != nil {
 					return err
 				}
 				return nil
@@ -412,6 +418,26 @@ func (r *Runner) execute(ctx context.Context, runID, resumeActionID int64, allow
 		}
 	}
 	return r.finishClaimedError(run, err, "run_failed")
+}
+
+func transientTransactionConflict(err error) bool {
+	if err == nil {
+		return false
+	}
+	var stateErr interface{ SQLState() string }
+	if errors.As(err, &stateErr) {
+		switch strings.ToLower(stateErr.SQLState()) {
+		case "40001", "40p01":
+			return true
+		}
+	}
+	message := strings.ToLower(err.Error())
+	for _, marker := range []string{"40001", "40p01", "could not serialize", "deadlock detected", "database is locked", "database table is locked", "sqlite_busy"} {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Runner) finishClaimedError(run store.AgentRun, cause error, code string) error {
@@ -431,9 +457,12 @@ func (r *Runner) finishClaimedError(run store.AgentRun, cause error, code string
 	if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
 		return nil
 	}
-	if errors.Is(cause, service.ErrConflict) {
-		// 锁序竞争/序列化或联合校验瞬时冲突不能直接把健康 Run 判死；释放并提升 fencing 交给后续调度。
-		return r.requeueClaimedConflict(run)
+	if transientTransactionConflict(cause) {
+		err := r.requeueClaimedConflict(run)
+		if !errors.Is(err, errConflictRetryExhausted) {
+			return err
+		}
+		code = "conflict_retry_exhausted"
 	}
 	if err := r.finishRun(run.ID, run.FencingToken, run.LeaseOwner, "failed", code, publicRunErrorMessage(code, cause)); err != nil && !errors.Is(err, service.ErrConflict) {
 		return err
@@ -465,7 +494,11 @@ func publicRunErrorMessage(code string, cause error) string {
 }
 
 func (r *Runner) requeueClaimedConflict(run store.AgentRun) error {
+	var committed *store.AgentEvent
+	exhausted := false
 	err := r.db.Transaction(func(tx *gorm.DB) error {
+		committed = nil
+		exhausted = false
 		session, current, err := lockRunnerWriteScope(tx, run.SessionID, run.ID)
 		if err != nil {
 			return err
@@ -476,6 +509,24 @@ func (r *Runner) requeueClaimedConflict(run store.AgentRun) error {
 			return nil
 		}
 		now := time.Now()
+		var recent []store.AgentEvent
+		if err := tx.Select("payload_json").Where("run_id = ? AND type = ? AND created_at >= ?", current.ID, "run.requeued", now.Add(-conflictRetryWindow)).
+			Find(&recent).Error; err != nil {
+			return err
+		}
+		retries := 0
+		for _, event := range recent {
+			var payload struct {
+				Reason string `json:"reason"`
+			}
+			if json.Unmarshal([]byte(event.PayloadJSON), &payload) == nil && payload.Reason == "conflict_retry" {
+				retries++
+			}
+		}
+		if retries >= conflictRetryLimit {
+			exhausted = true
+			return nil
+		}
 		nextFencing := current.FencingToken + 1
 		res := tx.Model(&store.AgentRun{}).
 			Where("id = ? AND fencing_token = ? AND status IN ?", current.ID, current.FencingToken, []string{"running", "waiting_approval", "queued"}).
@@ -489,18 +540,19 @@ func (r *Runner) requeueClaimedConflict(run store.AgentRun) error {
 		if res.RowsAffected != 1 {
 			return nil
 		}
-		_, err = r.events.Append(tx, service.AppendEventInput{
+		committed, err = r.events.Append(tx, service.AppendEventInput{
 			SessionID: session.ID, RunID: &current.ID, Type: "run.requeued", SessionStatus: "queued",
 			Payload: map[string]any{"previous_fencing_token": current.FencingToken, "fencing_token": nextFencing, "reason": "conflict_retry"},
 		})
 		return err
 	})
 	if err != nil {
-		if errors.Is(err, service.ErrConflict) {
-			return service.ErrConflict
-		}
 		return err
 	}
+	if exhausted {
+		return errConflictRetryExhausted
+	}
+	r.events.PublishCommitted(committed)
 	return service.ErrConflict
 }
 
@@ -586,7 +638,7 @@ func (r *Runner) finishRun(runID, fencing int64, owner, status, code, message st
 	if err := r.db.Model(&store.AgentRun{}).Select("session_id").Where("id = ?", runID).Take(&location).Error; err != nil {
 		return err
 	}
-	var committed *store.AgentEvent
+	var committed []*store.AgentEvent
 	now := time.Now()
 	err := r.db.Transaction(func(tx *gorm.DB) error {
 		committed = nil
@@ -608,6 +660,34 @@ func (r *Runner) finishRun(runID, fencing int64, owner, status, code, message st
 		} else if run.CancelRequested || run.Status == "cancelling" || run.LeaseOwner == "" ||
 			run.LeaseExpiresAt == nil || !run.LeaseExpiresAt.After(now) {
 			return fmt.Errorf("%w: 非取消终态需要有效捕获租约", service.ErrConflict)
+		}
+		if status == "failed" {
+			query := tx.Where("run_id = ? AND status = ? AND completed_at IS NULL", run.ID, "approved").Order("id ASC")
+			if tx.Dialector.Name() == "postgres" {
+				query = query.Clauses(clause.Locking{Strength: "UPDATE"})
+			}
+			var actions []store.PendingAction
+			if err := query.Find(&actions).Error; err != nil {
+				return err
+			}
+			for _, action := range actions {
+				result := tx.Model(&store.PendingAction{}).Where("id = ? AND status = ? AND completed_at IS NULL", action.ID, "approved").
+					Updates(map[string]any{"status": "failed", "completed_at": &now})
+				if result.Error != nil {
+					return result.Error
+				}
+				if result.RowsAffected != 1 {
+					return fmt.Errorf("%w: 失败 Run 的 approved action 已变化", service.ErrConflict)
+				}
+				event, err := r.events.Append(tx, service.AppendEventInput{SessionID: run.SessionID, RunID: &run.ID, Type: "tool.failed", Payload: map[string]any{
+					"action_id": action.ID, "tool_call_id": action.ToolCallID, "tool_name": action.ToolName,
+					"result": modelgateway.ToolResult{ToolCallID: action.ToolCallID, Content: message, IsError: true},
+				}})
+				if err != nil {
+					return err
+				}
+				committed = append(committed, event)
+			}
 		}
 		updates := map[string]any{
 			"status": status, "error_code": code, "error_message": message,
@@ -632,32 +712,71 @@ func (r *Runner) finishRun(runID, fencing int64, owner, status, code, message st
 		if code != "" {
 			payload["error_code"] = code
 		}
-		committed, err = r.events.Append(tx, service.AppendEventInput{
+		event, err := r.events.Append(tx, service.AppendEventInput{
 			SessionID: run.SessionID, RunID: &runID, Type: eventType,
 			SessionStatus: sessionStatus, Payload: payload,
 		})
-		return err
+		if err != nil {
+			return err
+		}
+		committed = append(committed, event)
+		return nil
 	})
 	if err == nil {
-		r.events.PublishCommitted(committed)
+		for _, event := range committed {
+			r.events.PublishCommitted(event)
+		}
 	}
 	return err
 }
 
-func (r *Runner) extendApprovalLease(run *store.AgentRun) error {
-	var earliest store.PendingAction
-	err := r.db.Select("expires_at").Where("run_id = ? AND status = ? AND expires_at IS NOT NULL", run.ID, "pending").
-		Order("expires_at ASC").Take(&earliest).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
+func (r *Runner) persistWaitingApproval(run *store.AgentRun) error {
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		session, current, err := lockRunnerWriteScope(tx, run.SessionID, run.ID)
+		if err != nil {
+			return err
+		}
+		now := time.Now()
+		if session.LatestRunID == nil || *session.LatestRunID != current.ID || current.SessionID != session.ID ||
+			current.FencingToken != run.FencingToken || current.LeaseOwner != run.LeaseOwner || current.CancelRequested ||
+			(current.Status != "running" && current.Status != "waiting_approval") || current.LeaseOwner == "" ||
+			current.LeaseExpiresAt == nil || !current.LeaseExpiresAt.After(now) {
+			return fmt.Errorf("%w: waiting 持久化时 Session、owner、fencing、状态或租约已变化", service.ErrConflict)
+		}
+		var earliest store.PendingAction
+		err = tx.Select("expires_at").Where("run_id = ? AND status = ? AND expires_at IS NOT NULL", current.ID, "pending").
+			Order("expires_at ASC").Take(&earliest).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if earliest.ExpiresAt == nil {
+			return fmt.Errorf("%w: waiting Run 缺少审批到期时间", service.ErrConflict)
+		}
+		result := tx.Model(&store.AgentRun{}).
+			Where("id = ? AND fencing_token = ? AND lease_owner = ? AND status IN ?", current.ID, current.FencingToken, current.LeaseOwner, []string{"running", "waiting_approval"}).
+			Where("lease_expires_at IS NOT NULL AND lease_expires_at > ?", now).
+			Updates(map[string]any{
+				"status": "waiting_approval", "lease_expires_at": earliest.ExpiresAt, "heartbeat_at": &now, "updated_at": now,
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return fmt.Errorf("%w: waiting Run 状态或租约已变化", service.ErrConflict)
+		}
+		result = tx.Model(&store.AgentSession{}).Where("id = ?", session.ID).
+			Updates(map[string]any{"status": "waiting_approval", "updated_at": now})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return fmt.Errorf("%w: waiting Session 状态已变化", service.ErrConflict)
+		}
 		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if earliest.ExpiresAt == nil {
-		return fmt.Errorf("%w: waiting Run 缺少审批到期时间", service.ErrConflict)
-	}
-	return r.runs.Heartbeat(run.ID, run.LeaseOwner, run.FencingToken, *earliest.ExpiresAt)
+	})
 }
 
 func (r *Runner) finalizeCancelling() error {
@@ -740,7 +859,7 @@ func (r *Runner) ReconcileStartup(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// scanDispatcher 每轮非阻塞派发 approved/未结清 rejected/queued；任何单项或维护失败都不提前退出本轮。
+// scanDispatcher 每轮非阻塞派发 approved/无 pending 的 rejected/queued；任何单项或维护失败都不提前退出本轮。
 func (r *Runner) scanDispatcher(ctx context.Context) {
 	if err := ctx.Err(); err != nil {
 		return
@@ -749,18 +868,15 @@ func (r *Runner) scanDispatcher(ctx context.Context) {
 	_ = r.actions.ExpirePending(time.Now())
 	_, _ = r.runs.RequeueExpired(time.Now())
 
-	var decided []struct {
-		ID     int64
-		Status string
-	}
+	var decided []int64
 	if err := r.db.WithContext(ctx).Table("pending_actions").
-		Select("pending_actions.id, pending_actions.status").
+		Select("pending_actions.id").
 		Joins("JOIN agent_runs ON agent_runs.id = pending_actions.run_id").
-		Where("pending_actions.status IN ? AND agent_runs.status IN ? AND agent_runs.cancel_requested = ?",
-			[]string{"approved", "rejected"}, []string{"queued", "running", "waiting_approval"}, false).
-		Order("pending_actions.id ASC").Scan(&decided).Error; err == nil {
-		for _, item := range decided {
-			id := item.ID
+		Where("(pending_actions.status = ? OR (pending_actions.status = ? AND NOT EXISTS (SELECT 1 FROM pending_actions AS pending WHERE pending.run_id = pending_actions.run_id AND pending.status = ?))) AND agent_runs.status IN ? AND agent_runs.cancel_requested = ?",
+			"approved", "rejected", "pending", []string{"queued", "running", "waiting_approval"}, false).
+		Order("pending_actions.id ASC").Pluck("id", &decided).Error; err == nil {
+		for _, id := range decided {
+			id := id
 			r.launch(func() {
 				_ = r.resumeDecided(id, true)
 			})
@@ -786,8 +902,6 @@ func (r *Runner) StartDispatcher(ctx context.Context) {
 	r.mu.Unlock()
 	go func() {
 		defer r.wg.Done()
-		// 首次启动时接管一次崩溃前遗留租约（requeue running / 接管 waiting_approval lease owner），后续周期不再全量 requeue。
-		_, _ = r.runs.RequeueForRecovery(r.ownerID(), time.Now(), runnerLeaseTTL)
 		ticker := time.NewTicker(500 * time.Millisecond)
 		defer ticker.Stop()
 		for {

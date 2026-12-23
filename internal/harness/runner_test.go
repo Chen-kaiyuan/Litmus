@@ -634,6 +634,40 @@ func TestRunnerCloseLeavesRunRecoverable(t *testing.T) {
 	}
 }
 
+func TestRunnerStartDispatcherDoesNotRecoverHealthyRunningRun(t *testing.T) {
+	f := newHarnessFixture(t, nil)
+	blocking := newHarnessBlockingGateway()
+	f.gateways.runtime.Gateway = blocking
+	run := f.newRun(t, "dispatcher 不得接管本进程健康 Run", false)
+	if err := f.runner.Start(run.ID); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-blocking.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("模型流未启动")
+	}
+	before := f.currentRun(t, run.ID)
+	if before.Status != "running" || before.LeaseOwner == "" {
+		t.Fatalf("测试前置 Run 不健康: %+v", before)
+	}
+	dispatcherCtx, cancelDispatcher := context.WithCancel(context.Background())
+	f.runner.StartDispatcher(dispatcherCtx)
+	cancelDispatcher()
+	closeCtx, cancelClose := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelClose()
+	if err := f.runner.Close(closeCtx); err != nil {
+		t.Fatal(err)
+	}
+	stored := f.currentRun(t, run.ID)
+	if stored.Status != before.Status || stored.FencingToken != before.FencingToken || stored.LeaseOwner != before.LeaseOwner {
+		t.Fatalf("StartDispatcher 改写了健康 Run: before=%+v after=%+v", before, stored)
+	}
+	if got := harnessCountEvents(t, f.db, run.ID, "run.requeued"); got != 0 {
+		t.Fatalf("StartDispatcher 写入 run.requeued=%d, want 0", got)
+	}
+}
+
 func TestRunnerRunWriteLockScopePostgresOrder(t *testing.T) {
 	capture := &harnessSQLCapture{}
 	db, err := gorm.Open(postgres.New(postgres.Config{
@@ -1035,6 +1069,44 @@ func TestRunnerWaitingApprovalOutlivesInitialLeaseWithoutModel(t *testing.T) {
 	}
 	if got := f.currentRun(t, run.ID).Status; got != "succeeded" {
 		t.Fatalf("长时间等待恢复后 Run status=%q", got)
+	}
+}
+
+func TestRunnerRequeuedWaitingApprovalPersistsWaitingStateAndLease(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{
+		harnessToolScript(modelgateway.ToolCall{ID: "requeued-waiting", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`)}),
+		harnessTextScript("等待恢复后完成"),
+	})
+	run := f.newRun(t, "requeue 后恢复等待", false)
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	action := f.pendingByCall(t, run.ID, "requeued-waiting")
+	waiting := f.currentRun(t, run.ID)
+	if err := f.runner.requeueClaimedConflict(waiting); !errors.Is(err, service.ErrConflict) {
+		t.Fatalf("测试前置 requeue err=%v, want ErrConflict", err)
+	}
+	requeued := f.currentRun(t, run.ID)
+	if requeued.Status != "queued" {
+		t.Fatalf("测试前置 status=%q, want queued", requeued.Status)
+	}
+	_ = f.runner.Run(context.Background(), run.ID)
+	stored := f.currentRun(t, run.ID)
+	var session store.AgentSession
+	if err := f.db.First(&session, run.SessionID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status != "waiting_approval" || session.Status != "waiting_approval" {
+		t.Fatalf("requeue 后等待状态未持久化: run=%s session=%s", stored.Status, session.Status)
+	}
+	if stored.FencingToken != requeued.FencingToken || stored.LeaseOwner != f.runner.ownerID() {
+		t.Fatalf("等待持久化改变 fencing 或 owner: before=%+v after=%+v", requeued, stored)
+	}
+	if stored.LeaseExpiresAt == nil || action.ExpiresAt == nil || !stored.LeaseExpiresAt.Equal(*action.ExpiresAt) {
+		t.Fatalf("等待租约未延长到审批到期: lease=%v approval=%v", stored.LeaseExpiresAt, action.ExpiresAt)
+	}
+	if got := len(f.mock.Requests()); got != 1 {
+		t.Fatalf("pending 恢复不应再次调用模型，requests=%d", got)
 	}
 }
 
@@ -1686,6 +1758,142 @@ func TestRunnerConflictErrorDoesNotFailHealthyRun(t *testing.T) {
 	}
 }
 
+type transientCreateConflictExecutor struct {
+	*harnessCaseExecutor
+	calls int
+}
+
+func (e *transientCreateConflictExecutor) ExecuteApprovedCreate(ctx context.Context, actionID, fencing int64) (*store.TestCase, error) {
+	e.calls++
+	if e.calls == 1 {
+		return nil, fmt.Errorf("%w: serialization failed SQLSTATE 40001", service.ErrConflict)
+	}
+	return e.harnessCaseExecutor.ExecuteApprovedCreate(ctx, actionID, fencing)
+}
+
+func TestRunnerTransientConflictPublishesRequeueAndCreatesCaseOnce(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{
+		harnessToolScript(modelgateway.ToolCall{ID: "transient-create", Name: "create_case", Arguments: json.RawMessage(`{"title":"只创建一次"}`)}),
+		harnessTextScript("冲突恢复完成"),
+	})
+	run := f.newRun(t, "瞬时建例冲突", false)
+	f.seedExecutedPlan(t, run.ID)
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	action := f.pendingByCall(t, run.ID, "transient-create")
+	f.approve(t, &action)
+	executor := &transientCreateConflictExecutor{harnessCaseExecutor: f.executor}
+	f.runner.cases = executor
+	sub := f.events.Subscribe(f.session.ID, 32)
+	defer f.events.Unsubscribe(sub)
+
+	_ = f.runner.ResumeDecided(action.ID)
+	if got := f.currentRun(t, run.ID).Status; got != "queued" {
+		t.Fatalf("首次瞬时冲突后 status=%q, want queued", got)
+	}
+	if err := f.runner.resumeDecided(action.ID, true); err != nil {
+		t.Fatalf("瞬时冲突后的恢复执行: %v", err)
+	}
+	stored := f.currentRun(t, run.ID)
+	storedAction := f.pendingByCall(t, run.ID, "transient-create")
+	if stored.Status != "succeeded" || storedAction.Status != "executed" || executor.calls != 2 || harnessCountCases(t, f.db) != 1 {
+		t.Fatalf("冲突恢复副作用异常: run=%+v action=%s calls=%d cases=%d", stored, storedAction.Status, executor.calls, harnessCountCases(t, f.db))
+	}
+	if got := harnessCountEvents(t, f.db, run.ID, "run.requeued"); got != 1 {
+		t.Fatalf("run.requeued=%d, want 1", got)
+	}
+	if got := harnessCountEvents(t, f.db, run.ID, "run.failed"); got != 0 {
+		t.Fatalf("run.failed=%d, want 0", got)
+	}
+	deadline := time.NewTimer(time.Second)
+	defer deadline.Stop()
+	for {
+		select {
+		case message := <-sub.Events:
+			if message.Event != nil && message.Event.Type == "run.requeued" {
+				return
+			}
+		case <-deadline.C:
+			t.Fatal("已提交的 conflict_retry run.requeued 未发布给订阅者")
+		}
+	}
+}
+
+type repeatedConflictPlanExecutor struct {
+	*harnessCaseExecutor
+	calls int
+	err   error
+}
+
+func (e *repeatedConflictPlanExecutor) ExecuteApprovedPlan(context.Context, int64, int64) (modelgateway.ToolResult, error) {
+	e.calls++
+	return modelgateway.ToolResult{}, e.err
+}
+
+func TestRunnerPersistentConflictExhaustsBudgetAndClosesApprovedAction(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{
+		harnessToolScript(modelgateway.ToolCall{ID: "persistent-conflict", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`)}),
+	})
+	run := f.newRun(t, "持续事务冲突", false)
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	action := f.pendingByCall(t, run.ID, "persistent-conflict")
+	f.approve(t, &action)
+	executor := &repeatedConflictPlanExecutor{
+		harnessCaseExecutor: f.executor,
+		err:                 fmt.Errorf("%w: serialization failed SQLSTATE 40001", service.ErrConflict),
+	}
+	f.runner.cases = executor
+	for attempt := 0; attempt < 6; attempt++ {
+		_ = f.runner.resumeDecided(action.ID, true)
+	}
+	stored := f.currentRun(t, run.ID)
+	storedAction := f.pendingByCall(t, run.ID, "persistent-conflict")
+	if stored.Status != "failed" || stored.ErrorCode != "conflict_retry_exhausted" {
+		t.Fatalf("持续冲突未在预算后失败: %+v", stored)
+	}
+	if storedAction.Status == "approved" || storedAction.CompletedAt == nil {
+		t.Fatalf("Run 已失败但 approved action 未原子关闭: %+v", storedAction)
+	}
+	if executor.calls != 6 || stored.FencingToken != run.FencingToken+5 {
+		t.Fatalf("冲突重试预算异常: calls=%d fencing=%d initial=%d", executor.calls, stored.FencingToken, run.FencingToken)
+	}
+	if got := harnessCountEvents(t, f.db, run.ID, "run.requeued"); got != 5 {
+		t.Fatalf("run.requeued=%d, want 5", got)
+	}
+	if got := harnessCountEvents(t, f.db, run.ID, "run.failed"); got != 1 {
+		t.Fatalf("run.failed=%d, want 1", got)
+	}
+}
+
+func TestRunnerDeterministicConflictFailsWithoutRequeue(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{
+		harnessToolScript(modelgateway.ToolCall{ID: "business-conflict", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`)}),
+	})
+	run := f.newRun(t, "确定性业务冲突", false)
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	action := f.pendingByCall(t, run.ID, "business-conflict")
+	f.approve(t, &action)
+	executor := &repeatedConflictPlanExecutor{
+		harnessCaseExecutor: f.executor,
+		err:                 fmt.Errorf("%w: 业务状态不允许执行", service.ErrConflict),
+	}
+	f.runner.cases = executor
+	_ = f.runner.ResumeDecided(action.ID)
+	stored := f.currentRun(t, run.ID)
+	storedAction := f.pendingByCall(t, run.ID, "business-conflict")
+	if stored.Status != "failed" || storedAction.Status == "approved" {
+		t.Fatalf("确定性冲突未安全失败并关闭 action: run=%+v action=%+v", stored, storedAction)
+	}
+	if executor.calls != 1 || harnessCountEvents(t, f.db, run.ID, "run.requeued") != 0 {
+		t.Fatalf("确定性冲突被重试: calls=%d requeued=%d", executor.calls, harnessCountEvents(t, f.db, run.ID, "run.requeued"))
+	}
+}
+
 func TestRunnerInternalErrorMessageIsSanitized(t *testing.T) {
 	f := newHarnessFixture(t, []modelgateway.Script{{Err: errors.New(`pq: relation "secret_internal_table" does not exist`)}})
 	run := f.newRun(t, "内部错误脱敏", false)
@@ -1901,6 +2109,56 @@ func (e *selectiveFailExecutor) ExecuteApprovedPlan(ctx context.Context, actionI
 }
 func (e *selectiveFailExecutor) ExecuteApprovedCreate(ctx context.Context, actionID, fencing int64) (*store.TestCase, error) {
 	return e.delegate.ExecuteApprovedCreate(ctx, actionID, fencing)
+}
+
+func TestRunnerScanDispatcherSkipsRejectedWithPendingWithoutResumeQuery(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{
+		harnessToolScript(modelgateway.ToolCall{ID: "rejected-before-pending", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`)}),
+	})
+	run := f.newRun(t, "rejected 后仍有 pending", false)
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	action := f.pendingByCall(t, run.ID, "rejected-before-pending")
+	f.reject(t, &action, "先拒绝")
+	action = f.pendingByCall(t, run.ID, "rejected-before-pending")
+	pending := action
+	pending.ID = store.NewID()
+	pending.ToolCallID = "still-pending"
+	pending.Status = "pending"
+	pending.DecisionPrincipalJSON = nil
+	pending.DecidedBy = nil
+	pending.DecisionReason = ""
+	pending.DecidedAt = nil
+	pending.CompletedAt = nil
+	if err := f.db.Create(&pending).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	resumeQueries := make(chan struct{}, 1)
+	name := fmt.Sprintf("test:dispatcher-rejected-pending-%d", store.NewID())
+	if err := f.db.Callback().Query().Before("gorm:query").Register(name, func(tx *gorm.DB) {
+		if tx.Statement.Table == "pending_actions" {
+			if _, ok := tx.Statement.Dest.(*int64); ok {
+				select {
+				case resumeQueries <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.db.Callback().Query().Remove(name) })
+	f.runner.scanDispatcher(context.Background())
+	select {
+	case <-resumeQueries:
+		t.Fatal("仍有 pending 的 rejected 被重复派发并触发恢复查询")
+	case <-time.After(150 * time.Millisecond):
+	}
+	if got := len(f.mock.Requests()); got != 1 {
+		t.Fatalf("仍有 pending 的 rejected 不应恢复模型，requests=%d", got)
+	}
 }
 
 func TestRunnerScanDispatcherIgnoresFailingApprovedBeforeQueued(t *testing.T) {
