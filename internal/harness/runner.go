@@ -431,10 +431,12 @@ func transientTransactionConflict(err error) bool {
 			return true
 		}
 	}
-	message := strings.ToLower(err.Error())
-	for _, marker := range []string{"40001", "40p01", "could not serialize", "deadlock detected", "database is locked", "database table is locked", "sqlite_busy"} {
-		if strings.Contains(message, marker) {
-			return true
+	for current := err; current != nil; current = errors.Unwrap(current) {
+		message := strings.ToLower(current.Error())
+		for _, marker := range []string{"40001", "40p01", "could not serialize", "deadlock detected", "database is locked", "database table is locked", "sqlite_busy"} {
+			if strings.Contains(message, marker) {
+				return true
+			}
 		}
 	}
 	return false

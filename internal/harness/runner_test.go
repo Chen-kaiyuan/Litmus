@@ -1820,6 +1820,146 @@ func TestRunnerTransientConflictPublishesRequeueAndCreatesCaseOnce(t *testing.T)
 	}
 }
 
+func TestRunnerCaseNoConflictExhaustionClosesEveryApprovedAction(t *testing.T) {
+	f := newHarnessFixture(t, nil)
+	createArgs, err := json.Marshal(map[string]any{
+		"title": "编号冲突建例", "project_id": fmt.Sprint(f.session.ProjectID), "module_id": fmt.Sprint(f.executor.moduleID),
+		"priority": "P1", "steps": []map[string]any{{"step": "登录", "expected": "成功"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mock := modelgateway.NewMock([]modelgateway.Script{
+		harnessToolScript(modelgateway.ToolCall{ID: "case-no-plan", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`)}),
+		harnessToolsScript(
+			modelgateway.ToolCall{ID: "case-no-create-1", Name: "create_case", Arguments: createArgs},
+			modelgateway.ToolCall{ID: "case-no-create-2", Name: "create_case", Arguments: createArgs},
+		),
+	})
+	f.gateways.runtime.Gateway = mock
+	f.mock = mock
+	f.useProductionCaseDesigner(t)
+	run := f.newRun(t, "编号冲突耗尽关闭全部审批", false)
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	plan := f.pendingByCall(t, run.ID, "case-no-plan")
+	f.approve(t, &plan)
+	if err := f.runner.ResumeDecided(plan.ID); err != nil {
+		t.Fatal(err)
+	}
+	first := f.pendingByCall(t, run.ID, "case-no-create-1")
+	second := f.pendingByCall(t, run.ID, "case-no-create-2")
+	f.approve(t, &first)
+	f.approve(t, &second)
+
+	attempts := 0
+	name := fmt.Sprintf("test:runner-case-no-taken-%d", store.NewID())
+	if err := f.db.Callback().Create().Before("gorm:create").Register(name, func(tx *gorm.DB) {
+		if tx.Statement.Table == "test_cases" {
+			attempts++
+			tx.Error = errors.New("UNIQUE constraint failed: test_cases.project_id, test_cases.case_no")
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.db.Callback().Create().Remove(name) })
+	_ = f.runner.ResumeDecided(first.ID)
+
+	if attempts != 3 {
+		t.Fatalf("编号冲突整事务尝试次数=%d, want 3", attempts)
+	}
+	storedRun := f.currentRun(t, run.ID)
+	if storedRun.Status != "failed" || storedRun.ErrorCode != "case_no_conflict" {
+		t.Fatalf("编号冲突耗尽 Run 终态错误: %+v", storedRun)
+	}
+	for _, action := range []store.PendingAction{first, second} {
+		stored := f.pendingByCall(t, run.ID, action.ToolCallID)
+		if stored.Status != "failed" || stored.CompletedAt == nil {
+			t.Fatalf("失败 Run 遗留未关闭 action %s: %+v", action.ToolCallID, stored)
+		}
+	}
+	if got := harnessCountCases(t, f.db); got != 0 {
+		t.Fatalf("编号冲突耗尽写入用例=%d", got)
+	}
+}
+
+type harnessTransactionSQLStateError string
+
+func (e harnessTransactionSQLStateError) Error() string    { return "driver transaction failure" }
+func (e harnessTransactionSQLStateError) SQLState() string { return string(e) }
+
+func TestRunnerRealCaseDesignerTransientConflictIsRequeued(t *testing.T) {
+	tests := []struct {
+		name  string
+		cause error
+	}{
+		{name: "sqlstate_40001", cause: harnessTransactionSQLStateError("40001")},
+		{name: "sqlstate_40P01", cause: harnessTransactionSQLStateError("40P01")},
+		{name: "sqlite_locked", cause: errors.New("database is locked")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newHarnessFixture(t, nil)
+			createArgs, err := json.Marshal(map[string]any{
+				"title": "真实服务事务冲突", "project_id": fmt.Sprint(f.session.ProjectID), "module_id": fmt.Sprint(f.executor.moduleID),
+				"priority": "P1", "steps": []map[string]any{{"step": "登录", "expected": "成功"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mock := modelgateway.NewMock([]modelgateway.Script{
+				harnessToolScript(modelgateway.ToolCall{ID: "normalized-transient-create", Name: "create_case", Arguments: createArgs}),
+				harnessTextScript("事务冲突恢复完成"),
+			})
+			f.gateways.runtime.Gateway = mock
+			f.mock = mock
+			f.useProductionCaseDesigner(t)
+			run := f.newRun(t, "真实服务规范化事务冲突", false)
+			f.seedExecutedPlan(t, run.ID)
+			if err := f.runner.Run(context.Background(), run.ID); err != nil {
+				t.Fatal(err)
+			}
+			action := f.pendingByCall(t, run.ID, "normalized-transient-create")
+			f.approve(t, &action)
+
+			attempts := 0
+			name := fmt.Sprintf("test:runner-normalized-transient-%d", store.NewID())
+			if err := f.db.Callback().Update().Before("gorm:update").Register(name, func(tx *gorm.DB) {
+				updates, ok := tx.Statement.Dest.(map[string]any)
+				if tx.Statement.Table == "pending_actions" && ok && updates["status"] == "executed" {
+					attempts++
+					tx.Error = tt.cause
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = f.db.Callback().Update().Remove(name) })
+			_ = f.runner.ResumeDecided(action.ID)
+			if got := f.currentRun(t, run.ID).Status; got != "queued" {
+				t.Fatalf("真实 CaseDesignerService 规范化后的瞬时冲突未重入队: status=%s attempts=%d", got, attempts)
+			}
+			if attempts != 3 {
+				t.Fatalf("真实服务事务重试次数=%d, want 3", attempts)
+			}
+			if err := f.db.Callback().Update().Remove(name); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.runner.resumeDecided(action.ID, true); err != nil {
+				t.Fatalf("瞬时冲突恢复执行: %v", err)
+			}
+			storedRun := f.currentRun(t, run.ID)
+			storedAction := f.pendingByCall(t, run.ID, "normalized-transient-create")
+			if storedRun.Status != "succeeded" || storedAction.Status != "executed" || harnessCountCases(t, f.db) != 1 {
+				t.Fatalf("规范化冲突恢复副作用异常: run=%+v action=%s cases=%d", storedRun, storedAction.Status, harnessCountCases(t, f.db))
+			}
+			if got := harnessCountEvents(t, f.db, run.ID, "run.requeued"); got != 1 {
+				t.Fatalf("run.requeued=%d, want 1", got)
+			}
+		})
+	}
+}
+
 type repeatedConflictPlanExecutor struct {
 	*harnessCaseExecutor
 	calls int

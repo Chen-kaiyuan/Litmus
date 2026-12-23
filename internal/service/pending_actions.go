@@ -191,9 +191,19 @@ func pendingActionBusy(err error) bool {
 		strings.Contains(message, "unique constraint")
 }
 
+type pendingActionConflictError struct{ cause error }
+
+func (e *pendingActionConflictError) Error() string {
+	return ErrConflict.Error() + ": 审批事务发生并发冲突"
+}
+
+func (e *pendingActionConflictError) Unwrap() error { return e.cause }
+
+func (e *pendingActionConflictError) Is(target error) bool { return target == ErrConflict }
+
 func normalizePendingActionTransactionError(err error) error {
 	if err != nil && !errors.Is(err, ErrConflict) && pendingActionBusy(err) {
-		return fmt.Errorf("%w: 审批事务发生并发冲突", ErrConflict)
+		return &pendingActionConflictError{cause: err}
 	}
 	return err
 }

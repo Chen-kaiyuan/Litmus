@@ -219,24 +219,34 @@ func (s *CaseDesignerService) failExecution(actionID, fencing int64, cause error
 			return nil
 		}
 		now := time.Now()
-		result := tx.Model(&store.PendingAction{}).Where("id = ? AND status = ?", actionID, "approved").
-			Updates(map[string]any{"status": "failed", "completed_at": &now})
-		if result.Error != nil || result.RowsAffected != 1 {
+		query := tx.Where("run_id = ? AND status = ? AND completed_at IS NULL", run.ID, "approved").Order("id ASC")
+		if tx.Dialector.Name() == "postgres" {
+			query = query.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		var approvedActions []store.PendingAction
+		if err := query.Find(&approvedActions).Error; err != nil {
+			return err
+		}
+		for _, approvedAction := range approvedActions {
+			result := tx.Model(&store.PendingAction{}).Where("id = ? AND status = ? AND completed_at IS NULL", approvedAction.ID, "approved").
+				Updates(map[string]any{"status": "failed", "completed_at": &now})
 			if result.Error != nil {
 				return result.Error
 			}
-			return ErrConflict
+			if result.RowsAffected != 1 {
+				return ErrConflict
+			}
+			if err := s.appendEvent(tx, &committed, AppendEventInput{SessionID: run.SessionID, RunID: &run.ID, Type: "tool.failed", Payload: map[string]any{
+				"action_id": approvedAction.ID, "tool_call_id": approvedAction.ToolCallID, "tool_name": approvedAction.ToolName,
+				"result": modelgateway.ToolResult{ToolCallID: approvedAction.ToolCallID, Content: publicMessage, IsError: true},
+			}}); err != nil {
+				return err
+			}
 		}
 		if err := updateAgentRunFenced(tx, run.ID, fencing, []string{run.Status}, map[string]any{
 			"status": "failed", "error_code": code, "error_message": publicMessage,
 			"lease_owner": "", "lease_expires_at": nil, "heartbeat_at": nil, "completed_at": &now, "updated_at": now,
 		}); err != nil {
-			return err
-		}
-		if err := s.appendEvent(tx, &committed, AppendEventInput{SessionID: run.SessionID, RunID: &run.ID, Type: "tool.failed", Payload: map[string]any{
-			"action_id": action.ID, "tool_call_id": action.ToolCallID, "tool_name": action.ToolName,
-			"result": modelgateway.ToolResult{ToolCallID: action.ToolCallID, Content: publicMessage, IsError: true},
-		}}); err != nil {
 			return err
 		}
 		return s.appendEvent(tx, &committed, AppendEventInput{SessionID: run.SessionID, RunID: &run.ID, Type: "run.failed", SessionStatus: "failed", Payload: map[string]any{
