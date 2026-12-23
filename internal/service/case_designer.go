@@ -220,9 +220,57 @@ func validateCaseDesignerRun(run *store.AgentRun, fencing int64, now time.Time) 
 	return validatePendingActionRun(run, now, "running", "waiting_approval")
 }
 
+var errApprovedActionExpired = errors.New("case designer: approved action expired")
+
 func validateApprovedActionNotExpired(action *store.PendingAction, now time.Time) error {
 	if action.ExpiresAt != nil && !action.ExpiresAt.After(now) {
-		return fmt.Errorf("%w: 审批已超时", ErrConflict)
+		return errApprovedActionExpired
+	}
+	return nil
+}
+
+func (s *CaseDesignerService) closeExpiredExecution(actionID, fencing int64) error {
+	var committed []*store.AgentEvent
+	closed := false
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		committed = nil
+		closed = false
+		var located store.PendingAction
+		if err := tx.First(&located, actionID).Error; err != nil {
+			return err
+		}
+		run, err := lockAgentRun(tx, located.RunID)
+		if err != nil {
+			return err
+		}
+		action, err := lockCaseDesignerAction(tx, actionID)
+		if err != nil {
+			return err
+		}
+		session, err := lockAgentRunSession(tx, run.SessionID)
+		if err != nil {
+			return err
+		}
+		if run.FencingToken != fencing || run.Status != "failed" && run.Status != "running" && run.Status != "waiting_approval" {
+			return nil
+		}
+		if run.Status == "failed" && run.ErrorCode == "approval_timeout" {
+			closed = true
+			return nil
+		}
+		now := time.Now()
+		if action.Status != "approved" || validateApprovedActionNotExpired(action, now) == nil {
+			return nil
+		}
+		closed, err = s.actions.expireRunLocked(tx, session, run, now, &committed)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	s.publishCommitted(committed)
+	if !closed {
+		return errApprovedActionExpired
 	}
 	return nil
 }
@@ -313,6 +361,9 @@ func (s *CaseDesignerService) ExecuteApprovedPlan(ctx context.Context, actionID,
 			"action_id": action.ID, "tool_call_id": callID, "tool_name": action.ToolName, "result": result,
 		}})
 	})
+	if errors.Is(err, errApprovedActionExpired) {
+		return modelgateway.ToolResult{}, s.closeExpiredExecution(actionID, fencing)
+	}
 	if err != nil {
 		return modelgateway.ToolResult{}, err
 	}
@@ -464,6 +515,9 @@ func (s *CaseDesignerService) ExecuteApprovedCreate(ctx context.Context, actionI
 			"action_id": action.ID, "tool_call_id": callID, "tool_name": action.ToolName, "result": result,
 		}})
 	})
+	if errors.Is(err, errApprovedActionExpired) {
+		return nil, s.closeExpiredExecution(actionID, fencing)
+	}
 	if err != nil {
 		return nil, err
 	}

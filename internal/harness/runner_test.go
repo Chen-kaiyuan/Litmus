@@ -1199,6 +1199,201 @@ func TestRunnerApprovedCreateErrorIsNotRetriedAndWritesNoModule(t *testing.T) {
 	}
 }
 
+type harnessContextProvider struct{}
+
+func (harnessContextProvider) Snapshot(context.Context, *service.Identity, service.CreateAgentSessionInput) (json.RawMessage, []service.SessionFileInput, error) {
+	return json.RawMessage(`{"prd":{"content":"persisted PRD snapshot"},"figma":{"content":"persisted Figma snapshot"}}`), nil, nil
+}
+
+func (harnessContextProvider) SearchKnowledge(context.Context, *service.Identity, int64, string) (string, error) {
+	return "[]", nil
+}
+
+func (f *harnessFixture) useProductionCaseDesigner(t *testing.T) {
+	t.Helper()
+	files := service.NewSessionFileService(f.db, t.TempDir(), f.events)
+	designer := service.NewCaseDesignerService(f.db, service.NewCaseService(f.db), f.actions, f.events, files, service.NewIdentityResolver(f.db), harnessContextProvider{})
+	f.runner.cases = designer
+	if err := f.db.Model(&store.Project{}).Where("id = ?", f.session.ProjectID).Update("case_designer_enabled", true).Error; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRunnerExpiredApprovedRecoveryClosesApprovalBeforeCleanup(t *testing.T) {
+	for _, mode := range []string{"resume", "startup"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newHarnessFixture(t, []modelgateway.Script{harnessToolScript(modelgateway.ToolCall{
+				ID: "expired-plan", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`),
+			})})
+			f.useProductionCaseDesigner(t)
+			run := f.newRun(t, "审批到期恢复", false)
+			if err := f.runner.Run(context.Background(), run.ID); err != nil {
+				t.Fatal(err)
+			}
+			action := f.pendingByCall(t, run.ID, "expired-plan")
+			f.approve(t, &action)
+			expiresAt := time.Now().Add(-time.Minute)
+			if err := f.db.Model(&store.PendingAction{}).Where("id = ?", action.ID).Update("expires_at", expiresAt).Error; err != nil {
+				t.Fatal(err)
+			}
+			runner := f.runner
+			if mode == "startup" {
+				runner = f.restartedRunner()
+				runner.cases = f.runner.cases
+				if err := runner.RecoverStartup(context.Background()); err != nil {
+					t.Fatalf("RecoverStartup: %v", err)
+				}
+			} else {
+				_ = runner.ResumeDecided(action.ID)
+			}
+			storedAction := f.pendingByCall(t, run.ID, "expired-plan")
+			storedRun := f.currentRun(t, run.ID)
+			if storedAction.Status != "expired" || storedRun.Status != "failed" || storedRun.ErrorCode != "approval_timeout" {
+				t.Fatalf("到期恢复关闭错误 action=%s run=%s error=%s", storedAction.Status, storedRun.Status, storedRun.ErrorCode)
+			}
+			if got := harnessCountEvents(t, f.db, run.ID, "approval.expired"); got != 1 {
+				t.Fatalf("approval.expired 事件数=%d, want 1", got)
+			}
+			if got := harnessCountEvents(t, f.db, run.ID, "run.failed"); got != 1 {
+				t.Fatalf("run.failed 事件数=%d, want 1", got)
+			}
+			if got := harnessCountCases(t, f.db); got != 0 {
+				t.Fatalf("到期恢复产生 test_cases=%d", got)
+			}
+			var artifacts int64
+			if err := f.db.Model(&store.AgentSessionFile{}).Where("kind = ?", "artifact").Count(&artifacts).Error; err != nil {
+				t.Fatal(err)
+			}
+			if artifacts != 0 {
+				t.Fatalf("到期恢复产生 artifact=%d", artifacts)
+			}
+			if err := f.actions.ExpirePending(time.Now().Add(time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			if err := runner.RecoverStartup(context.Background()); err != nil {
+				t.Fatalf("重复 RecoverStartup: %v", err)
+			}
+			if got := harnessCountEvents(t, f.db, run.ID, "approval.expired"); got != 1 {
+				t.Fatalf("重复清理/恢复新增 approval.expired=%d", got)
+			}
+			if got := harnessCountEvents(t, f.db, run.ID, "run.failed"); got != 1 {
+				t.Fatalf("重复清理/恢复新增 run.failed=%d", got)
+			}
+		})
+	}
+}
+
+func TestRunnerExpiredApprovedCreateRecoveryWritesNoCaseOrArtifact(t *testing.T) {
+	f := newHarnessFixture(t, nil)
+	createArgs, err := json.Marshal(map[string]any{
+		"title": "到期建例", "project_id": fmt.Sprint(f.session.ProjectID), "module_id": fmt.Sprint(f.executor.moduleID),
+		"priority": "P1", "steps": []map[string]any{{"step": "登录", "expected": "成功"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mock := modelgateway.NewMock([]modelgateway.Script{
+		harnessToolScript(modelgateway.ToolCall{ID: "create-expiry-plan", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`)}),
+		harnessToolScript(modelgateway.ToolCall{ID: "expired-create", Name: "create_case", Arguments: createArgs}),
+	})
+	f.gateways.runtime.Gateway = mock
+	f.mock = mock
+	f.useProductionCaseDesigner(t)
+	run := f.newRun(t, "建例审批到期恢复", false)
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	plan := f.pendingByCall(t, run.ID, "create-expiry-plan")
+	f.approve(t, &plan)
+	if err := f.runner.ResumeDecided(plan.ID); err != nil {
+		t.Fatal(err)
+	}
+	action := f.pendingByCall(t, run.ID, "expired-create")
+	f.approve(t, &action)
+	expiresAt := time.Now().Add(-time.Minute)
+	if err := f.db.Model(&store.PendingAction{}).Where("id = ?", action.ID).Update("expires_at", expiresAt).Error; err != nil {
+		t.Fatal(err)
+	}
+	_ = f.runner.ResumeDecided(action.ID)
+	storedAction := f.pendingByCall(t, run.ID, "expired-create")
+	storedRun := f.currentRun(t, run.ID)
+	if storedAction.Status != "expired" || storedRun.Status != "failed" || storedRun.ErrorCode != "approval_timeout" {
+		t.Fatalf("到期 create 恢复关闭错误 action=%s run=%s error=%s", storedAction.Status, storedRun.Status, storedRun.ErrorCode)
+	}
+	if got := harnessCountCases(t, f.db); got != 0 {
+		t.Fatalf("到期 create 恢复写入 test_cases=%d", got)
+	}
+	var artifacts int64
+	if err := f.db.Model(&store.AgentSessionFile{}).Where("kind = ?", "artifact").Count(&artifacts).Error; err != nil {
+		t.Fatal(err)
+	}
+	if artifacts != 0 {
+		t.Fatalf("到期 create 恢复写入 artifact=%d", artifacts)
+	}
+	if got := harnessCountEvents(t, f.db, run.ID, "approval.expired"); got != 1 {
+		t.Fatalf("approval.expired 事件数=%d, want 1", got)
+	}
+	if got := harnessCountEvents(t, f.db, run.ID, "run.failed"); got != 1 {
+		t.Fatalf("run.failed 事件数=%d, want 1", got)
+	}
+}
+
+func TestRunnerIdentityFailureIsNotReportedAsApprovalExpired(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{harnessToolScript(modelgateway.ToolCall{
+		ID: "identity-plan", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`),
+	})})
+	f.useProductionCaseDesigner(t)
+	run := f.newRun(t, "身份失败仍走 run_failed", false)
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	action := f.pendingByCall(t, run.ID, "identity-plan")
+	f.approve(t, &action)
+	expiresAt := time.Now().Add(-time.Minute)
+	if err := f.db.Model(&store.PendingAction{}).Where("id = ?", action.ID).Update("expires_at", expiresAt).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Model(&store.Session{}).Where("id = ?", f.actor.SessionID).Update("expires_at", time.Now().Add(-time.Minute)).Error; err != nil {
+		t.Fatal(err)
+	}
+	_ = f.runner.ResumeDecided(action.ID)
+	storedAction := f.pendingByCall(t, run.ID, "identity-plan")
+	storedRun := f.currentRun(t, run.ID)
+	if storedAction.Status != "failed" || storedRun.Status != "failed" || storedRun.ErrorCode == "approval_timeout" {
+		t.Fatalf("身份失败误报为到期 action=%s run=%s error=%s", storedAction.Status, storedRun.Status, storedRun.ErrorCode)
+	}
+	if got := harnessCountEvents(t, f.db, run.ID, "approval.expired"); got != 0 {
+		t.Fatalf("身份失败误写 approval.expired=%d", got)
+	}
+}
+
+func TestRunnerOrdinaryConflictIsNotReportedAsApprovalExpired(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{harnessToolScript(modelgateway.ToolCall{
+		ID: "conflict-plan", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`),
+	})})
+	f.useProductionCaseDesigner(t)
+	run := f.newRun(t, "普通冲突", false)
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	action := f.pendingByCall(t, run.ID, "conflict-plan")
+	f.approve(t, &action)
+	expiresAt := time.Now().Add(time.Hour)
+	if err := f.db.Model(&store.PendingAction{}).Where("id = ?", action.ID).Update("expires_at", expiresAt).Error; err != nil {
+		t.Fatal(err)
+	}
+	f.gateways.resolveErr = service.ErrConflict
+	_ = f.runner.ResumeDecided(action.ID)
+	storedAction := f.pendingByCall(t, run.ID, "conflict-plan")
+	storedRun := f.currentRun(t, run.ID)
+	if storedAction.Status != "approved" || storedRun.Status != "waiting_approval" && storedRun.Status != "running" {
+		t.Fatalf("普通冲突语义改变 action=%s run=%s", storedAction.Status, storedRun.Status)
+	}
+	if got := harnessCountEvents(t, f.db, run.ID, "approval.expired"); got != 0 {
+		t.Fatalf("普通冲突误写 approval.expired=%d", got)
+	}
+}
+
 func TestRunnerDoesNotDuplicateCaseDesignerCommittedResultEvents(t *testing.T) {
 	f := newHarnessFixture(t, []modelgateway.Script{{Events: []modelgateway.StreamEvent{{Type: modelgateway.StreamToolCall, ToolCall: &modelgateway.ToolCall{ID: "plan-call", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`)}}}}})
 	run := f.newRun(t, "生成计划", false)

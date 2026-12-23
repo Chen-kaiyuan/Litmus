@@ -284,8 +284,19 @@ func TestCaseDesignerExpiredApprovedActionCannotExecuteBeforeCleanup(t *testing.
 		if err := fixture.db.Model(&store.PendingAction{}).Where("id = ?", action.ID).Update("expires_at", expiresAt).Error; err != nil {
 			t.Fatal(err)
 		}
-		if _, err := designer.ExecuteApprovedPlan(context.Background(), action.ID, run.FencingToken); err == nil {
-			t.Fatal("已到期 approved plan 在清理前仍能执行")
+		if _, err := designer.ExecuteApprovedPlan(context.Background(), action.ID, run.FencingToken); err != nil {
+			t.Fatalf("到期 plan 应完成幂等关闭: %v", err)
+		}
+		var storedAction store.PendingAction
+		var storedRun store.AgentRun
+		if err := fixture.db.First(&storedAction, action.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := fixture.db.First(&storedRun, run.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if storedAction.Status != "expired" || storedRun.Status != "failed" || storedRun.ErrorCode != "approval_timeout" {
+			t.Fatalf("到期 plan 关闭错误 action=%s run=%s error=%s", storedAction.Status, storedRun.Status, storedRun.ErrorCode)
 		}
 		var completed int64
 		if err := fixture.db.Model(&store.AgentEvent{}).Where("run_id = ? AND type IN ?", run.ID, []string{"plan.approved", "tool.completed"}).Count(&completed).Error; err != nil {
@@ -301,8 +312,19 @@ func TestCaseDesignerExpiredApprovedActionCannotExecuteBeforeCleanup(t *testing.
 		if err := fixture.db.Model(&store.PendingAction{}).Where("id = ?", action.ID).Update("expires_at", expiresAt).Error; err != nil {
 			t.Fatal(err)
 		}
-		if _, err := designer.ExecuteApprovedCreate(context.Background(), action.ID, run.FencingToken); err == nil {
-			t.Fatal("已到期 approved create 在清理前仍能执行")
+		if _, err := designer.ExecuteApprovedCreate(context.Background(), action.ID, run.FencingToken); err != nil {
+			t.Fatalf("到期 create 应完成幂等关闭: %v", err)
+		}
+		var storedAction store.PendingAction
+		var storedRun store.AgentRun
+		if err := fixture.db.First(&storedAction, action.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := fixture.db.First(&storedRun, run.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if storedAction.Status != "expired" || storedRun.Status != "failed" || storedRun.ErrorCode != "approval_timeout" {
+			t.Fatalf("到期 create 关闭错误 action=%s run=%s error=%s", storedAction.Status, storedRun.Status, storedRun.ErrorCode)
 		}
 		var cases, artifacts int64
 		if err := fixture.db.Model(&store.TestCase{}).Count(&cases).Error; err != nil {
