@@ -671,6 +671,18 @@ func (s *CaseDesignerService) GetPendingAction(actor *Identity, actionID int64) 
 	return action, session, nil
 }
 
+func (s *CaseDesignerService) GetRunStartedAt(runID int64) (*time.Time, error) {
+	var event store.AgentEvent
+	if err := s.db.Select("created_at").Where("run_id = ? AND type = ?", runID, "run.started").Order("seq ASC").First(&event).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("查询 Run 启动事件: %w", err)
+	}
+	created := event.CreatedAt
+	return &created, nil
+}
+
 func (s *CaseDesignerService) GetCancelledRun(actor *Identity, sessionID, preferredID int64) (*store.AgentRun, error) {
 	run, err := s.GetLatestRun(actor, sessionID)
 	if err != nil {

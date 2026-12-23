@@ -244,6 +244,7 @@ func (f *caseDesignerAPIFixture) restartedRunner(t *testing.T) *harness.Runner {
 
 func TestCaseDesignerAgentPolicyMatrixHTTP(t *testing.T) {
 	f := newCaseDesignerAPIFixture(t, nil)
+	sharedAgent := f.createAgent(t)
 	for _, tc := range []struct {
 		name string
 		pol  string
@@ -261,7 +262,12 @@ func TestCaseDesignerAgentPolicyMatrixHTTP(t *testing.T) {
 			body := fmt.Sprintf(`{"name":%q,"version":{"model_id":"%d","system_prompt":"设计用例","tool_policies":%s,"max_steps":8,"max_input_tokens":8000,"max_output_tokens":1024}}`, "策略测试-"+tc.name, f.model.ID, tc.pol)
 			w := doJSON(t, f.engine, http.MethodPost, fmt.Sprintf("/api/v1/projects/%d/agents", f.project.Id), body, cookieHeader(f.admin))
 			if w.Code != tc.want {
-				t.Fatalf("状态=%d, want %d body=%s", w.Code, tc.want, w.Body.String())
+				t.Fatalf("CreateAgent 状态=%d, want %d body=%s", w.Code, tc.want, w.Body.String())
+			}
+			verBody := fmt.Sprintf(`{"model_id":"%d","system_prompt":"设计用例","tool_policies":%s,"max_steps":8,"max_input_tokens":8000,"max_output_tokens":1024}`, f.model.ID, tc.pol)
+			vw := doJSON(t, f.engine, http.MethodPost, fmt.Sprintf("/api/v1/agents/%d/versions", sharedAgent.Id), verBody, cookieHeader(f.admin))
+			if vw.Code != tc.want {
+				t.Fatalf("PublishAgentVersion 状态=%d, want %d body=%s", vw.Code, tc.want, vw.Body.String())
 			}
 		})
 	}

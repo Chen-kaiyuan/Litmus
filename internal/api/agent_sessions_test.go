@@ -455,6 +455,151 @@ func TestCaseDesignerProjectSwitchRequiresGlobalAdmin(t *testing.T) {
 	}
 }
 
+func TestCaseDesignerListAgentSessionsLegacyAndStatusFilter(t *testing.T) {
+	f := newCaseDesignerAPIFixture(t, nil)
+	f.gateway.SetScripts([]modelgateway.Script{caseDesignerTextScript("Agent Session 完成")})
+	agent := f.createAgent(t)
+	session := f.createSession(t, agent.Id)
+	run := f.createRun(t, session.Id, "生成完成", false, nil)
+	stored := f.dispatch(t, run.Id)
+	if stored.Status != "succeeded" {
+		t.Fatalf("Run 状态=%s error=%s", stored.Status, stored.ErrorMessage)
+	}
+
+	legacyGen := store.AIGenerationSession{
+		ProjectID: int64(f.project.Id), CreatedBy: adminUserID(t, f.db),
+		PRDSource: "text", PRDContent: "历史 PRD", Status: service.GenStatusPlanReview,
+		ProviderType: "mock", Model: "mock",
+	}
+	if err := f.db.Create(&legacyGen).Error; err != nil {
+		t.Fatal(err)
+	}
+	legacyAnalysis := store.CodeAnalysis{
+		ProjectID: int64(f.project.Id), CreatedBy: adminUserID(t, f.db),
+		MRTitle: "历史代码分析", Status: service.AnalysisStatusDone,
+	}
+	if err := f.db.Create(&legacyAnalysis).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	w := doJSON(t, f.engine, http.MethodGet, fmt.Sprintf("/api/v1/projects/%d/agent-sessions", f.project.Id), "", cookieHeader(f.admin))
+	if w.Code != http.StatusOK {
+		t.Fatalf("列表状态=%d body=%s", w.Code, w.Body.String())
+	}
+	var listBody struct {
+		Items []map[string]any `json:"items"`
+		Total int              `json:"total"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &listBody); err != nil {
+		t.Fatal(err)
+	}
+	bySource := map[string][]map[string]any{}
+	for _, item := range listBody.Items {
+		source, ok := item["source"].(string)
+		if !ok || source == "" {
+			t.Fatalf("列表项 source 缺失或 null: %+v", item)
+		}
+		bySource[source] = append(bySource[source], item)
+	}
+	if len(bySource["generation"]) != 1 || bySource["generation"][0]["legacy_id"] == nil {
+		t.Fatalf("缺少 generation Legacy 项: %+v", bySource)
+	}
+	if bySource["generation"][0]["source"] != "generation" {
+		t.Fatalf("generation 判别字段错误: %+v", bySource["generation"][0])
+	}
+	if len(bySource["code_analysis"]) != 1 || bySource["code_analysis"][0]["legacy_id"] == nil {
+		t.Fatalf("缺少 code_analysis Legacy 项: %+v", bySource)
+	}
+	if bySource["code_analysis"][0]["source"] != "code_analysis" {
+		t.Fatalf("code_analysis 判别字段错误: %+v", bySource["code_analysis"][0])
+	}
+
+	// include_legacy=false 只保留 Agent Session。
+	w = doJSON(t, f.engine, http.MethodGet, fmt.Sprintf("/api/v1/projects/%d/agent-sessions?include_legacy=false", f.project.Id), "", cookieHeader(f.admin))
+	if w.Code != http.StatusOK {
+		t.Fatalf("include_legacy=false 状态=%d", w.Code)
+	}
+	listBody.Items = nil
+	if err := json.Unmarshal(w.Body.Bytes(), &listBody); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range listBody.Items {
+		if item["source"] != "agent" {
+			t.Fatalf("include_legacy=false 混入非 agent 项: %+v", item)
+		}
+	}
+
+	// status=completed 能查到刚成功的 Agent Session，且响应状态为 completed。
+	w = doJSON(t, f.engine, http.MethodGet, fmt.Sprintf("/api/v1/projects/%d/agent-sessions?status=completed", f.project.Id), "", cookieHeader(f.admin))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=completed 状态=%d body=%s", w.Code, w.Body.String())
+	}
+	listBody.Items = nil
+	if err := json.Unmarshal(w.Body.Bytes(), &listBody); err != nil {
+		t.Fatal(err)
+	}
+	foundAgent := false
+	for _, item := range listBody.Items {
+		if item["source"] == "agent" {
+			foundAgent = true
+			if item["status"] != "completed" {
+				t.Fatalf("Agent Session status=%v, want completed", item["status"])
+			}
+		}
+	}
+	if !foundAgent {
+		t.Fatalf("status=completed 未找到刚成功的 Agent Session: %+v", listBody.Items)
+	}
+
+	// 详情接口对成功 Session 也应返回 completed。
+	w = doJSON(t, f.engine, http.MethodGet, fmt.Sprintf("/api/v1/agent-sessions/%d", session.Id), "", cookieHeader(f.admin))
+	var detail AgentSessionInfo
+	if err := json.Unmarshal(w.Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if string(detail.Status) != "completed" {
+		t.Fatalf("详情 Session status=%s, want completed", detail.Status)
+	}
+}
+
+func TestCaseDesignerRunInfoUsesRunStartedEventAndSanitizesDrafts(t *testing.T) {
+	f := newCaseDesignerAPIFixture(t, nil)
+	f.gateway.SetScripts([]modelgateway.Script{caseDesignerTextScript("ok")})
+	agent := f.createAgent(t)
+	session := f.createSession(t, agent.Id)
+	run := f.createRun(t, session.Id, "started_at 验证", false, nil)
+	// queued Run 未启动，started_at 应为 nil。
+	var queuedRow store.AgentRun
+	if err := f.db.First(&queuedRow, run.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	queuedInfo, err := f.srv.runInfoOf(&queuedRow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if queuedInfo.StartedAt != nil {
+		t.Fatalf("queued 未启动 Run 的 started_at 应为 nil, got %v", queuedInfo.StartedAt)
+	}
+	stored := f.dispatch(t, run.Id)
+	info, err := f.srv.runInfoOf(&stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var startedEvent store.AgentEvent
+	if err := f.db.Where("run_id = ? AND type = ?", run.Id, "run.started").Order("seq ASC").First(&startedEvent).Error; err != nil {
+		t.Fatal(err)
+	}
+	if info.StartedAt == nil || !info.StartedAt.Equal(startedEvent.CreatedAt) {
+		t.Fatalf("started_at=%v, want 最早 run.started created_at=%v", info.StartedAt, startedEvent.CreatedAt)
+	}
+
+	// M4：caseDraftViewOf 解析失败返回错误而不是零值草稿。
+	badDraft := store.PendingAction{ArgsJSON: "{broken-json"}
+	if _, err := caseDraftViewOf(service.CaseDraftView{Action: badDraft}); err == nil {
+		t.Fatal("损坏 args_json 的草稿应返回错误")
+	}
+}
+
 func TestCaseDesignerLegacyDetailRemainsOnV1(t *testing.T) {
 	engine, _, _, _, tester, _, _, _, project := genFixture(t, []string{testPlanFenced}, nil, nil)
 	legacy := startGeneration(t, engine, tester, project.Id, "Legacy PRD 仍走 V1")

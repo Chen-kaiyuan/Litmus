@@ -1531,6 +1531,61 @@ func TestRunnerRevisionMultipleWriteCallsDoNotCollide(t *testing.T) {
 	}
 }
 
+func TestRunnerRevisionDifferentToolDoesNotReviseOldAction(t *testing.T) {
+	f := newHarnessFixture(t, nil)
+	f.useProductionCaseDesigner(t)
+	projectID := f.session.ProjectID
+	moduleID := f.executor.moduleID
+
+	// 1. 已执行计划。
+	f.useMockScripts([]modelgateway.Script{
+		harnessToolScript(modelgateway.ToolCall{ID: "p1", Name: "propose_plan", Arguments: json.RawMessage(`{"project_id":"` + fmt.Sprint(projectID) + `","modules":[]}`)}),
+		harnessTextScript("计划完成"),
+	})
+	pRun := f.newRun(t, "计划", false)
+	if err := f.runner.Run(context.Background(), pRun.ID); err != nil {
+		t.Fatal(err)
+	}
+	pAction := f.pendingByCall(t, pRun.ID, "p1")
+	f.approve(t, &pAction)
+	if err := f.runner.ResumeDecided(pAction.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. create_case pending 作为被修订对象。
+	caseArgs, _ := json.Marshal(map[string]any{
+		"project_id": fmt.Sprint(projectID), "module_id": fmt.Sprint(moduleID),
+		"title": "待修订用例", "priority": "P1", "steps": []map[string]any{{"step": "a", "expected": "b"}},
+	})
+	f.useMockScripts([]modelgateway.Script{
+		harnessToolScript(modelgateway.ToolCall{ID: "base-case-tc", Name: "create_case", Arguments: caseArgs}),
+	})
+	cRun := f.newRun(t, "建例", false)
+	if err := f.runner.Run(context.Background(), cRun.ID); err != nil {
+		t.Fatal(err)
+	}
+	baseCreate := f.pendingByCall(t, cRun.ID, "base-case-tc")
+
+	// 3. revision Run 换为 propose_plan 提案：应走普通 Request（rev=1, 新 tool_call_id）。
+	revisionOf := baseCreate.ID
+	revRun, err := f.runs.Create(f.actor, service.CreateAgentRunInput{
+		SessionID: f.session.ID, Input: "换成重新提计划", RevisionOfActionID: &revisionOf, ClientRequestID: "revision-switch-tool",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.useMockScripts([]modelgateway.Script{
+		harnessToolScript(modelgateway.ToolCall{ID: "new-plan-tc", Name: "propose_plan", Arguments: json.RawMessage(`{"project_id":"` + fmt.Sprint(projectID) + `","modules":[]}`)}),
+	})
+	if err := f.runner.Run(context.Background(), revRun.ID); err != nil {
+		t.Fatal(err)
+	}
+	newPlan := f.pendingByCall(t, revRun.ID, "new-plan-tc")
+	if newPlan.Revision != 1 || newPlan.ToolCallID != "new-plan-tc" {
+		t.Fatalf("换工具提案不应继承旧 revision/tool_call_id: rev=%d tool_call_id=%s", newPlan.Revision, newPlan.ToolCallID)
+	}
+}
+
 func TestRunnerScopesPlanAndCreateProjectIDDryAndReal(t *testing.T) {
 	for _, dryRun := range []bool{false, true} {
 		t.Run(fmt.Sprint(dryRun), func(t *testing.T) {

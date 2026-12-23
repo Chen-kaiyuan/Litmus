@@ -2,9 +2,11 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -13,31 +15,58 @@ import (
 	"github.com/Chen-kaiyuan/Litmus/internal/store"
 )
 
-func agentSessionInfoOf(view *service.AgentSessionView) AgentSessionInfo {
-	data, _ := json.Marshal(view)
-	var info AgentSessionInfo
-	_ = json.Unmarshal(data, &info)
-	info.EnvSnapshot = nonNilEnvSnapshot(info.EnvSnapshot)
-	if view.ContextSHA256 == "" {
-		info.ContextSnapshotSha256 = nil
+func normalizedAgentSessionStatus(status string) string {
+	if status == "succeeded" {
+		return "completed"
 	}
-	if view.EnvironmentSHA256 == "" {
-		info.EnvSnapshotSha256 = nil
-	}
-	if view.PRDRef == "" {
-		info.PrdRef = nil
-	}
-	if view.DesignRef == "" {
-		info.DesignRef = nil
-	}
-	return info
+	return status
 }
 
-func nonNilEnvSnapshot(items []EnvironmentSnapshotEntry) []EnvironmentSnapshotEntry {
-	if items == nil {
-		return []EnvironmentSnapshotEntry{}
+func agentSessionInfoOf(view *service.AgentSessionView) AgentSessionInfo {
+	envSnapshot := make([]EnvironmentSnapshotEntry, 0, len(view.EnvSnapshot))
+	for _, entry := range view.EnvSnapshot {
+		envSnapshot = append(envSnapshot, EnvironmentSnapshotEntry{Key: entry.Key, IsSensitive: entry.IsSensitive, Remark: entry.Remark})
 	}
-	return items
+	prdSource := view.PRDSource
+	if prdSource == "" {
+		prdSource = "none"
+	}
+	info := AgentSessionInfo{
+		ActiveRunId:        (*Id)(view.ActiveRunID),
+		AgentId:            store.ID(view.AgentID),
+		AgentVersion:       view.AgentVersion,
+		AgentVersionId:     store.ID(view.AgentVersionID),
+		ContextSnapshotted: view.ContextSnapshotted,
+		CreatedAt:          view.CreatedAt,
+		CreatedBy:          store.ID(view.CreatedBy),
+		EnvId:              (*Id)(view.EnvID),
+		EnvSnapshot:        envSnapshot,
+		Id:                 store.ID(view.ID),
+		LastRunId:          (*Id)(view.LastRunID),
+		LastSeq:            view.LastSeq,
+		PrdSource:          AgentSessionInfoPrdSource(prdSource),
+		ProjectId:          store.ID(view.ProjectID),
+		Source:             "agent",
+		Status:             AgentSessionStatus(normalizedAgentSessionStatus(view.Status)),
+		UpdatedAt:          view.UpdatedAt,
+	}
+	if view.ContextSHA256 != "" {
+		sha := view.ContextSHA256
+		info.ContextSnapshotSha256 = &sha
+	}
+	if view.EnvironmentSHA256 != "" {
+		sha := view.EnvironmentSHA256
+		info.EnvSnapshotSha256 = &sha
+	}
+	if view.PRDRef != "" {
+		ref := view.PRDRef
+		info.PrdRef = &ref
+	}
+	if view.DesignRef != "" {
+		ref := view.DesignRef
+		info.DesignRef = &ref
+	}
+	return info
 }
 
 func legacyGenerationSessionInfoOf(view *service.AgentSessionView) LegacyGenerationSessionInfo {
@@ -60,36 +89,31 @@ func (s *Server) ListAgentSessions(c *gin.Context, projectID Id, params ListAgen
 	if params.Status != nil {
 		filtered := views[:0]
 		for i := range views {
-			if views[i].Status == string(*params.Status) {
+			if normalizedAgentSessionStatus(views[i].Status) == string(*params.Status) {
 				filtered = append(filtered, views[i])
 			}
 		}
 		views = filtered
 	}
-	total := len(views)
-	offset, limit := derefInt(params.Offset, 0), derefInt(params.Limit, 20)
-	if offset < 0 || limit < 1 || limit > 100 {
-		c.JSON(http.StatusBadRequest, Error{Message: "分页参数非法"})
-		return
-	}
-	if offset > len(views) {
-		offset = len(views)
-	}
-	end := offset + limit
-	if end > len(views) {
-		end = len(views)
-	}
-	views = views[offset:end]
 	items := make([]AgentSessionListItem, 0, len(views))
 	for i := range views {
 		var item AgentSessionListItem
 		switch views[i].Source {
 		case "agent":
 			err = item.FromAgentSessionInfo(agentSessionInfoOf(&views[i]))
-		case "generation":
-			err = item.FromLegacyGenerationSessionInfo(legacyGenerationSessionInfoOf(&views[i]))
-		case "code_analysis":
-			err = item.FromLegacyCodeAnalysisSessionInfo(legacyCodeAnalysisSessionInfoOf(&views[i]))
+		case "legacy":
+			switch views[i].LegacyKind {
+			case "generation":
+				err = item.FromLegacyGenerationSessionInfo(legacyGenerationSessionInfoOf(&views[i]))
+			case "code_analysis":
+				err = item.FromLegacyCodeAnalysisSessionInfo(legacyCodeAnalysisSessionInfoOf(&views[i]))
+			default:
+				s.internalError(c, fmt.Errorf("未知 Legacy Session 类别: %s", views[i].LegacyKind))
+				return
+			}
+		default:
+			s.internalError(c, fmt.Errorf("未知 Agent Session 来源: %s", views[i].Source))
+			return
 		}
 		if err != nil {
 			s.internalError(c, err)
@@ -97,6 +121,20 @@ func (s *Server) ListAgentSessions(c *gin.Context, projectID Id, params ListAgen
 		}
 		items = append(items, item)
 	}
+	total := len(items)
+	offset, limit := derefInt(params.Offset, 0), derefInt(params.Limit, 20)
+	if offset < 0 || limit < 1 || limit > 100 {
+		c.JSON(http.StatusBadRequest, Error{Message: "分页参数非法"})
+		return
+	}
+	if offset > len(items) {
+		offset = len(items)
+	}
+	end := offset + limit
+	if end > len(items) {
+		end = len(items)
+	}
+	items = items[offset:end]
 	c.JSON(http.StatusOK, AgentSessionListResponse{Items: items, Total: total})
 }
 
@@ -143,16 +181,24 @@ func (s *Server) GetAgentSession(c *gin.Context, sessionID Id) {
 	c.JSON(http.StatusOK, agentSessionInfoOf(view))
 }
 
-func runInfoOf(run *store.AgentRun) RunInfo {
+func (s *Server) runInfoOf(run *store.AgentRun) (RunInfo, error) {
 	var input struct {
 		Input              string `json:"input"`
 		RevisionOfActionID *int64 `json:"revision_of_action_id"`
 	}
-	_ = json.Unmarshal([]byte(run.InputJSON), &input)
+	if strings.TrimSpace(run.InputJSON) != "" {
+		if err := json.Unmarshal([]byte(run.InputJSON), &input); err != nil {
+			return RunInfo{}, err
+		}
+	}
+	startedAt, err := s.CaseDesigner.GetRunStartedAt(run.ID)
+	if err != nil {
+		return RunInfo{}, err
+	}
 	info := RunInfo{Id: store.ID(run.ID), SessionId: store.ID(run.SessionID), Attempt: run.Attempt, Status: AgentRunStatus(run.Status),
 		Input: input.Input, DryRun: run.DryRun, CancelRequested: run.CancelRequested, ModelRuntimeSnapshot: modelRuntimeSnapshotOf(run.ModelRuntimeSnapshot),
 		InputTokens: run.InputTokens, OutputTokens: run.OutputTokens, CreatedBy: store.ID(run.CreatedBy), CreatedAt: run.CreatedAt,
-		StartedAt: run.HeartbeatAt, FinishedAt: run.CompletedAt}
+		StartedAt: startedAt, FinishedAt: run.CompletedAt}
 	if input.RevisionOfActionID != nil {
 		id := store.ID(*input.RevisionOfActionID)
 		info.RevisionOfActionId = &id
@@ -163,7 +209,7 @@ func runInfoOf(run *store.AgentRun) RunInfo {
 	if run.ErrorMessage != "" {
 		info.ErrorMessage = &run.ErrorMessage
 	}
-	return info
+	return info, nil
 }
 
 func (s *Server) CreateAgentRun(c *gin.Context, sessionID Id) {
@@ -190,7 +236,12 @@ func (s *Server) CreateAgentRun(c *gin.Context, sessionID Id) {
 	if s.OnRunCreated != nil {
 		s.OnRunCreated(run.ID)
 	}
-	c.JSON(http.StatusAccepted, runInfoOf(run))
+	info, err := s.runInfoOf(run)
+	if err != nil {
+		respondAgentError(c, s, err)
+		return
+	}
+	c.JSON(http.StatusAccepted, info)
 }
 
 func (s *Server) CancelAgentRun(c *gin.Context, sessionID Id) {
@@ -212,7 +263,12 @@ func (s *Server) CancelAgentRun(c *gin.Context, sessionID Id) {
 	if s.OnRunCancel != nil {
 		s.OnRunCancel(run.ID)
 	}
-	c.JSON(http.StatusAccepted, runInfoOf(run))
+	info, err := s.runInfoOf(run)
+	if err != nil {
+		respondAgentError(c, s, err)
+		return
+	}
+	c.JSON(http.StatusAccepted, info)
 }
 
 func pendingActionInfoOf(action *store.PendingAction, sessionID int64) PendingActionInfo {
@@ -270,16 +326,18 @@ func (s *Server) DecidePendingAction(c *gin.Context, actionID Id) {
 	c.JSON(http.StatusOK, pendingActionInfoOf(action, session.ID))
 }
 
-func caseDraftViewOf(view service.CaseDraftView) CaseDraftView {
+func caseDraftViewOf(view service.CaseDraftView) (CaseDraftView, error) {
 	var draft CreateCaseRequest
-	_ = json.Unmarshal([]byte(view.Action.ArgsJSON), &draft)
+	if err := json.Unmarshal([]byte(view.Action.ArgsJSON), &draft); err != nil {
+		return CaseDraftView{}, err
+	}
 	out := CaseDraftView{Action: pendingActionInfoOf(&view.Action, 0), Draft: draft}
 	if view.Case != nil {
 		id := store.ID(view.Case.ID)
 		out.CaseId = &id
 		out.CaseNo = &view.Case.CaseNo
 	}
-	return out
+	return out, nil
 }
 
 func (s *Server) ListCaseDrafts(c *gin.Context, sessionID Id) {
@@ -290,7 +348,11 @@ func (s *Server) ListCaseDrafts(c *gin.Context, sessionID Id) {
 	}
 	items := make([]CaseDraftView, 0, len(views))
 	for i := range views {
-		item := caseDraftViewOf(views[i])
+		item, err := caseDraftViewOf(views[i])
+		if err != nil {
+			s.internalError(c, err)
+			return
+		}
 		item.Action.SessionId = store.ID(sessionID)
 		items = append(items, item)
 	}
@@ -321,7 +383,11 @@ func (s *Server) DecideCaseDraft(c *gin.Context, actionID Id) {
 		respondAgentError(c, s, err)
 		return
 	}
-	result := caseDraftViewOf(*view)
+	result, err := caseDraftViewOf(*view)
+	if err != nil {
+		s.internalError(c, err)
+		return
+	}
 	result.Action.SessionId = store.ID(session.ID)
 	c.JSON(http.StatusOK, result)
 }

@@ -10,7 +10,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,17 +26,118 @@ import (
 )
 
 type CaseDesignerContextProvider struct {
-	db        *gorm.DB
-	feishu    *Holder[FeishuFetcher]
-	figma     *Holder[figma.DesignFetcher]
-	knowledge *KnowledgeService
+	db             *gorm.DB
+	feishu         *Holder[FeishuFetcher]
+	figma          *Holder[figma.DesignFetcher]
+	knowledge      *KnowledgeService
+	httpClient     *http.Client
+	urlLookup      func(context.Context, string) ([]net.IP, error)
+	urlSafetyCheck func(context.Context, *url.URL) error
+}
+
+func isSafeSSRFIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	return !(addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() || addr.IsUnspecified())
+}
+
+func validateSSRFURLWithLookup(ctx context.Context, u *url.URL, lookup func(context.Context, string) ([]net.IP, error)) error {
+	if u == nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return fmt.Errorf("%w: PRD URL 仅允许 http/https", ErrInvalidArgument)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return fmt.Errorf("%w: PRD URL 缺少主机名", ErrInvalidArgument)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if !isSafeSSRFIP(ip) {
+			return fmt.Errorf("%w: PRD URL 目标 IP 不允许", ErrForbidden)
+		}
+		return nil
+	}
+	ips, err := lookup(ctx, host)
+	if err != nil || len(ips) == 0 {
+		return fmt.Errorf("%w: PRD URL 域名解析失败", ErrInvalidArgument)
+	}
+	for _, ip := range ips {
+		if !isSafeSSRFIP(ip) {
+			return fmt.Errorf("%w: PRD URL 域名解析到私网或保留地址", ErrForbidden)
+		}
+	}
+	return nil
 }
 
 func NewCaseDesignerContextProvider(db *gorm.DB, feishu *Holder[FeishuFetcher], design *Holder[figma.DesignFetcher], knowledge *KnowledgeService) *CaseDesignerContextProvider {
-	return &CaseDesignerContextProvider{db: db, feishu: feishu, figma: design, knowledge: knowledge}
+	p := &CaseDesignerContextProvider{
+		db: db, feishu: feishu, figma: design, knowledge: knowledge,
+		urlLookup: func(ctx context.Context, host string) ([]net.IP, error) {
+			return net.DefaultResolver.LookupIP(ctx, "ip", host)
+		},
+	}
+	p.urlSafetyCheck = func(ctx context.Context, u *url.URL) error {
+		return validateSSRFURLWithLookup(ctx, u, p.urlLookup)
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		ips, err := p.urlLookup(ctx, host)
+		if err != nil || len(ips) == 0 {
+			return nil, fmt.Errorf("PRD URL 域名解析失败: %w", err)
+		}
+		dialer := &net.Dialer{Timeout: 10 * time.Second}
+		for _, ip := range ips {
+			if !isSafeSSRFIP(ip) {
+				return nil, fmt.Errorf("PRD URL 拨号目标不允许")
+			}
+		}
+		// 只拨已经校验过的 IP，避免 DNS rebinding 二次解析。
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].String(), port))
+	}
+	p.httpClient = &http.Client{
+		Timeout:   20 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return p.checkRedirect(req, via)
+		},
+	}
+	return p
+}
+
+func (p *CaseDesignerContextProvider) checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) > 3 {
+		return fmt.Errorf("%w: PRD URL 重定向超过 3 次", ErrInvalidArgument)
+	}
+	if req == nil || req.URL == nil {
+		return fmt.Errorf("%w: PRD URL 重定向目标非法", ErrInvalidArgument)
+	}
+	safety := p.urlSafetyCheck
+	if safety == nil {
+		safety = func(ctx context.Context, u *url.URL) error {
+			lookup := p.urlLookup
+			if lookup == nil {
+				lookup = func(ctx context.Context, host string) ([]net.IP, error) {
+					return net.DefaultResolver.LookupIP(ctx, "ip", host)
+				}
+			}
+			return validateSSRFURLWithLookup(ctx, u, lookup)
+		}
+	}
+	return safety(req.Context(), req.URL)
 }
 
 func (p *CaseDesignerContextProvider) Snapshot(ctx context.Context, actor *Identity, in CreateAgentSessionInput) (json.RawMessage, []SessionFileInput, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	var prd any
 	switch PRDSource(in.PRDSource) {
 	case PRDSourceNone, "":
@@ -50,17 +154,35 @@ func (p *CaseDesignerContextProvider) Snapshot(ctx context.Context, actor *Ident
 		}
 		prd = map[string]any{"source": in.PRDSource, "ref": in.PRDRef, "content": content}
 	case "url":
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, in.PRDRef, nil)
+		u, err := url.Parse(in.PRDRef)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%w: PRD URL 非法", ErrInvalidArgument)
+		}
+		if p.urlSafetyCheck != nil {
+			if err := p.urlSafetyCheck(ctx, u); err != nil {
+				return nil, nil, err
+			}
+		} else if err := validateSSRFURLWithLookup(ctx, u, p.urlLookup); err != nil {
+			return nil, nil, err
+		}
+		client := p.httpClient
+		if client == nil {
+			return nil, nil, fmt.Errorf("%w: URL 读取客户端未配置", ErrInvalidArgument)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 		if err != nil {
 			return nil, nil, err
 		}
-		response, err := http.DefaultClient.Do(req)
+		response, err := client.Do(req)
 		if err != nil {
 			return nil, nil, err
 		}
 		defer response.Body.Close()
 		if response.StatusCode != http.StatusOK {
 			return nil, nil, fmt.Errorf("%w: PRD URL 返回 %d", ErrInvalidArgument, response.StatusCode)
+		}
+		if response.ContentLength > maxPRDContent {
+			return nil, nil, fmt.Errorf("%w: PRD 内容超过限制", ErrInvalidArgument)
 		}
 		content, err := io.ReadAll(io.LimitReader(response.Body, maxPRDContent+1))
 		if err != nil {
