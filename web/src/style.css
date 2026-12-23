@@ -4,13 +4,13 @@
   --el-color-warning: var(--litmus-warning);
   --el-color-danger: var(--litmus-danger);
   --el-color-error: var(--litmus-danger);
-  --el-bg-color: var(--litmus-surface);
-  --el-bg-color-page: var(--litmus-bg);
-  --el-text-color-primary: var(--litmus-text);
-  --el-text-color-regular: var(--litmus-text-secondary);
-  --el-border-color: var(--litmus-border);
-  --el-border-color-light: var(--litmus-border);
-  --el-border-color-lighter: var(--litmus-border);
+  --el-bg-color: var(--litmus-v1-surface);
+  --el-bg-color-page: var(--litmus-v1-bg);
+  --el-text-color-primary: var(--litmus-v1-text);
+  --el-text-color-regular: var(--litmus-v1-text-secondary);
+  --el-border-color: var(--litmus-v1-border);
+  --el-border-color-light: var(--litmus-v1-border);
+  --el-border-color-lighter: var(--litmus-v1-border);
   --el-border-radius-base: var(--litmus-radius-md);
   --el-box-shadow: var(--litmus-shadow-md);
   --el-box-shadow-light: var(--litmus-shadow-sm);
@@ -23,6 +23,18 @@
 body {
   margin: 0;
   font-family: system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  background: var(--litmus-v1-bg);
+  color: var(--litmus-v1-text);
+}
+
+.case-designer {
+  --el-bg-color: var(--litmus-surface);
+  --el-bg-color-page: var(--litmus-bg);
+  --el-text-color-primary: var(--litmus-text);
+  --el-text-color-regular: var(--litmus-text-secondary);
+  --el-border-color: var(--litmus-border);
+  --el-border-color-light: var(--litmus-border);
+  --el-border-color-lighter: var(--litmus-border);
   background: var(--litmus-bg);
   color: var(--litmus-text);
 }

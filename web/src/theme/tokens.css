@@ -10,6 +10,12 @@
   --litmus-warning: #ff7d00;
   --litmus-danger: #f54a45;
 
+  --litmus-v1-bg: #f5f6f8;
+  --litmus-v1-surface: #ffffff;
+  --litmus-v1-text: #1f2329;
+  --litmus-v1-text-secondary: #646a73;
+  --litmus-v1-border: #dee0e3;
+
   --litmus-spacing-xs: 4px;
   --litmus-spacing-sm: 8px;
   --litmus-spacing-md: 12px;

@@ -53,11 +53,11 @@ class FakeEventSource {
   }
 }
 
-function semanticEvent(seq: number, type = `event.${seq}`): AgentEvent {
+function semanticEvent(seq: number, type = `event.${seq}`, sessionId = 'session-1'): AgentEvent {
   return {
     kind: 'agent_event',
-    id: `event-${seq}`,
-    session_id: 'session-1',
+    id: `${sessionId}-event-${seq}`,
+    session_id: sessionId,
     run_id: 'run-1',
     seq,
     type,
@@ -103,6 +103,7 @@ describe('case designer event reconciliation', () => {
   })
 
   afterEach(() => {
+    vi.useRealTimers()
     vi.unstubAllGlobals()
   })
 
@@ -163,7 +164,56 @@ describe('case designer event reconciliation', () => {
     store.close()
   })
 
+  it('recovers the receive queue after a replay failure', async () => {
+    mockedListAgentEvents
+      .mockRejectedValueOnce(new Error('replay failed'))
+      .mockResolvedValueOnce({ items: [semanticEvent(2), semanticEvent(3)] })
+    const store = useCaseDesignerEventsStore()
+    store.start('session-1')
+    await store.receive(JSON.stringify(semanticEvent(1)))
+
+    await expect(store.receive(JSON.stringify(semanticEvent(3)))).rejects.toThrow('replay failed')
+    await store.receive(JSON.stringify(semanticEvent(3)))
+
+    expect(store.events.map((event) => event.seq)).toEqual([1, 2, 3])
+    FakeEventSource.instances[0]!.emit('run.created', JSON.stringify(semanticEvent(4, 'run.created')))
+    await vi.waitFor(() => expect(store.lastSeq).toBe(4))
+    store.close()
+  })
+
+  it('starts a new session independently and ignores an old pending replay', async () => {
+    let resolveReplay!: (value: { items: AgentEvent[] }) => void
+    const pendingReplay = new Promise<{ items: AgentEvent[] }>((resolve) => {
+      resolveReplay = resolve
+    })
+    mockedListAgentEvents.mockReturnValueOnce(pendingReplay)
+    const store = useCaseDesignerEventsStore()
+    store.start('session-old')
+    const oldApply = store.receive(JSON.stringify(semanticEvent(2, 'run.created', 'session-old')))
+    await vi.waitFor(() => expect(mockedListAgentEvents).toHaveBeenCalledWith('session-old', 0))
+
+    store.start('session-new')
+    let newApplied = false
+    const newApply = store
+      .receive(JSON.stringify(semanticEvent(1, 'run.created', 'session-new')))
+      .then(() => {
+        newApplied = true
+      })
+    const newAppliedBeforeOldReplay = await Promise.race([
+      newApply.then(() => true),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(newApplied), 0)),
+    ])
+
+    resolveReplay({ items: [semanticEvent(1, 'run.created', 'session-old')] })
+    await Promise.all([oldApply, newApply])
+
+    expect(newAppliedBeforeOldReplay).toBe(true)
+    expect(store.events).toEqual([semanticEvent(1, 'run.created', 'session-new')])
+    store.close()
+  })
+
   it('closes an errored stream and reconnects with the latest after_seq', async () => {
+    vi.useFakeTimers()
     const store = useCaseDesignerEventsStore()
     store.start('session-1')
     await store.receive(JSON.stringify(semanticEvent(1)))
@@ -173,12 +223,36 @@ describe('case designer event reconciliation', () => {
     original.fail()
 
     expect(original.closed).toBe(true)
+    expect(FakeEventSource.instances).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(2999)
+    expect(FakeEventSource.instances).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(1)
     expect(FakeEventSource.instances).toHaveLength(2)
     expect(FakeEventSource.instances[1]?.url).toBe(
       '/api/v1/agent-sessions/session-1/events/stream?after_seq=2',
     )
     store.close()
     expect(FakeEventSource.instances[1]?.closed).toBe(true)
+  })
+
+  it('cancels pending reconnects on close and when starting another session', async () => {
+    vi.useFakeTimers()
+    const store = useCaseDesignerEventsStore()
+    store.start('session-old')
+    FakeEventSource.instances[0]!.fail()
+
+    store.close()
+    await vi.advanceTimersByTimeAsync(30000)
+    expect(FakeEventSource.instances).toHaveLength(1)
+
+    store.start('session-old')
+    FakeEventSource.instances[1]!.fail()
+    store.start('session-new')
+    await vi.advanceTimersByTimeAsync(30000)
+
+    expect(FakeEventSource.instances).toHaveLength(3)
+    expect(FakeEventSource.instances[2]?.url).toBe('/api/v1/agent-sessions/session-new/events/stream')
+    store.close()
   })
 
   it('closes its stream when the owning component unmounts', () => {
