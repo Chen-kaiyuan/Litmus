@@ -185,7 +185,8 @@ func pendingActionBusy(err error) bool {
 		}
 	}
 	message := strings.ToLower(err.Error())
-	return strings.Contains(message, "database is locked") || strings.Contains(message, "sqlite_busy") ||
+	return strings.Contains(message, "database is locked") || strings.Contains(message, "database table is locked") ||
+		strings.Contains(message, "sqlite_busy") || strings.Contains(message, "40p01") ||
 		strings.Contains(message, "deadlock") || strings.Contains(message, "duplicate key") ||
 		strings.Contains(message, "unique constraint")
 }
@@ -286,7 +287,17 @@ func validateApprovalRequester(actor *Identity, snapshot ApprovalSnapshot) (Prin
 	return ref, nil
 }
 
+func validatePendingActionWriteTool(call modelgateway.ToolCall) error {
+	if call.Name != "propose_plan" && call.Name != "create_case" {
+		return fmt.Errorf("%w: 只有 propose_plan/create_case 需要人工审批", ErrInvalidArgument)
+	}
+	return nil
+}
+
 func (s *PendingActionService) Request(actor *Identity, run store.AgentRun, call modelgateway.ToolCall, snapshot ApprovalSnapshot) (*store.PendingAction, error) {
+	if err := validatePendingActionWriteTool(call); err != nil {
+		return nil, err
+	}
 	canonical, digest, err := canonicalPendingActionCall(call)
 	if err != nil {
 		return nil, err
@@ -536,6 +547,9 @@ func (s *PendingActionService) Decide(actor *Identity, actionID int64, in Decisi
 }
 
 func (s *PendingActionService) Revise(actor *Identity, actionID int64, newRun store.AgentRun, call modelgateway.ToolCall) (*store.PendingAction, error) {
+	if err := validatePendingActionWriteTool(call); err != nil {
+		return nil, err
+	}
 	if actionID <= 0 {
 		return nil, fmt.Errorf("%w: action_id 非法", ErrInvalidArgument)
 	}

@@ -3,8 +3,11 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
+
+	"gorm.io/gorm"
 
 	"github.com/Chen-kaiyuan/Litmus/internal/modelgateway"
 	"github.com/Chen-kaiyuan/Litmus/internal/store"
@@ -208,6 +211,82 @@ func TestCaseDesignerExecutionRechecksRequesterAndApprover(t *testing.T) {
 				t.Fatalf("身份撤销后有业务写入 %d", business)
 			}
 		})
+	}
+}
+
+func TestCaseDesignerPendingActionRejectsNonWriteTools(t *testing.T) {
+	fixture, session, _, run := newCaseDesignerContextFixture(t)
+	actor, err := NewIdentityResolver(fixture.db).Resolve(context.Background(), fixture.apiRef())
+	if err != nil {
+		t.Fatal(err)
+	}
+	actions := NewPendingActionService(fixture.db)
+	snapshot := ApprovalSnapshot{
+		AgentVersionID: session.AgentVersionID, ModelSnapshot: run.ModelRuntimeSnapshot, ToolPolicies: `{}`,
+		RequesterPrincipal: fixture.apiRef(), ProjectID: session.ProjectID,
+	}
+	for _, toolName := range []string{"read_prd", "search_knowledge", "list_cases"} {
+		call := modelgateway.ToolCall{ID: "bad-" + toolName, Name: toolName, Arguments: []byte(`{}`)}
+		if _, err := actions.Request(actor, *run, call, snapshot); !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("Request(%s) err=%v, want ErrInvalidArgument", toolName, err)
+		}
+		if _, err := actions.Revise(actor, run.ID, *run, call); !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("Revise(%s) err=%v, want ErrInvalidArgument", toolName, err)
+		}
+	}
+}
+
+func TestCaseDesignerTransactionRetriesAndRollsBack(t *testing.T) {
+	fixture, _, _, _ := newCaseDesignerContextFixture(t)
+	designer := NewCaseDesignerService(fixture.db, nil, nil, nil, nil, nil, nil)
+	var project store.Project
+	if err := fixture.db.First(&project).Error; err != nil {
+		t.Fatal(err)
+	}
+	attempts := 0
+	err := designer.transaction(func(tx *gorm.DB) error {
+		attempts++
+		if err := tx.Create(&store.Module{ID: store.NewID(), ProjectID: project.ID, CreatedBy: project.CreatedBy, Name: fmt.Sprintf("临时模块-%d", attempts), Path: fmt.Sprintf("/tmp-module-%d", attempts)}).Error; err != nil {
+			return err
+		}
+		if attempts < 3 {
+			return errors.New("ERROR: could not serialize access (SQLSTATE 40001)")
+		}
+		return nil
+	})
+	if err != nil || attempts != 3 {
+		t.Fatalf("事务重试 attempts=%d err=%v", attempts, err)
+	}
+	var modules int64
+	if err := fixture.db.Model(&store.Module{}).Where("name LIKE ?", "临时模块-%").Count(&modules).Error; err != nil {
+		t.Fatal(err)
+	}
+	if modules != 1 {
+		t.Fatalf("重试回滚未生效，模块数=%d, want 1", modules)
+	}
+
+	calls := 0
+	err = designer.transaction(func(tx *gorm.DB) error {
+		calls++
+		return errors.New("database table is locked")
+	})
+	if calls != 3 || !errors.Is(err, ErrConflict) {
+		t.Fatalf("重试耗尽 calls=%d err=%v, want 3 次且归一化为 ErrConflict", calls, err)
+	}
+}
+
+func TestCaseDesignerTransactionRetryRecognizesSerializationAndBusy(t *testing.T) {
+	for _, raw := range []string{
+		"ERROR: could not serialize access (SQLSTATE 40001)",
+		"ERROR: deadlock detected (SQLSTATE 40P01)",
+		"database is locked", "database table is locked", "SQLITE_BUSY",
+	} {
+		if !caseDesignerRetryableTransactionError(errors.New(raw)) {
+			t.Fatalf("应识别可重试事务并发错误: %s", raw)
+		}
+	}
+	if caseDesignerRetryableTransactionError(ErrInvalidArgument) || caseDesignerRetryableTransactionError(ErrConflict) {
+		t.Fatal("业务校验/冲突错误不得当作事务重试错误")
 	}
 }
 

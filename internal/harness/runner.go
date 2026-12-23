@@ -105,6 +105,15 @@ func (r *Runner) register(parent context.Context, runID int64) (context.Context,
 	return ctx, cancel, false, nil
 }
 
+func (r *Runner) CancelRun(runID int64) {
+	r.mu.Lock()
+	cancel := r.cancels[runID]
+	r.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 func (r *Runner) unregister(runID int64, cancel context.CancelFunc) {
 	cancel()
 	r.mu.Lock()
@@ -351,10 +360,77 @@ func (r *Runner) finishClaimedError(run store.AgentRun, cause error, code string
 	if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
 		return nil
 	}
-	if err := r.finishRun(run.ID, run.FencingToken, run.LeaseOwner, "failed", code, cause.Error()); err != nil && !errors.Is(err, service.ErrConflict) {
+	if errors.Is(cause, service.ErrConflict) {
+		// 锁序竞争/序列化或联合校验瞬时冲突不能直接把健康 Run 判死；释放并提升 fencing 交给后续调度。
+		return r.requeueClaimedConflict(run)
+	}
+	if err := r.finishRun(run.ID, run.FencingToken, run.LeaseOwner, "failed", code, publicRunErrorMessage(code, cause)); err != nil && !errors.Is(err, service.ErrConflict) {
 		return err
 	}
 	return cause
+}
+
+func publicRunErrorMessage(code string, cause error) string {
+	switch code {
+	case "budget_exceeded":
+		return "超出执行预算"
+	case "approval_timeout":
+		return "审批已超时"
+	case "identity_unavailable", "identity_or_permission_revoked":
+		return "执行身份或权限已失效"
+	case "model_error":
+		return "模型服务调用失败"
+	default:
+		if cause != nil {
+			if errors.Is(cause, service.ErrInvalidArgument) {
+				return "执行参数校验未通过"
+			}
+			if errors.Is(cause, service.ErrForbidden) {
+				return "当前执行身份无权限"
+			}
+		}
+		return "运行执行失败"
+	}
+}
+
+func (r *Runner) requeueClaimedConflict(run store.AgentRun) error {
+	err := r.db.Transaction(func(tx *gorm.DB) error {
+		session, current, err := lockRunnerWriteScope(tx, run.SessionID, run.ID)
+		if err != nil {
+			return err
+		}
+		if session.LatestRunID == nil || *session.LatestRunID != current.ID || current.CancelRequested ||
+			current.Status != "running" && current.Status != "waiting_approval" && current.Status != "queued" ||
+			current.FencingToken != run.FencingToken || current.LeaseOwner != run.LeaseOwner || current.LeaseOwner == "" {
+			return nil
+		}
+		now := time.Now()
+		nextFencing := current.FencingToken + 1
+		res := tx.Model(&store.AgentRun{}).
+			Where("id = ? AND fencing_token = ? AND status IN ?", current.ID, current.FencingToken, []string{"running", "waiting_approval", "queued"}).
+			Updates(map[string]any{
+				"status": "queued", "fencing_token": nextFencing, "lease_owner": "",
+				"lease_expires_at": nil, "heartbeat_at": nil, "error_code": "", "error_message": "", "updated_at": now,
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return nil
+		}
+		_, err = r.events.Append(tx, service.AppendEventInput{
+			SessionID: session.ID, RunID: &current.ID, Type: "run.requeued", SessionStatus: "queued",
+			Payload: map[string]any{"previous_fencing_token": current.FencingToken, "fencing_token": nextFencing, "reason": "conflict_retry"},
+		})
+		return err
+	})
+	if err != nil {
+		if errors.Is(err, service.ErrConflict) {
+			return service.ErrConflict
+		}
+		return err
+	}
+	return service.ErrConflict
 }
 
 func (r *Runner) resolveRuntime(run store.AgentRun, version store.AgentVersion) (modelgateway.ResolvedRuntime, error) {
@@ -477,13 +553,17 @@ func (r *Runner) finishRun(runID, fencing int64, owner, status, code, message st
 			return fmt.Errorf("%w: Run 终态已变化", service.ErrConflict)
 		}
 		eventType := "run." + status
+		sessionStatus := status
+		if status == "succeeded" {
+			sessionStatus = "completed"
+		}
 		payload := map[string]any{}
 		if code != "" {
 			payload["error_code"] = code
 		}
 		committed, err = r.events.Append(tx, service.AppendEventInput{
 			SessionID: run.SessionID, RunID: &runID, Type: eventType,
-			SessionStatus: status, Payload: payload,
+			SessionStatus: sessionStatus, Payload: payload,
 		})
 		return err
 	})
@@ -516,6 +596,7 @@ func (r *Runner) finalizeCancelling() error {
 		return err
 	}
 	for _, run := range runs {
+		r.CancelRun(run.ID)
 		if err := r.finishRun(run.ID, run.FencingToken, run.LeaseOwner, "cancelled", "", ""); err != nil && !errors.Is(err, service.ErrConflict) {
 			return err
 		}

@@ -32,7 +32,7 @@ type IdentityResolver interface {
 type CaseContextTools interface {
 	ReadPRD(context.Context, *service.Identity, int64) (any, error)
 	ReadFigmaContext(context.Context, *service.Identity, int64) (any, error)
-	SearchKnowledge(context.Context, *service.Identity, int64, int64, string) (string, error)
+	SearchKnowledge(context.Context, *service.Identity, int64, int64, string, string) (json.RawMessage, error)
 }
 
 type ToolRegistryOptions struct {
@@ -212,15 +212,20 @@ func (r *ToolRegistry) Execute(ctx context.Context, call CallContext, input mode
 			result, err = r.context.ReadFigmaContext(ctx, actor, call.SessionID)
 		case "search_knowledge":
 			var projectID int64
-			projectID, err = toolProjectID(args["project_id"])
+			if raw, ok := args["project_id"]; ok {
+				projectID, err = toolProjectID(raw)
+			}
 			if err == nil {
 				query, _ := args["q"].(string)
 				if query == "" {
 					query, _ = args["query"].(string)
 				}
-				var text string
-				text, err = r.context.SearchKnowledge(ctx, actor, call.SessionID, projectID, query)
-				result = map[string]any{"project_id": strconv.FormatInt(projectID, 10), "query": query, "results": text}
+				typ, _ := args["type"].(string)
+				var rawJSON json.RawMessage
+				rawJSON, err = r.context.SearchKnowledge(ctx, actor, call.SessionID, projectID, query, typ)
+				if err == nil {
+					result = rawJSON
+				}
 			}
 		}
 	}

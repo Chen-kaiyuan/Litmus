@@ -31,7 +31,11 @@ func modelRuntimeSnapshotOf(raw string) ModelRuntimeSnapshot {
 }
 
 func agentVersionInfoOf(version *store.AgentVersion) AgentVersionInfo {
-	var policies AgentToolPolicies
+	policies := AgentToolPolicies{
+		ReadPrd: Allow, FigmaContext: Allow, SearchKnowledge: Allow,
+		ListModules: Allow, ListCases: Allow, GetCase: Allow,
+		ProposePlan: Ask, CreateCase: Ask,
+	}
 	_ = json.Unmarshal([]byte(version.ToolPolicies), &policies)
 	return AgentVersionInfo{Id: store.ID(version.ID), AgentId: store.ID(version.AgentID), Version: version.Version,
 		SystemPrompt: version.SystemPrompt, ModelId: store.ID(version.ModelID), ModelSnapshot: modelRuntimeSnapshotOf(version.ModelSnapshot),
@@ -39,10 +43,50 @@ func agentVersionInfoOf(version *store.AgentVersion) AgentVersionInfo {
 		ApprovalTimeoutSeconds: version.ApprovalTimeoutSeconds, CreatedBy: store.ID(version.CreatedBy), CreatedAt: version.CreatedAt}
 }
 
-func agentVersionInputOf(in AgentVersionInput) service.AgentVersionInput {
-	data, _ := json.Marshal(in.ToolPolicies)
-	var policies map[string]service.ToolPolicy
-	_ = json.Unmarshal(data, &policies)
+var agentToolPolicyKeys = map[string]bool{
+	"read_prd": true, "figma_context": true, "search_knowledge": true,
+	"list_modules": true, "list_cases": true, "get_case": true,
+	"propose_plan": true, "create_case": true,
+}
+
+func parseAgentToolPolicies(raw []byte, createBody bool) (map[string]service.ToolPolicy, error) {
+	current := json.RawMessage(raw)
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(current, &fields); err != nil {
+		return nil, err
+	}
+	if createBody {
+		versionRaw, ok := fields["version"]
+		if !ok {
+			return nil, nil
+		}
+		if err := json.Unmarshal(versionRaw, &fields); err != nil {
+			return nil, err
+		}
+	}
+	policiesRaw, ok := fields["tool_policies"]
+	if !ok || string(policiesRaw) == "null" {
+		return map[string]service.ToolPolicy{}, nil
+	}
+	var rawPolicies map[string]json.RawMessage
+	if err := json.Unmarshal(policiesRaw, &rawPolicies); err != nil {
+		return nil, err
+	}
+	policies := make(map[string]service.ToolPolicy, len(rawPolicies))
+	for key, valueRaw := range rawPolicies {
+		if !agentToolPolicyKeys[key] {
+			return nil, service.ErrInvalidArgument
+		}
+		var value string
+		if err := json.Unmarshal(valueRaw, &value); err != nil {
+			return nil, err
+		}
+		policies[key] = service.ToolPolicy(value)
+	}
+	return policies, nil
+}
+
+func agentVersionInputOf(in AgentVersionInput, policies map[string]service.ToolPolicy) service.AgentVersionInput {
 	return service.AgentVersionInput{SystemPrompt: in.SystemPrompt, ModelID: int64(in.ModelId), ToolPolicies: policies,
 		MaxSteps: in.MaxSteps, MaxInputTokens: in.MaxInputTokens, MaxOutputTokens: in.MaxOutputTokens, ApprovalTimeoutSeconds: derefInt(in.ApprovalTimeoutSeconds, 900)}
 }
@@ -81,11 +125,17 @@ func (s *Server) ListAgents(c *gin.Context, projectID Id) {
 
 func (s *Server) CreateAgent(c *gin.Context, projectID Id) {
 	var req CreateAgentRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	body, err := c.GetRawData()
+	if err != nil || json.Unmarshal(body, &req) != nil {
 		c.JSON(http.StatusBadRequest, Error{Message: "Agent 请求参数非法"})
 		return
 	}
-	agent, err := s.Agents.CreateAgent(middleware.GetIdentity(c), service.AgentInput{ProjectID: int64(projectID), Name: req.Name, Description: agentString(req.Description), Version: agentVersionInputOf(req.Version)})
+	policies, err := parseAgentToolPolicies(body, true)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, Error{Message: "tool_policies 仅支持白名单工具名"})
+		return
+	}
+	agent, err := s.Agents.CreateAgent(middleware.GetIdentity(c), service.AgentInput{ProjectID: int64(projectID), Name: req.Name, Description: agentString(req.Description), Version: agentVersionInputOf(req.Version, policies)})
 	if err != nil {
 		respondAgentError(c, s, err)
 		return
@@ -127,11 +177,17 @@ func (s *Server) ListAgentVersions(c *gin.Context, agentID Id) {
 
 func (s *Server) PublishAgentVersion(c *gin.Context, agentID Id) {
 	var req AgentVersionInput
-	if err := c.ShouldBindJSON(&req); err != nil {
+	body, err := c.GetRawData()
+	if err != nil || json.Unmarshal(body, &req) != nil {
 		c.JSON(http.StatusBadRequest, Error{Message: "AgentVersion 请求参数非法"})
 		return
 	}
-	version, err := s.Agents.PublishVersion(middleware.GetIdentity(c), int64(agentID), agentVersionInputOf(req))
+	policies, err := parseAgentToolPolicies(body, false)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, Error{Message: "tool_policies 仅支持白名单工具名"})
+		return
+	}
+	version, err := s.Agents.PublishVersion(middleware.GetIdentity(c), int64(agentID), agentVersionInputOf(req, policies))
 	if err != nil {
 		respondAgentError(c, s, err)
 		return

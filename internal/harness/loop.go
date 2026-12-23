@@ -85,6 +85,9 @@ func (s *loopState) execute(ctx context.Context) error {
 		var calls []modelgateway.ToolCall
 		var usage modelgateway.Usage
 		err = s.runtime.Gateway.Stream(ctx, request, func(event modelgateway.StreamEvent) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			switch event.Type {
 			case modelgateway.StreamTextDelta:
 				text.WriteString(event.Text)
@@ -570,6 +573,17 @@ func (s *loopState) processToolCalls(ctx context.Context, calls []modelgateway.T
 		if err := s.validateActive(ctx); err != nil {
 			return false, err
 		}
+		if call.Name == "propose_plan" || call.Name == "create_case" {
+			scoped, err := scopeCreateCall(call, s.session.ProjectID)
+			if err != nil {
+				result := modelgateway.ToolResult{ToolCallID: call.ID, IsError: true, Content: errorMessage(err)}
+				if eventErr := s.appendToolEvent("tool.failed", call, result); eventErr != nil {
+					return false, eventErr
+				}
+				continue
+			}
+			call = scoped
+		}
 		policy := s.policy(call.Name)
 		if policy == service.PolicyDeny {
 			result := modelgateway.ToolResult{
@@ -583,15 +597,6 @@ func (s *loopState) processToolCalls(ctx context.Context, calls []modelgateway.T
 		}
 		if policy == service.PolicyAsk && !s.run.DryRun {
 			if call.Name == "create_case" {
-				scoped, err := scopeCreateCall(call, s.session.ProjectID)
-				if err != nil {
-					result := modelgateway.ToolResult{ToolCallID: call.ID, IsError: true, Content: errorMessage(err)}
-					if eventErr := s.appendToolEvent("tool.failed", call, result); eventErr != nil {
-						return false, eventErr
-					}
-					continue
-				}
-				call = scoped
 				if err := s.runner.cases.AssertPlanApproved(ctx, s.session.ID); err != nil {
 					result := modelgateway.ToolResult{
 						ToolCallID: call.ID, IsError: true,
@@ -656,7 +661,17 @@ func (s *loopState) requestApproval(ctx context.Context, call modelgateway.ToolC
 		return nil, err
 	}
 	if input.RevisionOfActionID != nil {
-		return s.runner.actions.Revise(s.actor, *input.RevisionOfActionID, *s.run, call)
+		var oldAction store.PendingAction
+		if err := s.runner.db.WithContext(ctx).First(&oldAction, *input.RevisionOfActionID).Error; err == nil {
+			var snapshot service.ApprovalSnapshot
+			_ = json.Unmarshal([]byte(oldAction.RequestSnapshotJSON), &snapshot)
+			var createdCount int64
+			countErr := s.runner.db.WithContext(ctx).Model(&store.PendingAction{}).
+				Where("run_id = ? AND tool_call_id = ?", s.run.ID, oldAction.ToolCallID).Count(&createdCount).Error
+			if countErr == nil && createdCount == 0 && call.Name == oldAction.ToolName && snapshot.RequesterPrincipal == s.principal {
+				return s.runner.actions.Revise(s.actor, *input.RevisionOfActionID, *s.run, call)
+			}
+		}
 	}
 	snapshot := service.ApprovalSnapshot{
 		AgentVersionID: s.version.ID, ModelSnapshot: s.version.ModelSnapshot,

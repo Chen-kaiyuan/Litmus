@@ -36,6 +36,8 @@ func NewCaseDesignerContextProvider(db *gorm.DB, feishu *Holder[FeishuFetcher], 
 func (p *CaseDesignerContextProvider) Snapshot(ctx context.Context, actor *Identity, in CreateAgentSessionInput) (json.RawMessage, []SessionFileInput, error) {
 	var prd any
 	switch PRDSource(in.PRDSource) {
+	case PRDSourceNone, "":
+		prd = nil
 	case PRDSourceText, PRDSourceUpload:
 		prd = map[string]any{"source": in.PRDSource, "ref": in.PRDRef, "content": in.PRDContent}
 	case PRDSourceFeishu:
@@ -105,16 +107,21 @@ func (p *CaseDesignerContextProvider) Snapshot(ctx context.Context, actor *Ident
 	return encoded, files, nil
 }
 
-func (p *CaseDesignerContextProvider) SearchKnowledge(ctx context.Context, actor *Identity, projectID int64, query string) (string, error) {
+func (p *CaseDesignerContextProvider) SearchKnowledge(ctx context.Context, actor *Identity, projectID int64, query, typ string) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := authorizeProjectResource(p.db, actor, projectID, ResKnowledge, ScopeRead); err != nil {
-		return "", err
+		return nil, err
 	}
-	hits, err := p.knowledge.Search(actor, projectID, query, "")
+	hits, err := p.knowledge.Search(actor, projectID, query, typ)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	encoded, err := json.Marshal(hits)
-	return string(encoded), err
+	if hits == nil {
+		hits = []SearchHit{}
+	}
+	return json.Marshal(map[string]any{"items": hits})
 }
 
 type caseDesignerSessionContext struct {
@@ -174,21 +181,19 @@ func (s *CaseDesignerService) EnsureContextSnapshot(ctx context.Context, session
 	digest := sha256.Sum256(snapshot)
 	contextSHA := hex.EncodeToString(digest[:])
 	var committed []*store.AgentEvent
-	err = s.db.Transaction(func(tx *gorm.DB) error {
+	err = s.transaction(func(tx *gorm.DB) error {
 		committed = nil
+		lockedSession, err := lockAgentRunSession(tx, sessionID)
+		if err != nil {
+			return err
+		}
 		lockedRun, err := lockAgentRun(tx, run.ID)
 		if err != nil {
 			return err
 		}
-		if err := validatePendingActionRun(lockedRun, time.Now(), agentRunActiveStatuses...); err != nil {
-			return err
-		}
-		if lockedRun.FencingToken != fencing {
-			return fmt.Errorf("%w: Run fencing 已变化", ErrConflict)
-		}
-		lockedSession, err := lockAgentRunSession(tx, sessionID)
-		if err != nil {
-			return err
+		if lockedRun.SessionID != sessionID || lockedRun.FencingToken != fencing || lockedRun.Status != "running" ||
+			lockedRun.LeaseExpiresAt == nil || !lockedRun.LeaseExpiresAt.After(time.Now()) {
+			return fmt.Errorf("%w: 上下文固化要求运行中且租约有效的 Run", ErrConflict)
 		}
 		if lockedSession.ContextSHA256 != "" {
 			return nil
@@ -283,21 +288,18 @@ func (s *CaseDesignerService) ReadFigmaContext(ctx context.Context, actor *Ident
 	return value, nil
 }
 
-func (s *CaseDesignerService) SearchKnowledge(ctx context.Context, actor *Identity, sessionID, projectID int64, query string) (string, error) {
+func (s *CaseDesignerService) SearchKnowledge(ctx context.Context, actor *Identity, sessionID, _ int64, query, typ string) (json.RawMessage, error) {
 	if s.context == nil {
-		return "", fmt.Errorf("%w: 未配置知识库检索", ErrInvalidArgument)
+		return nil, fmt.Errorf("%w: 未配置知识库检索", ErrInvalidArgument)
 	}
 	var session store.AgentSession
 	if err := s.db.First(&session, sessionID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return "", ErrNotFound
+			return nil, ErrNotFound
 		}
-		return "", err
+		return nil, err
 	}
-	if session.ProjectID != projectID {
-		return "", fmt.Errorf("%w: 知识检索只允许当前 Session 项目", ErrForbidden)
-	}
-	return s.context.SearchKnowledge(ctx, actor, projectID, query)
+	return s.context.SearchKnowledge(ctx, actor, session.ProjectID, query, typ)
 }
 
 func (s *CaseDesignerService) CleanupOrphanedFiles() error {

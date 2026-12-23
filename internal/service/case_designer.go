@@ -24,7 +24,46 @@ type CaseProvenance struct {
 
 type ContextProvider interface {
 	Snapshot(ctx context.Context, actor *Identity, in CreateAgentSessionInput) (json.RawMessage, []SessionFileInput, error)
-	SearchKnowledge(ctx context.Context, actor *Identity, projectID int64, query string) (string, error)
+	SearchKnowledge(ctx context.Context, actor *Identity, projectID int64, query, typ string) (json.RawMessage, error)
+}
+
+const caseDesignerMaxTransactionAttempts = 3
+
+func caseDesignerRetryableTransactionError(err error) bool {
+	if err == nil || errors.Is(err, ErrConflict) {
+		return false
+	}
+	var stateErr interface{ SQLState() string }
+	if errors.As(err, &stateErr) {
+		switch strings.ToLower(stateErr.SQLState()) {
+		case "40001", "40p01":
+			return true
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	for _, marker := range []string{"40001", "40p01", "database is locked", "database table is locked", "sqlite_busy"} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *CaseDesignerService) transaction(fn func(tx *gorm.DB) error) error {
+	var err error
+	for attempt := 1; attempt <= caseDesignerMaxTransactionAttempts; attempt++ {
+		err = s.db.Transaction(func(tx *gorm.DB) error {
+			return fn(tx)
+		})
+		if err == nil {
+			return nil
+		}
+		if !caseDesignerRetryableTransactionError(err) || attempt == caseDesignerMaxTransactionAttempts {
+			break
+		}
+		time.Sleep(time.Duration(attempt*5) * time.Millisecond)
+	}
+	return normalizePendingActionTransactionError(err)
 }
 
 type CaseDraftView struct {
@@ -148,10 +187,20 @@ func (s *CaseDesignerService) FailExecutionAuthorization(actionID, fencing int64
 
 func (s *CaseDesignerService) failExecutionAuthorization(actionID, fencing int64, cause error) error {
 	var committed []*store.AgentEvent
-	err := s.db.Transaction(func(tx *gorm.DB) error {
+	publicMessage := "执行身份或权限已失效"
+	err := s.transaction(func(tx *gorm.DB) error {
 		committed = nil
-		var located store.PendingAction
-		if err := tx.First(&located, actionID).Error; err != nil {
+		var located struct {
+			ID        int64
+			RunID     int64
+			SessionID int64
+		}
+		if err := tx.Table("pending_actions").Select("pending_actions.id, pending_actions.run_id, agent_runs.session_id").
+			Joins("JOIN agent_runs ON agent_runs.id = pending_actions.run_id").Where("pending_actions.id = ?", actionID).Take(&located).Error; err != nil {
+			return err
+		}
+		_, err := lockAgentRunSession(tx, located.SessionID)
+		if err != nil {
 			return err
 		}
 		run, err := lockAgentRun(tx, located.RunID)
@@ -162,7 +211,7 @@ func (s *CaseDesignerService) failExecutionAuthorization(actionID, fencing int64
 		if err != nil {
 			return err
 		}
-		if run.FencingToken != fencing || action.Status != "approved" || run.CancelRequested ||
+		if action.RunID != run.ID || run.SessionID != located.SessionID || run.FencingToken != fencing || action.Status != "approved" || run.CancelRequested ||
 			(run.Status != "running" && run.Status != "waiting_approval") {
 			return nil
 		}
@@ -176,14 +225,14 @@ func (s *CaseDesignerService) failExecutionAuthorization(actionID, fencing int64
 			return ErrConflict
 		}
 		if err := updateAgentRunFenced(tx, run.ID, fencing, []string{run.Status}, map[string]any{
-			"status": "failed", "error_code": "identity_or_permission_revoked", "error_message": cause.Error(),
+			"status": "failed", "error_code": "identity_or_permission_revoked", "error_message": publicMessage,
 			"lease_owner": "", "lease_expires_at": nil, "heartbeat_at": nil, "completed_at": &now, "updated_at": now,
 		}); err != nil {
 			return err
 		}
 		if err := s.appendEvent(tx, &committed, AppendEventInput{SessionID: run.SessionID, RunID: &run.ID, Type: "tool.failed", Payload: map[string]any{
 			"action_id": action.ID, "tool_call_id": action.ToolCallID, "tool_name": action.ToolName,
-			"result": modelgateway.ToolResult{ToolCallID: action.ToolCallID, Content: cause.Error(), IsError: true},
+			"result": modelgateway.ToolResult{ToolCallID: action.ToolCallID, Content: publicMessage, IsError: true},
 		}}); err != nil {
 			return err
 		}
@@ -232,11 +281,19 @@ func validateApprovedActionNotExpired(action *store.PendingAction, now time.Time
 func (s *CaseDesignerService) closeExpiredExecution(actionID, fencing int64) error {
 	var committed []*store.AgentEvent
 	closed := false
-	err := s.db.Transaction(func(tx *gorm.DB) error {
+	err := s.transaction(func(tx *gorm.DB) error {
 		committed = nil
 		closed = false
-		var located store.PendingAction
-		if err := tx.First(&located, actionID).Error; err != nil {
+		var located struct {
+			RunID     int64
+			SessionID int64
+		}
+		if err := tx.Table("pending_actions").Select("pending_actions.run_id, agent_runs.session_id").
+			Joins("JOIN agent_runs ON agent_runs.id = pending_actions.run_id").Where("pending_actions.id = ?", actionID).Take(&located).Error; err != nil {
+			return err
+		}
+		session, err := lockAgentRunSession(tx, located.SessionID)
+		if err != nil {
 			return err
 		}
 		run, err := lockAgentRun(tx, located.RunID)
@@ -247,9 +304,8 @@ func (s *CaseDesignerService) closeExpiredExecution(actionID, fencing int64) err
 		if err != nil {
 			return err
 		}
-		session, err := lockAgentRunSession(tx, run.SessionID)
-		if err != nil {
-			return err
+		if action.RunID != run.ID || run.SessionID != session.ID {
+			return ErrNotFound
 		}
 		if run.FencingToken != fencing || run.Status != "failed" && run.Status != "running" && run.Status != "waiting_approval" {
 			return nil
@@ -304,14 +360,18 @@ func providerCallID(action *store.PendingAction) (string, error) {
 }
 
 func (s *CaseDesignerService) ExecuteApprovedPlan(ctx context.Context, actionID, fencing int64) (modelgateway.ToolResult, error) {
-	locatedAction, _, _, _, err := s.prepareExecution(ctx, actionID, fencing, "propose_plan")
+	locatedAction, _, session, _, err := s.prepareExecution(ctx, actionID, fencing, "propose_plan")
 	if err != nil {
 		return modelgateway.ToolResult{}, err
 	}
 	var result modelgateway.ToolResult
 	var committed []*store.AgentEvent
-	err = s.db.Transaction(func(tx *gorm.DB) error {
+	err = s.transaction(func(tx *gorm.DB) error {
 		committed = nil
+		_, err := lockAgentRunSession(tx, session.ID)
+		if err != nil {
+			return err
+		}
 		run, err := lockAgentRun(tx, locatedAction.RunID)
 		if err != nil {
 			return err
@@ -319,6 +379,9 @@ func (s *CaseDesignerService) ExecuteApprovedPlan(ctx context.Context, actionID,
 		action, err := lockCaseDesignerAction(tx, actionID)
 		if err != nil {
 			return err
+		}
+		if action.RunID != run.ID || run.SessionID != session.ID {
+			return ErrNotFound
 		}
 		callID, err := providerCallID(action)
 		if err != nil {
@@ -405,9 +468,13 @@ func (s *CaseDesignerService) ExecuteApprovedCreate(ctx context.Context, actionI
 	}
 	var created *store.TestCase
 	var committed []*store.AgentEvent
-	err = s.db.Transaction(func(tx *gorm.DB) error {
+	err = s.transaction(func(tx *gorm.DB) error {
 		created = nil
 		committed = nil
+		_, err := lockAgentRunSession(tx, session.ID)
+		if err != nil {
+			return err
+		}
 		run, err := lockAgentRun(tx, locatedAction.RunID)
 		if err != nil {
 			return err
@@ -415,6 +482,9 @@ func (s *CaseDesignerService) ExecuteApprovedCreate(ctx context.Context, actionI
 		action, err := lockCaseDesignerAction(tx, actionID)
 		if err != nil {
 			return err
+		}
+		if action.RunID != run.ID || run.SessionID != session.ID {
+			return ErrNotFound
 		}
 		if action.Status == "executed" {
 			var existing store.TestCase

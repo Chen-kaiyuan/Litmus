@@ -488,8 +488,15 @@ func TestCaseDesignerSessionFileHTTPValidatesAndDownloads(t *testing.T) {
 }
 
 func TestCaseDesignerHTTPDryRunHasNoDomainWrites(t *testing.T) {
-	f := newCaseDesignerAPIFixture(t, []modelgateway.Script{
+	f := newCaseDesignerAPIFixture(t, nil)
+	planArgs := map[string]any{"project_id": fmt.Sprint(f.project.Id), "modules": []map[string]any{{"module_id": fmt.Sprint(f.module.ID), "scope": "登录"}}}
+	createArgs := map[string]any{"project_id": fmt.Sprint(f.project.Id), "module_id": fmt.Sprint(f.module.ID), "title": "演练用例", "priority": "P1", "steps": []map[string]any{{"step": "登录", "expected": "成功"}}}
+	planScript := caseDesignerToolScript("dry-plan", "propose_plan", planArgs)
+	createScript := caseDesignerToolScript("dry-create", "create_case", createArgs)
+	f.gateway.SetScripts([]modelgateway.Script{
 		caseDesignerToolScript("dry-prd", "read_prd", map[string]any{}),
+		planScript,
+		createScript,
 		caseDesignerTextScript("dry-run 完成"),
 	})
 	agent := f.createAgent(t)
@@ -499,7 +506,14 @@ func TestCaseDesignerHTTPDryRunHasNoDomainWrites(t *testing.T) {
 	if stored.Status != "succeeded" {
 		t.Fatalf("dry-run 状态=%s error=%s", stored.Status, stored.ErrorMessage)
 	}
-	for table, column := range map[string]string{"test_cases": "project_id", "pending_actions": "run_id", "agent_session_files": "session_id"} {
+	var simulated int64
+	if err := f.db.Model(&store.AgentEvent{}).Where("run_id = ? AND type = ?", run.Id, "tool.simulated").Count(&simulated).Error; err != nil {
+		t.Fatal(err)
+	}
+	if simulated < 2 {
+		t.Fatalf("dry-run 写工具 tool.simulated=%d, want >=2", simulated)
+	}
+	for _, table := range []string{"test_cases", "pending_actions", "agent_session_files"} {
 		var count int64
 		query := f.db.Table(table)
 		switch table {
@@ -514,7 +528,43 @@ func TestCaseDesignerHTTPDryRunHasNoDomainWrites(t *testing.T) {
 			t.Fatal(err)
 		}
 		if count != 0 {
-			t.Fatalf("dry-run %s.%s 写入数=%d, want 0", table, column, count)
+			t.Fatalf("dry-run %s 写入数=%d, want 0", table, count)
 		}
+	}
+}
+
+func TestCaseDesignerPRDSourceNoneCompletesWithAndWithoutDesign(t *testing.T) {
+	for _, withDesign := range []bool{false, true} {
+		t.Run(fmt.Sprintf("design=%t", withDesign), func(t *testing.T) {
+			f := newCaseDesignerAPIFixture(t, nil)
+			f.gateway.SetScripts([]modelgateway.Script{
+				caseDesignerToolScript("none-read-prd", "read_prd", map[string]any{}),
+				caseDesignerTextScript("基于现有输入完成设计分析"),
+			})
+			agent := f.createAgent(t)
+			design := ""
+			if withDesign {
+				design = `"https://www.figma.com/design/abc123/Login?node-id=1-2"`
+			} else {
+				design = `null`
+			}
+			body := fmt.Sprintf(`{"agent_id":"%d","client_request_id":"none-session-%t","prd_source":"none","design_ref":%s}`, agent.Id, withDesign, design)
+			w := doJSON(t, f.engine, http.MethodPost, fmt.Sprintf("/api/v1/projects/%d/agent-sessions", f.project.Id), body, cookieHeader(f.admin))
+			if w.Code != http.StatusCreated {
+				t.Fatalf("创建 none Session 状态=%d body=%s", w.Code, w.Body.String())
+			}
+			var session AgentSessionInfo
+			if err := json.Unmarshal(w.Body.Bytes(), &session); err != nil {
+				t.Fatal(err)
+			}
+			run := f.createRun(t, session.Id, "仅根据设计/文字生成", false, nil)
+			stored := f.dispatch(t, run.Id)
+			if stored.Status != "succeeded" {
+				t.Fatalf("prd_source=none Run 状态=%s error=%s", stored.Status, stored.ErrorMessage)
+			}
+			if got := f.figma.calls.Load(); withDesign && got != 1 {
+				t.Fatalf("带 design_ref 时 Figma 读取次数=%d, want 1", got)
+			}
+		})
 	}
 }

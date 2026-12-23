@@ -14,11 +14,12 @@ import (
 )
 
 type caseDesignerContextStub struct {
-	snapshot    json.RawMessage
-	files       []SessionFileInput
-	calls       int
-	searchCalls int
-	search      string
+	snapshot        json.RawMessage
+	files           []SessionFileInput
+	calls           int
+	searchCalls     int
+	searchProjectID int64
+	search          string
 }
 
 func (s *caseDesignerContextStub) Snapshot(context.Context, *Identity, CreateAgentSessionInput) (json.RawMessage, []SessionFileInput, error) {
@@ -26,9 +27,10 @@ func (s *caseDesignerContextStub) Snapshot(context.Context, *Identity, CreateAge
 	return s.snapshot, s.files, nil
 }
 
-func (s *caseDesignerContextStub) SearchKnowledge(context.Context, *Identity, int64, string) (string, error) {
+func (s *caseDesignerContextStub) SearchKnowledge(_ context.Context, _ *Identity, projectID int64, _ string, _ string) (json.RawMessage, error) {
 	s.searchCalls++
-	return s.search, nil
+	s.searchProjectID = projectID
+	return json.RawMessage(`{"items":[{"type":"case","title":"` + s.search + `"}]}`), nil
 }
 
 func newCaseDesignerContextFixture(t *testing.T) (*identityResolverFixture, *AgentSessionView, *AgentRunService, *store.AgentRun) {
@@ -85,13 +87,14 @@ func TestCaseDesignerKnowledgeSearchConfinedToSessionProject(t *testing.T) {
 	if err := fixture.db.Create(&other).Error; err != nil {
 		t.Fatal(err)
 	}
-	if _, err := designer.SearchKnowledge(context.Background(), actor, session.ID, other.ID, "登录"); err == nil {
-		t.Fatal("跨项目知识检索必须拒绝")
+	provider.searchProjectID = 0
+	if _, err := designer.SearchKnowledge(context.Background(), actor, session.ID, other.ID, "登录", ""); err != nil {
+		t.Fatalf("跨项目参数应被覆盖为 Session 项目: %v", err)
 	}
-	if provider.searchCalls != 0 {
-		t.Fatalf("跨项目请求调用了底层检索 %d 次", provider.searchCalls)
+	if provider.searchProjectID != session.ProjectID {
+		t.Fatalf("底层检索项目=%d, want Session 项目 %d", provider.searchProjectID, session.ProjectID)
 	}
-	if _, err := designer.SearchKnowledge(context.Background(), actor, session.ID, session.ProjectID, "登录"); err != nil {
+	if _, err := designer.SearchKnowledge(context.Background(), actor, session.ID, session.ProjectID, "登录", "case"); err != nil {
 		t.Fatalf("当前项目检索失败: %v", err)
 	}
 }

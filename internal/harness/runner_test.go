@@ -1205,8 +1205,8 @@ func (harnessContextProvider) Snapshot(context.Context, *service.Identity, servi
 	return json.RawMessage(`{"prd":{"content":"persisted PRD snapshot"},"figma":{"content":"persisted Figma snapshot"}}`), nil, nil
 }
 
-func (harnessContextProvider) SearchKnowledge(context.Context, *service.Identity, int64, string) (string, error) {
-	return "[]", nil
+func (harnessContextProvider) SearchKnowledge(context.Context, *service.Identity, int64, string, string) (json.RawMessage, error) {
+	return json.RawMessage(`{"items":[]}`), nil
 }
 
 func (f *harnessFixture) useProductionCaseDesigner(t *testing.T) {
@@ -1391,6 +1391,344 @@ func TestRunnerOrdinaryConflictIsNotReportedAsApprovalExpired(t *testing.T) {
 	}
 	if got := harnessCountEvents(t, f.db, run.ID, "approval.expired"); got != 0 {
 		t.Fatalf("普通冲突误写 approval.expired=%d", got)
+	}
+}
+
+func TestRunnerDeniedToolsWriteToolFailedWithoutApproval(t *testing.T) {
+	f := newHarnessFixture(t, nil)
+	f.useProductionCaseDesigner(t)
+	policies := `{"read_prd":"deny","propose_plan":"deny","create_case":"deny"}`
+	if err := f.db.Model(&store.AgentVersion{}).Where("id = ?", f.version.ID).Update("tool_policies", policies).Error; err != nil {
+		t.Fatal(err)
+	}
+	f.gateways.runtime.Gateway = modelgateway.NewMock([]modelgateway.Script{
+		harnessToolScript(modelgateway.ToolCall{ID: "deny-prd", Name: "read_prd", Arguments: json.RawMessage(`{}`)}),
+		harnessToolScript(modelgateway.ToolCall{ID: "deny-plan", Name: "propose_plan", Arguments: json.RawMessage(`{"project_id":"1","modules":[]}`)}),
+		harnessToolScript(modelgateway.ToolCall{ID: "deny-create", Name: "create_case", Arguments: json.RawMessage(`{"title":"x"}`)}),
+		harnessTextScript("已了解策略限制"),
+	})
+	run := f.newRun(t, "测试 deny 策略", false)
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	stored := f.currentRun(t, run.ID)
+	if stored.Status != "succeeded" {
+		t.Fatalf("deny 策略后 Run 状态=%s error=%s", stored.Status, stored.ErrorMessage)
+	}
+	if got := harnessCountEvents(t, f.db, run.ID, "tool.failed"); got != 3 {
+		t.Fatalf("deny 工具 tool.failed=%d, want 3", got)
+	}
+	if got := harnessCountPendingActions(t, f.db, run.ID); got != 0 {
+		t.Fatalf("deny 工具创建 PendingAction=%d, want 0", got)
+	}
+}
+
+func harnessCountPendingActions(t *testing.T, db *gorm.DB, runID int64) int64 {
+	t.Helper()
+	var count int64
+	if err := db.Model(&store.PendingAction{}).Where("run_id = ?", runID).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	return count
+}
+
+func TestRunnerRevisionMultipleWriteCallsDoNotCollide(t *testing.T) {
+	f := newHarnessFixture(t, nil)
+	f.useProductionCaseDesigner(t)
+	projectID := f.session.ProjectID
+	moduleID := f.executor.moduleID
+	caseArgs := func(title string) json.RawMessage {
+		raw, _ := json.Marshal(map[string]any{
+			"project_id": fmt.Sprint(projectID), "module_id": fmt.Sprint(moduleID),
+			"title": title, "priority": "P1", "steps": []map[string]any{{"step": "登录", "expected": "成功"}},
+		})
+		return raw
+	}
+	// 使用会话内第一条 Run 产生计划并批准执行。
+	f.useMockScripts([]modelgateway.Script{
+		harnessToolScript(modelgateway.ToolCall{ID: "seed-plan-call", Name: "propose_plan", Arguments: json.RawMessage(`{"project_id":"` + fmt.Sprint(projectID) + `","modules":[]}`)}),
+		harnessTextScript("计划已批准"),
+	})
+	seed := f.newRun(t, "计划", false)
+	if err := f.runner.Run(context.Background(), seed.ID); err != nil {
+		t.Fatal(err)
+	}
+	plan := f.pendingByCall(t, seed.ID, "seed-plan-call")
+	f.approve(t, &plan)
+	if err := f.runner.ResumeDecided(plan.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 第二个 Run 提出两条用例并部分审批，随后发起 revision Run。
+	f.useMockScripts([]modelgateway.Script{
+		harnessToolsScript(
+			modelgateway.ToolCall{ID: "orig-c1", Name: "create_case", Arguments: caseArgs("原始用例一")},
+			modelgateway.ToolCall{ID: "orig-c2", Name: "create_case", Arguments: caseArgs("原始用例二")},
+		),
+		harnessToolsScript(
+			modelgateway.ToolCall{ID: "rev-new-1", Name: "create_case", Arguments: caseArgs("修订用例一")},
+			modelgateway.ToolCall{ID: "rev-new-2", Name: "create_case", Arguments: caseArgs("修订用例二")},
+		),
+		harnessTextScript("修订完成"),
+	})
+	base := f.newRun(t, "初稿", false)
+	if err := f.runner.Run(context.Background(), base.ID); err != nil {
+		t.Fatal(err)
+	}
+	orig1 := f.pendingByCall(t, base.ID, "orig-c1")
+	f.approve(t, &orig1)
+	revisionOf := orig1.ID
+	revision, err := f.runs.Create(f.actor, service.CreateAgentRunInput{
+		SessionID: f.session.ID, Input: "请修改这两条", RevisionOfActionID: &revisionOf, ClientRequestID: "revision-multi-0001",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.runner.Run(context.Background(), revision.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := harnessCountEvents(t, f.db, revision.ID, "tool.failed"); got != 0 {
+		t.Fatalf("revision Run 出现 tool.failed=%d", got)
+	}
+	var revActions []store.PendingAction
+	if err := f.db.Where("run_id = ? AND status = ?", revision.ID, "pending").Order("id ASC").Find(&revActions).Error; err != nil {
+		t.Fatal(err)
+	}
+	var rev1, rev2 store.PendingAction
+	for _, item := range revActions {
+		if item.Revision == 2 {
+			rev1 = item
+		} else if item.Revision == 1 {
+			rev2 = item
+		}
+	}
+	if rev1.ID == 0 || rev2.ID == 0 {
+		t.Fatalf("revision 审批动作不完整: %+v", revActions)
+	}
+	if rev1.Revision != 2 || rev1.ToolCallID != orig1.ToolCallID {
+		t.Fatalf("首个替换 action 未继承 revision/tool_call_id: rev=%d tool_call_id=%s", rev1.Revision, rev1.ToolCallID)
+	}
+	if rev2.Revision != 1 || rev2.ToolCallID != "rev-new-2" {
+		t.Fatalf("第二个新提案应独立 rev=1 新 tool_call_id: rev=%d tool_call_id=%s", rev2.Revision, rev2.ToolCallID)
+	}
+	f.approve(t, &rev1)
+	f.approve(t, &rev2)
+	if err := f.runner.ResumeDecided(rev1.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.runner.ResumeDecided(rev2.ID); err != nil {
+		t.Fatal(err)
+	}
+	if stored := f.currentRun(t, revision.ID); stored.Status != "succeeded" {
+		t.Fatalf("revision Run 最终状态=%s error=%s", stored.Status, stored.ErrorMessage)
+	}
+	var titles []string
+	if err := f.db.Model(&store.TestCase{}).Where("agent_run_id = ?", revision.ID).Pluck("title", &titles).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(titles) != 2 {
+		t.Fatalf("revision Run 落库用例=%v, want 2 条", titles)
+	}
+}
+
+func TestRunnerScopesPlanAndCreateProjectIDDryAndReal(t *testing.T) {
+	for _, dryRun := range []bool{false, true} {
+		t.Run(fmt.Sprint(dryRun), func(t *testing.T) {
+			f := newHarnessFixture(t, nil)
+			f.useProductionCaseDesigner(t)
+			wrongProject := fmt.Sprint(f.session.ProjectID + 99999)
+			moduleID := fmt.Sprint(f.executor.moduleID)
+			f.gateways.runtime.Gateway = modelgateway.NewMock([]modelgateway.Script{
+				harnessToolScript(modelgateway.ToolCall{ID: "scoped-plan", Name: "propose_plan", Arguments: json.RawMessage(`{"project_id":"` + wrongProject + `","modules":[{"module_id":"` + moduleID + `"}]}`)}),
+				harnessTextScript("计划阶段结束"),
+			})
+			run := f.newRun(t, "作用域计划", dryRun)
+			if err := f.runner.Run(context.Background(), run.ID); err != nil {
+				t.Fatal(err)
+			}
+			if dryRun {
+				if got := harnessCountEvents(t, f.db, run.ID, "tool.simulated"); got != 1 {
+					t.Fatalf("dry-run 跨项目 propose_plan 应模拟成功, simulated=%d failed=%d", got, harnessCountEvents(t, f.db, run.ID, "tool.failed"))
+				}
+			} else {
+				action := f.pendingByCall(t, run.ID, "scoped-plan")
+				if !strings.Contains(action.ArgsJSON, fmt.Sprint(f.session.ProjectID)) || strings.Contains(action.ArgsJSON, wrongProject) {
+					t.Fatalf("propose_plan 审批参数未强制当前项目: %s", action.ArgsJSON)
+				}
+			}
+
+			// 非 dry-run 下先批准计划再验证 create_case 同样强制作用域。
+			if !dryRun {
+				plan := f.pendingByCall(t, run.ID, "scoped-plan")
+				f.approve(t, &plan)
+				f.useMockScripts([]modelgateway.Script{
+					harnessToolScript(modelgateway.ToolCall{ID: "scoped-create", Name: "create_case", Arguments: json.RawMessage(`{"project_id":"` + wrongProject + `","module_id":"` + moduleID + `","title":"作用域用例","priority":"P1","steps":[{"step":"登录","expected":"成功"}]}`)}),
+					harnessTextScript("建例完成"),
+				})
+				if err := f.runner.ResumeDecided(plan.ID); err != nil {
+					t.Fatal(err)
+				}
+				createAction := f.pendingByCall(t, run.ID, "scoped-create")
+				if strings.Contains(createAction.ArgsJSON, wrongProject) {
+					t.Fatalf("create_case 审批参数未强制当前项目: %s", createAction.ArgsJSON)
+				}
+			}
+		})
+	}
+}
+
+func (f *harnessFixture) useMockScripts(scripts []modelgateway.Script) {
+	mock := modelgateway.NewMock(scripts)
+	f.gateways.runtime.Gateway = mock
+	f.mock = mock
+}
+
+type conflictPlanExecutor struct {
+	*harnessCaseExecutor
+	calls int
+}
+
+func (e *conflictPlanExecutor) ExecuteApprovedPlan(context.Context, int64, int64) (modelgateway.ToolResult, error) {
+	e.calls++
+	return modelgateway.ToolResult{}, errors.New("transaction: database is locked / internal SQL 42P01")
+}
+
+type retryableConflictExecutor struct {
+	*harnessCaseExecutor
+	calls int
+}
+
+func (e *retryableConflictExecutor) ExecuteApprovedPlan(context.Context, int64, int64) (modelgateway.ToolResult, error) {
+	e.calls++
+	if e.calls == 1 {
+		return modelgateway.ToolResult{}, fmt.Errorf("%w: serialization failed SQLSTATE 40001", service.ErrConflict)
+	}
+	return modelgateway.ToolResult{ToolCallID: "requeue-plan", Content: `{"plan":"ok"}`}, nil
+}
+
+func TestRunnerConflictErrorDoesNotFailHealthyRun(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{
+		harnessToolScript(modelgateway.ToolCall{ID: "requeue-plan", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[]}`)}),
+	})
+	run := f.newRun(t, "冲突可恢复", false)
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	action := f.pendingByCall(t, run.ID, "requeue-plan")
+	f.approve(t, &action)
+	f.runner.cases = &retryableConflictExecutor{harnessCaseExecutor: f.executor}
+	_ = f.runner.ResumeDecided(action.ID)
+	stored := f.currentRun(t, run.ID)
+	if stored.Status == "failed" || stored.ErrorCode == "run_failed" || strings.Contains(stored.ErrorMessage, "SQL") {
+		t.Fatalf("健康 Run 的 ErrConflict 不应写成 run_failed: status=%s code=%s msg=%q", stored.Status, stored.ErrorCode, stored.ErrorMessage)
+	}
+	if stored.Status != "queued" || stored.FencingToken <= run.FencingToken {
+		t.Fatalf("可恢复冲突应重入队并提升 fencing: status=%s fencing=%d", stored.Status, stored.FencingToken)
+	}
+	// 再次恢复或扫描应可安全继续，不重复执行副作用。
+	if err := f.runner.Run(context.Background(), run.ID); err == nil {
+		_ = err
+	}
+}
+
+func TestRunnerInternalErrorMessageIsSanitized(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{{Err: errors.New(`pq: relation "secret_internal_table" does not exist`)}})
+	run := f.newRun(t, "内部错误脱敏", false)
+	_ = f.runner.Run(context.Background(), run.ID)
+	stored := f.currentRun(t, run.ID)
+	if stored.Status != "failed" || strings.Contains(stored.ErrorMessage, "secret_internal_table") || strings.Contains(stored.ErrorMessage, "relation") {
+		t.Fatalf("内部 SQL 错误泄露到 error_message: status=%s msg=%q", stored.Status, stored.ErrorMessage)
+	}
+	if stored.ErrorMessage == "" || len(stored.ErrorMessage) > 2048 {
+		t.Fatalf("公开错误文案应稳定且不超过 2048: %q", stored.ErrorMessage)
+	}
+}
+
+type cancellableStreamGateway struct {
+	started  chan struct{}
+	emitDone chan struct{}
+}
+
+func (g *cancellableStreamGateway) Stream(ctx context.Context, req modelgateway.Request, emit func(modelgateway.StreamEvent) error) error {
+	close(g.started)
+	if err := emit(modelgateway.StreamEvent{Type: modelgateway.StreamTextDelta, Text: "首段"}); err != nil {
+		return err
+	}
+	<-ctx.Done()
+	// 模拟在途流收尾时仍尝试推 delta：Runner 的 emit 必须先检查 ctx.Err 并拒绝。
+	_ = emit(modelgateway.StreamEvent{Type: modelgateway.StreamTextDelta, Text: "取消后不应发布的增量"})
+	close(g.emitDone)
+	return ctx.Err()
+}
+
+func TestRunnerCancelRunStopsInflightStreamAndDeltas(t *testing.T) {
+	gateway := &cancellableStreamGateway{started: make(chan struct{}), emitDone: make(chan struct{})}
+	f := newHarnessFixture(t, nil)
+	f.gateways.runtime.Gateway = gateway
+	sub := f.events.Subscribe(f.session.ID, 32)
+	defer f.events.Unsubscribe(sub)
+	run := f.newRun(t, "阻塞流取消", false)
+	if err := f.runner.Start(run.ID); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-gateway.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("模型流未在超时内开始")
+	}
+	if err := f.runs.Cancel(f.actor, f.session.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.runner.CancelRun(run.ID)
+	select {
+	case <-gateway.emitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("取消未中断在途 Stream 的 ctx")
+	}
+	drainDeadline := time.After(100 * time.Millisecond)
+drainLoop:
+	for {
+		select {
+		case msg := <-sub.Events:
+			if msg.Delta != nil && strings.Contains(msg.Delta.Delta, "取消后") {
+				t.Fatalf("取消后仍推送 delta: %q", msg.Delta.Delta)
+			}
+		case <-drainDeadline:
+			break drainLoop
+		}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if f.currentRun(t, run.ID).Status == "cancelled" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	stored := f.currentRun(t, run.ID)
+	if stored.Status != "cancelled" {
+		t.Fatalf("取消后 Run 状态=%s, want cancelled", stored.Status)
+	}
+	var assistantMessages int64
+	if err := f.db.Model(&store.AgentEvent{}).Where("run_id = ? AND type = ?", run.ID, "assistant.message").Count(&assistantMessages).Error; err != nil {
+		t.Fatal(err)
+	}
+	if assistantMessages != 0 {
+		t.Fatalf("取消流不应持久化完整 assistant.message，count=%d", assistantMessages)
+	}
+}
+
+func TestRunnerSessionProjectionUsesCompletedWhenRunSucceeds(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{harnessTextScript("完成")})
+	run := f.newRun(t, "完成映射", false)
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	var session store.AgentSession
+	if err := f.db.First(&session, f.session.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if f.currentRun(t, run.ID).Status != "succeeded" || session.Status != "completed" {
+		t.Fatalf("Run/Session 状态映射错误: run=%s session=%s", f.currentRun(t, run.ID).Status, session.Status)
 	}
 }
 

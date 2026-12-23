@@ -169,7 +169,7 @@ func newCaseDesignerAPIFixture(t *testing.T, scripts []modelgateway.Script) *cas
 
 func (f *caseDesignerAPIFixture) createAgent(t *testing.T) AgentInfo {
 	t.Helper()
-	body := fmt.Sprintf(`{"name":"Case Designer","description":"后端垂直切片","version":{"model_id":"%d","system_prompt":"先提交计划，再逐条建用例","tool_policies":{"list_projects":"allow","get_project":"allow","list_modules":"allow","list_cases":"allow","get_case":"allow","search_knowledge":"allow","read_prd":"allow","figma_context":"allow","propose_plan":"ask","create_case":"ask"},"max_steps":12,"max_input_tokens":16000,"max_output_tokens":2048}}`, f.model.ID)
+	body := fmt.Sprintf(`{"name":"Case Designer","description":"后端垂直切片","version":{"model_id":"%d","system_prompt":"先提交计划，再逐条建用例","tool_policies":{"list_modules":"allow","list_cases":"allow","get_case":"allow","search_knowledge":"allow","read_prd":"allow","figma_context":"allow","propose_plan":"ask","create_case":"ask"},"max_steps":12,"max_input_tokens":16000,"max_output_tokens":2048}}`, f.model.ID)
 	w := doJSON(t, f.engine, http.MethodPost, fmt.Sprintf("/api/v1/projects/%d/agents", f.project.Id), body, cookieHeader(f.admin))
 	if w.Code != http.StatusCreated {
 		t.Fatalf("创建 Agent 状态=%d body=%s", w.Code, w.Body.String())
@@ -238,6 +238,31 @@ func (f *caseDesignerAPIFixture) restartedRunner(t *testing.T) *harness.Runner {
 		t.Fatal(err)
 	}
 	return runner
+}
+
+func TestCaseDesignerAgentPolicyMatrixHTTP(t *testing.T) {
+	f := newCaseDesignerAPIFixture(t, nil)
+	for _, tc := range []struct {
+		name string
+		pol  string
+		want int
+	}{
+		{name: "read-only ask", pol: `{"read_prd":"ask"}`, want: http.StatusBadRequest},
+		{name: "write allow", pol: `{"create_case":"allow"}`, want: http.StatusBadRequest},
+		{name: "propose_plan allow", pol: `{"propose_plan":"allow"}`, want: http.StatusBadRequest},
+		{name: "extra whitelist key", pol: `{"list_projects":"allow"}`, want: http.StatusBadRequest},
+		{name: "extra unknown key", pol: `{"update_case":"ask"}`, want: http.StatusBadRequest},
+		{name: "read-only deny", pol: `{"read_prd":"deny"}`, want: http.StatusCreated},
+		{name: "write deny", pol: `{"propose_plan":"deny","create_case":"deny"}`, want: http.StatusCreated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"name":%q,"version":{"model_id":"%d","system_prompt":"设计用例","tool_policies":%s,"max_steps":8,"max_input_tokens":8000,"max_output_tokens":1024}}`, "策略测试-"+tc.name, f.model.ID, tc.pol)
+			w := doJSON(t, f.engine, http.MethodPost, fmt.Sprintf("/api/v1/projects/%d/agents", f.project.Id), body, cookieHeader(f.admin))
+			if w.Code != tc.want {
+				t.Fatalf("状态=%d, want %d body=%s", w.Code, tc.want, w.Body.String())
+			}
+		})
+	}
 }
 
 func TestCaseDesignerAgentHTTPCreatesImmutableVersion(t *testing.T) {
