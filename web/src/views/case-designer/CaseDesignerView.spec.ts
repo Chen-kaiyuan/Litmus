@@ -483,6 +483,89 @@ describe('CaseDesignerView 交互式审批工作流', () => {
     expect(button(container, '打断运行').disabled).toBe(true)
   })
 
+  it('创建后的 queued Run 在服务端 succeeded 后进入终态并可再次创建', async () => {
+    currentSession = session({ status: 'idle', active_run_id: null, last_run_id: null, last_seq: 0 })
+    currentActions = []
+    currentDrafts = []
+    currentFiles = []
+    currentEvents = []
+    const { container } = await mountView()
+    await input(container, '消息或追问', '第一轮生成')
+    vi.mocked(createAgentRun).mockImplementation(async (_sessionId, body) => {
+      currentSession = session({ status: 'queued', active_run_id: 'run-new', last_run_id: 'run-new', last_seq: 1 })
+      currentEvents = [event(1, 'run.created', { attempt: 2, dry_run: false }, 'run-new')]
+      return run({ input: body.input, status: 'queued' })
+    })
+    await click(container, '创建 Run')
+
+    expect(container.querySelector('.run-controls code')?.textContent).toBe('running')
+    expect(button(container, '创建 Run').disabled).toBe(true)
+
+    currentSession = session({ status: 'completed', active_run_id: null, last_run_id: 'run-new', last_seq: 2 })
+    currentEvents = [...currentEvents, event(2, 'run.succeeded', { attempt: 2 }, 'run-new')]
+    const source = persistentSources()[0]!
+    source.emit('run.created', currentEvents[0])
+    source.emit('run.succeeded', currentEvents[1])
+    await flush()
+
+    expect(container.querySelector('.run-controls code')?.textContent).toBe('completed')
+    expect(container.querySelector('.run-controls')?.textContent).toContain('当前 Run 已到终态，可以创建新的 Run')
+    expect(button(container, '创建 Run').disabled).toBe(false)
+
+    await input(container, '消息或追问', '第二轮生成')
+    await click(container, '创建 Run')
+    expect(createAgentRun).toHaveBeenCalledTimes(2)
+  })
+
+  it('取消后的 cancelling Run 在服务端 cancelled 后进入终态并可再次创建', async () => {
+    currentSession = session({ status: 'running', active_run_id: 'run-1', last_run_id: 'run-1', last_seq: 1 })
+    currentActions = [planAction()]
+    currentDrafts = []
+    currentEvents = [event(1, 'run.created', { attempt: 1, dry_run: false }, 'run-1')]
+    const { container } = await mountView()
+    vi.mocked(cancelAgentRun).mockImplementation(async () => {
+      currentSession = session({ status: 'cancelling', active_run_id: 'run-1', last_run_id: 'run-1', last_seq: 2 })
+      currentEvents = [...currentEvents, event(2, 'run.cancel_requested', { reason: 'user' }, 'run-1')]
+      return run({ id: 'run-1', attempt: 1, status: 'cancelling', cancel_requested: true })
+    })
+    await click(container, '打断运行')
+    expect(container.querySelector('.run-controls code')?.textContent).toBe('cancelling')
+
+    currentSession = session({ status: 'cancelled', active_run_id: null, last_run_id: 'run-1', last_seq: 3 })
+    currentEvents = [...currentEvents, event(3, 'run.cancelled', { reason: 'user' }, 'run-1')]
+    const source = persistentSources()[0]!
+    source.emit('run.cancel_requested', currentEvents[1])
+    source.emit('run.cancelled', currentEvents[2])
+    await flush()
+
+    expect(container.querySelector('.run-controls code')?.textContent).toBe('cancelled')
+    expect(container.querySelector('.run-controls')?.textContent).toContain('当前 Run 已到终态，可以创建新的 Run')
+    expect(button(container, '创建 Run').disabled).toBe(false)
+  })
+
+  it('旧 Run 的历史取消意图在无当前 Run 和新 Run 排队时均不显示', async () => {
+    currentSession = session({ status: 'cancelled', active_run_id: null, last_run_id: 'run-old', last_seq: 2 })
+    currentActions = []
+    currentDrafts = []
+    currentEvents = [
+      event(1, 'run.cancel_requested', { reason: 'user' }, 'run-old'),
+      event(2, 'run.cancelled', { reason: 'user' }, 'run-old'),
+    ]
+    const { container } = await mountView()
+    expect(container.querySelector('.cancel-persisted')).toBeNull()
+
+    vi.mocked(createAgentRun).mockImplementation(async (_sessionId, body) => {
+      currentSession = session({ status: 'queued', active_run_id: 'run-new', last_run_id: 'run-new', last_seq: 3 })
+      currentEvents = [...currentEvents, event(3, 'run.created', { attempt: 2, dry_run: false }, 'run-new')]
+      return run({ input: body.input, status: 'queued', cancel_requested: false })
+    })
+    await input(container, '消息或追问', '取消后的新一轮')
+    await click(container, '创建 Run')
+
+    expect(container.querySelector('.run-controls code')?.textContent).toBe('running')
+    expect(container.querySelector('.cancel-persisted')).toBeNull()
+  })
+
   it('Dry-run 在创建前要求明确确认，创建后显示醒目的仅模拟徽标', async () => {
     currentSession = session({ status: 'idle', active_run_id: null, last_run_id: null })
     currentActions = []

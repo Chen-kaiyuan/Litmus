@@ -24,8 +24,13 @@ const dryRun = computed(() => {
   const latestCreated = [...props.events].reverse().find((event) => event.type === 'run.created')
   return latestCreated?.payload.dry_run === true
 })
-const cancelRequested = computed(() => latestRun.value?.cancel_requested === true
-  || props.events.some((event) => event.type === 'run.cancel_requested'))
+const cancelRequested = computed(() => {
+  const current = latestRun.value
+  if (!current) return false
+  return current.cancel_requested || props.events.some((event) =>
+    event.type === 'run.cancel_requested' && event.run_id === current.id,
+  )
+})
 const terminal = computed(() => ['completed', 'failed', 'cancelled'].includes(props.status))
 </script>
 

@@ -14,6 +14,7 @@ import {
 } from '@/api/caseDesigner'
 import type {
   AgentRun,
+  AgentSession,
   CaseDraft,
   CreateAgentRunRequest,
   PendingAction,
@@ -164,6 +165,19 @@ function openDeltaStream(id: string, afterSeq: number, epoch: number): void {
   })
 }
 
+function reconcileRuns(restored: AgentSession): void {
+  const currentRunId = restored.active_run_id ?? restored.last_run_id
+  const canonicalStatus: AgentRun['status'] | null = restored.status === 'completed'
+    ? 'succeeded'
+    : restored.status === 'idle' ? null : restored.status
+  designer.runs = designer.runs.flatMap((run) => {
+    if (run.id !== currentRunId) {
+      return ['succeeded', 'completed', 'failed', 'cancelled', 'superseded'].includes(run.status) ? [run] : []
+    }
+    return canonicalStatus ? [{ ...run, status: canonicalStatus }] : [run]
+  }).sort((left, right) => left.attempt - right.attempt)
+}
+
 async function refreshCanonical(): Promise<void> {
   const id = sessionId.value
   const requestedProjectId = projectId.value
@@ -183,6 +197,7 @@ async function refreshCanonical(): Promise<void> {
       return
     }
     designer.session = restored
+    reconcileRuns(restored)
     designer.actions = actions
     drafts.value = caseDrafts
     designer.files = files
