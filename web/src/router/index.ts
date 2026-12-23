@@ -16,6 +16,18 @@ const router = createRouter({
       meta: { requiresAuth: true },
     },
     {
+      path: '/projects/:projectId/agents',
+      name: 'project-agents',
+      component: () => import('@/views/case-designer/AgentListView.vue'),
+      meta: { requiresAuth: true },
+    },
+    {
+      path: '/projects/:projectId/agent-sessions',
+      name: 'project-agent-sessions',
+      component: () => import('@/views/case-designer/SessionListView.vue'),
+      meta: { requiresAuth: true },
+    },
+    {
       path: '/projects/:projectId/generations/:sessionId',
       name: 'generation-review',
       component: () => import('@/views/GenerationReviewView.vue'),
