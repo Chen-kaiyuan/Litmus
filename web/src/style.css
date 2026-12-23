@@ -1,3 +1,21 @@
+:root {
+  --el-color-primary: var(--litmus-primary);
+  --el-color-success: var(--litmus-success);
+  --el-color-warning: var(--litmus-warning);
+  --el-color-danger: var(--litmus-danger);
+  --el-color-error: var(--litmus-danger);
+  --el-bg-color: var(--litmus-surface);
+  --el-bg-color-page: var(--litmus-bg);
+  --el-text-color-primary: var(--litmus-text);
+  --el-text-color-regular: var(--litmus-text-secondary);
+  --el-border-color: var(--litmus-border);
+  --el-border-color-light: var(--litmus-border);
+  --el-border-color-lighter: var(--litmus-border);
+  --el-border-radius-base: var(--litmus-radius-md);
+  --el-box-shadow: var(--litmus-shadow-md);
+  --el-box-shadow-light: var(--litmus-shadow-sm);
+}
+
 * {
   box-sizing: border-box;
 }
@@ -5,11 +23,11 @@
 body {
   margin: 0;
   font-family: system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif;
-  background: #f5f6f8;
-  color: #1f2329;
+  background: var(--litmus-bg);
+  color: var(--litmus-text);
 }
 
 a {
-  color: #3370ff;
+  color: var(--litmus-primary);
   text-decoration: none;
 }
