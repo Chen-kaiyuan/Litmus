@@ -877,6 +877,82 @@ func TestToolRegistrySessionRequiredForProjectBoundTools(t *testing.T) {
 	}
 }
 
+type publicContextToolsStub struct{}
+
+func (publicContextToolsStub) ReadPRD(context.Context, *service.Identity, int64) (any, error) {
+	return map[string]any{"content": "persisted-prd"}, nil
+}
+func (publicContextToolsStub) ReadFigmaContext(context.Context, *service.Identity, int64) (any, error) {
+	return map[string]any{"content": "persisted-figma"}, nil
+}
+func (publicContextToolsStub) SearchKnowledge(context.Context, *service.Identity, int64, int64, string, string) (json.RawMessage, error) {
+	return json.RawMessage(`{"items":[{"type":"case","title":"knowledge-hit"}]}`), nil
+}
+
+func TestToolRegistryPublicOptionsUsePersistedContextTools(t *testing.T) {
+	registry, err := NewToolRegistryWithOptions(testMCPDefinitions(), ToolRegistryOptions{
+		Identities: &fakeIdentityResolver{identities: []*service.Identity{testActor()}},
+		Context:    &publicContextToolsStub{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name, tool, args, want string
+	}{
+		{name: "prd", tool: "read_prd", args: `{}`, want: "persisted-prd"},
+		{name: "figma", tool: "figma_context", args: `{}`, want: "persisted-figma"},
+		{name: "knowledge", tool: "search_knowledge", args: `{"project_id":"1","q":"登录"}`, want: "knowledge-hit"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			result, err := executeTestTool(registry, test.tool, false, test.args)
+			if err != nil || result.IsError || !strings.Contains(result.Content, test.want) {
+				t.Fatalf("result=%+v err=%v, want persisted content %q", result, err, test.want)
+			}
+		})
+	}
+}
+
+func TestToolRegistrySearchKnowledgePassesTypeAndReturnsStructuredJSON(t *testing.T) {
+	stub := &typedKnowledgeStub{}
+	registry, err := NewToolRegistryWithOptions(testMCPDefinitions(), ToolRegistryOptions{
+		Identities: &fakeIdentityResolver{identities: []*service.Identity{testActor()}}, Context: stub,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := executeTestTool(registry, "search_knowledge", false, `{"project_id":"999","q":"登录","type":"case"}`)
+	if err != nil || result.IsError {
+		t.Fatalf("search_knowledge err=%v result=%+v", err, result)
+	}
+	if stub.typ != "case" {
+		t.Fatalf("type 未透传: %q", stub.typ)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(result.Content), &parsed); err != nil {
+		t.Fatalf("工具结果不是结构化 JSON: %v %s", err, result.Content)
+	}
+	if _, ok := parsed["results"]; ok {
+		t.Fatalf("工具结果发生了二次编码包装: %s", result.Content)
+	}
+	if _, ok := parsed["items"]; !ok {
+		t.Fatalf("工具结果缺少 items: %s", result.Content)
+	}
+}
+
+type typedKnowledgeStub struct{ typ string }
+
+func (*typedKnowledgeStub) ReadPRD(context.Context, *service.Identity, int64) (any, error) {
+	return map[string]any{}, nil
+}
+func (*typedKnowledgeStub) ReadFigmaContext(context.Context, *service.Identity, int64) (any, error) {
+	return map[string]any{}, nil
+}
+func (s *typedKnowledgeStub) SearchKnowledge(_ context.Context, _ *service.Identity, _, _ int64, _, typ string) (json.RawMessage, error) {
+	s.typ = typ
+	return json.RawMessage(`{"items":[]}`), nil
+}
+
 func TestToolRegistrySessionRejectsCrossProjectData(t *testing.T) {
 	f := newToolIntegrationFixture(t)
 	session := f.newAgentSession(t,

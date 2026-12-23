@@ -185,14 +185,25 @@ func pendingActionBusy(err error) bool {
 		}
 	}
 	message := strings.ToLower(err.Error())
-	return strings.Contains(message, "database is locked") || strings.Contains(message, "sqlite_busy") ||
+	return strings.Contains(message, "database is locked") || strings.Contains(message, "database table is locked") ||
+		strings.Contains(message, "sqlite_busy") || strings.Contains(message, "40p01") ||
 		strings.Contains(message, "deadlock") || strings.Contains(message, "duplicate key") ||
 		strings.Contains(message, "unique constraint")
 }
 
+type pendingActionConflictError struct{ cause error }
+
+func (e *pendingActionConflictError) Error() string {
+	return ErrConflict.Error() + ": 审批事务发生并发冲突"
+}
+
+func (e *pendingActionConflictError) Unwrap() error { return e.cause }
+
+func (e *pendingActionConflictError) Is(target error) bool { return target == ErrConflict }
+
 func normalizePendingActionTransactionError(err error) error {
 	if err != nil && !errors.Is(err, ErrConflict) && pendingActionBusy(err) {
-		return fmt.Errorf("%w: 审批事务发生并发冲突", ErrConflict)
+		return &pendingActionConflictError{cause: err}
 	}
 	return err
 }
@@ -286,7 +297,17 @@ func validateApprovalRequester(actor *Identity, snapshot ApprovalSnapshot) (Prin
 	return ref, nil
 }
 
+func validatePendingActionWriteTool(call modelgateway.ToolCall) error {
+	if call.Name != "propose_plan" && call.Name != "create_case" {
+		return fmt.Errorf("%w: 只有 propose_plan/create_case 需要人工审批", ErrInvalidArgument)
+	}
+	return nil
+}
+
 func (s *PendingActionService) Request(actor *Identity, run store.AgentRun, call modelgateway.ToolCall, snapshot ApprovalSnapshot) (*store.PendingAction, error) {
+	if err := validatePendingActionWriteTool(call); err != nil {
+		return nil, err
+	}
 	canonical, digest, err := canonicalPendingActionCall(call)
 	if err != nil {
 		return nil, err
@@ -385,14 +406,14 @@ func (s *PendingActionService) expireRunLocked(tx *gorm.DB, session *store.Agent
 	if err := query.Find(&actions).Error; err != nil {
 		return false, fmt.Errorf("锁定到期 Run 的 Pending Action: %w", err)
 	}
-	hasExpiredPending := false
+	hasExpiredAction := false
 	for _, action := range actions {
-		if action.Status == "pending" && action.ExpiresAt != nil && !action.ExpiresAt.After(now) {
-			hasExpiredPending = true
+		if (action.Status == "pending" || action.Status == "approved") && action.ExpiresAt != nil && !action.ExpiresAt.After(now) {
+			hasExpiredAction = true
 			break
 		}
 	}
-	if !hasExpiredPending {
+	if !hasExpiredAction {
 		return false, nil
 	}
 	runID := run.ID
@@ -536,6 +557,9 @@ func (s *PendingActionService) Decide(actor *Identity, actionID int64, in Decisi
 }
 
 func (s *PendingActionService) Revise(actor *Identity, actionID int64, newRun store.AgentRun, call modelgateway.ToolCall) (*store.PendingAction, error) {
+	if err := validatePendingActionWriteTool(call); err != nil {
+		return nil, err
+	}
 	if actionID <= 0 {
 		return nil, fmt.Errorf("%w: action_id 非法", ErrInvalidArgument)
 	}
@@ -665,7 +689,7 @@ func (s *PendingActionService) ExpirePending(now time.Time) error {
 	if err := s.db.Model(&store.PendingAction{}).
 		Select("pending_actions.run_id, agent_runs.session_id").
 		Joins("JOIN agent_runs ON agent_runs.id = pending_actions.run_id").
-		Where("pending_actions.status = ? AND pending_actions.expires_at IS NOT NULL AND pending_actions.expires_at <= ?", "pending", now).
+		Where("pending_actions.status IN ? AND pending_actions.completed_at IS NULL AND pending_actions.expires_at IS NOT NULL AND pending_actions.expires_at <= ?", agentRunCloseableActions, now).
 		Distinct().Order("pending_actions.run_id ASC").Scan(&locations).Error; err != nil {
 		return fmt.Errorf("扫描到期 Pending Action: %w", err)
 	}

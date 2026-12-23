@@ -1,12 +1,17 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -14,6 +19,7 @@ import (
 	"github.com/Chen-kaiyuan/Litmus/internal/config"
 	"github.com/Chen-kaiyuan/Litmus/internal/docssite"
 	"github.com/Chen-kaiyuan/Litmus/internal/gitlab"
+	"github.com/Chen-kaiyuan/Litmus/internal/harness"
 	"github.com/Chen-kaiyuan/Litmus/internal/mcp"
 	"github.com/Chen-kaiyuan/Litmus/internal/middleware"
 	"github.com/Chen-kaiyuan/Litmus/internal/service"
@@ -137,6 +143,55 @@ func main() {
 	// 回调地址取自 config feishu.redirect_uri（静态，须与飞书开放平台登记一致）
 	larkAuthSvc := service.NewLarkAuth(db, settingsSvc, cfg)
 
+	identityResolver := service.NewIdentityResolver(db)
+	agentSvc := service.NewAgentService(db)
+	agentSessionSvc := service.NewAgentSessionService(db)
+	agentRunSvc := service.NewAgentRunService(db)
+	pendingActionSvc := service.NewPendingActionService(db)
+	agentEventSvc := service.NewAgentEventService(db)
+	sessionFileRoot := "data/agent-session-files"
+	if err := os.MkdirAll(sessionFileRoot, 0o700); err != nil {
+		slog.Error("初始化 Agent Session 文件目录失败", "err", err)
+		os.Exit(1)
+	}
+	sessionFileSvc := service.NewSessionFileService(db, sessionFileRoot, agentEventSvc)
+	contextProvider := service.NewCaseDesignerContextProvider(db, integrationHolders.FeishuFetch, integrationHolders.Figma, knowledgeSvc)
+	caseDesignerSvc := service.NewCaseDesignerService(db, caseSvc, pendingActionSvc, agentEventSvc, sessionFileSvc, identityResolver, contextProvider)
+	if err := caseDesignerSvc.CleanupOrphanedFiles(); err != nil {
+		slog.Error("清理 Agent Session 孤儿文件失败", "err", err)
+		os.Exit(1)
+	}
+	agentCatalog := mcp.New(projectSvc, moduleSvc, caseSvc, planSvc, defectSvc, knowledgeSvc, envSvc, dashboardSvc, mcp.AgentToolConfig{
+		DB: db, Feishu: integrationHolders.FeishuFetch, Figma: integrationHolders.Figma,
+	})
+	toolRegistry, err := harness.NewToolRegistryWithOptions(agentCatalog.Definitions(), harness.ToolRegistryOptions{
+		Identities: identityResolver, Context: caseDesignerSvc,
+	})
+	if err != nil {
+		slog.Error("初始化 Agent ToolRegistry 失败", "err", err)
+		os.Exit(1)
+	}
+	runner, err := harness.NewRunner(harness.RunnerConfig{
+		DB: db, Gateways: integrationHolders.ModelGateway, Identities: identityResolver, Tools: toolRegistry,
+		Actions: pendingActionSvc, Cases: caseDesignerSvc, Events: agentEventSvc, Runs: agentRunSvc,
+	})
+	onRunCreated := func(runID int64) {
+		if startErr := runner.Start(runID); startErr != nil {
+			slog.Warn("启动 Agent Run 失败", "run_id", runID, "err", startErr)
+		}
+	}
+	if err != nil {
+		slog.Error("初始化 Agent Runner 失败", "err", err)
+		os.Exit(1)
+	}
+	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 30*time.Second)
+	reconcileErr := runner.ReconcileStartup(startupCtx)
+	cancelStartup()
+	if reconcileErr != nil {
+		slog.Error("接管 Agent Run 状态失败", "err", reconcileErr)
+		os.Exit(1)
+	}
+
 	gin.SetMode(gin.ReleaseMode)
 	engine := gin.New()
 	// Audit 位于 Recovery 之外层：panic 被恢复后的 500 也能留审计痕
@@ -150,6 +205,9 @@ func main() {
 		Defects: defectSvc, GitlabSync: gitlabSync, Envs: envSvc, Knowledge: knowledgeSvc,
 		Dashboards: dashboardSvc, JobRoles: jobRoleSvc, Settings: settingsSvc,
 		CodeAnalyses: codeAnalysisSvc, CodeDims: codeDimSvc, LarkAuth: larkAuthSvc,
+		Agents: agentSvc, Sessions: agentSessionSvc, Runs: agentRunSvc, Actions: pendingActionSvc,
+		Files: sessionFileSvc, CaseDesigner: caseDesignerSvc, AgentEvents: agentEventSvc,
+		OnActionDecided: runner.NotifyDecided, OnRunCancel: runner.CancelRun, OnRunCreated: onRunCreated,
 	}, api.GinServerOptions{
 		Middlewares: []api.MiddlewareFunc{api.MiddlewareFunc(middleware.Auth(authSvc))},
 	})
@@ -164,9 +222,34 @@ func main() {
 	docssite.Register(engine)
 	registerStatic(engine)
 
-	slog.Info("litmus 服务启动", "addr", cfg.Server.Addr, "db", cfg.Database.Type)
-	if err := engine.Run(cfg.Server.Addr); err != nil {
-		slog.Error("服务退出", "err", err)
+	runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	runner.StartDispatcher(runCtx)
+	httpServer := &http.Server{Addr: cfg.Server.Addr, Handler: engine}
+	serveErr := make(chan error, 1)
+	go func() {
+		slog.Info("litmus 服务启动", "addr", cfg.Server.Addr, "db", cfg.Database.Type)
+		serveErr <- httpServer.ListenAndServe()
+	}()
+	var exitErr error
+	select {
+	case err := <-serveErr:
+		if !errors.Is(err, http.ErrServerClosed) {
+			exitErr = err
+		}
+		stop()
+	case <-runCtx.Done():
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+		exitErr = errors.Join(exitErr, err)
+	}
+	if err := runner.Close(shutdownCtx); err != nil {
+		exitErr = errors.Join(exitErr, err)
+	}
+	if exitErr != nil {
+		slog.Error("服务退出", "err", exitErr)
 		os.Exit(1)
 	}
 }

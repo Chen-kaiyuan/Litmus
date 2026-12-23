@@ -15,6 +15,8 @@ import (
 // 未识别的错误返回 false 由调用方走 500。权限判定均在 service 层完成，handler 只做映射。
 func respondServiceError(c *gin.Context, err error) bool {
 	switch {
+	case errors.Is(err, service.ErrUnauthenticated):
+		c.JSON(http.StatusUnauthorized, Error{Message: "登录状态已失效"})
 	case errors.Is(err, service.ErrForbidden):
 		c.JSON(http.StatusForbidden, Error{Message: "权限不足"})
 	case errors.Is(err, service.ErrIdentityForbidden):
@@ -41,6 +43,13 @@ func projectInfoOf(p *store.Project) ProjectInfo {
 		GitlabProjectId: p.GitlabProjectID,
 		CreatedBy:       store.ID(p.CreatedBy), CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt,
 	}
+}
+
+func (s *Server) projectView(p *store.Project) (ProjectInfo, error) {
+	info := projectInfoOf(p)
+	enabled, err := s.Projects.CaseDesignerEnabled(p.ID)
+	info.CaseDesignerEnabled = enabled
+	return info, err
 }
 
 // CreateProject POST /api/v1/projects：创建项目（仅全局管理员；code 缺省自动生成 P01/P02…）。
@@ -72,7 +81,12 @@ func (s *Server) CreateProject(c *gin.Context) {
 		}
 		return
 	}
-	c.JSON(http.StatusCreated, projectInfoOf(project))
+	view, err := s.projectView(project)
+	if err != nil {
+		s.internalError(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, view)
 }
 
 // ListProjects GET /api/v1/projects：项目列表（身份权限制：所有登录用户可见全部项目）。
@@ -89,7 +103,12 @@ func (s *Server) ListProjects(c *gin.Context) {
 	}
 	out := make([]ProjectInfo, 0, len(projects))
 	for i := range projects {
-		out = append(out, projectInfoOf(&projects[i]))
+		view, err := s.projectView(&projects[i])
+		if err != nil {
+			s.internalError(c, err)
+			return
+		}
+		out = append(out, view)
 	}
 	c.JSON(http.StatusOK, out)
 }
@@ -111,7 +130,12 @@ func (s *Server) GetProject(c *gin.Context, projectId string) {
 		}
 		return
 	}
-	c.JSON(http.StatusOK, projectInfoOf(project))
+	view, err := s.projectView(project)
+	if err != nil {
+		s.internalError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, view)
 }
 
 // UpdateProject PATCH /api/v1/projects/{projectId}：改名称/描述/短码/影响端枚举/飞书群通知目标/
@@ -133,7 +157,7 @@ func (s *Server) UpdateProject(c *gin.Context, projectId string) {
 		return
 	}
 	if req.Name == nil && req.Description == nil && req.Code == nil && req.ImpactEnds == nil &&
-		!req.FeishuChatId.IsSpecified() && !req.GitlabProjectId.IsSpecified() {
+		!req.FeishuChatId.IsSpecified() && !req.GitlabProjectId.IsSpecified() && req.CaseDesignerEnabled == nil {
 		c.JSON(http.StatusBadRequest, Error{Message: "至少提供 name / description / code / impact_ends / feishu_chat_id / gitlab_project_id 之一"})
 		return
 	}
@@ -163,14 +187,19 @@ func (s *Server) UpdateProject(c *gin.Context, projectId string) {
 		}
 		gitlabProjectID = &v
 	}
-	project, err := s.Projects.UpdateProject(middleware.GetIdentity(c), projectID, req.Name, req.Description, req.Code, impactEnds, feishuChatID, req.FeishuChatId.IsNull(), gitlabProjectID, req.GitlabProjectId.IsNull())
+	project, err := s.Projects.UpdateProjectWithDesigner(middleware.GetIdentity(c), projectID, req.Name, req.Description, req.Code, impactEnds, feishuChatID, req.FeishuChatId.IsNull(), gitlabProjectID, req.GitlabProjectId.IsNull(), req.CaseDesignerEnabled)
 	if err != nil {
 		if !respondServiceError(c, err) {
 			s.internalError(c, err)
 		}
 		return
 	}
-	c.JSON(http.StatusOK, projectInfoOf(project))
+	view, err := s.projectView(project)
+	if err != nil {
+		s.internalError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, view)
 }
 
 // DeleteProject DELETE /api/v1/projects/{projectId}：删除项目（级联删全部业务数据；仅全局管理员）。

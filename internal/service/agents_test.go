@@ -76,6 +76,36 @@ func readAgentVersion(t *testing.T, db *gorm.DB, agentID int64, version int) sto
 	return row
 }
 
+func TestAgentVersionToolPolicyMatrix(t *testing.T) {
+	svc, project, model := newAgentServiceFixture(t)
+	actor := agentAdminIdentity()
+	for _, tc := range []struct {
+		name  string
+		pol   map[string]ToolPolicy
+		valid bool
+	}{
+		{name: "read-only ask", pol: map[string]ToolPolicy{"read_prd": PolicyAsk}, valid: false},
+		{name: "search ask", pol: map[string]ToolPolicy{"search_knowledge": PolicyAsk}, valid: false},
+		{name: "write allow", pol: map[string]ToolPolicy{"create_case": PolicyAllow}, valid: false},
+		{name: "propose_plan allow", pol: map[string]ToolPolicy{"propose_plan": PolicyAllow}, valid: false},
+		{name: "read-only deny", pol: map[string]ToolPolicy{"read_prd": PolicyDeny}, valid: true},
+		{name: "write deny", pol: map[string]ToolPolicy{"propose_plan": PolicyDeny, "create_case": PolicyDeny}, valid: true},
+		{name: "partial valid", pol: map[string]ToolPolicy{"list_cases": PolicyAllow}, valid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := validAgentVersionInput(model.ID)
+			in.ToolPolicies = tc.pol
+			_, err := svc.CreateAgent(actor, AgentInput{ProjectID: project.ID, Name: "策略矩阵 " + tc.name, Version: in})
+			if tc.valid && err != nil {
+				t.Fatalf("合法策略被拒绝: %v", err)
+			}
+			if !tc.valid && !errors.Is(err, ErrInvalidArgument) {
+				t.Fatalf("非法策略错误=%v, want ErrInvalidArgument", err)
+			}
+		})
+	}
+}
+
 func TestAgentCreateWritesVersionOneAtomically(t *testing.T) {
 	svc, agent := newAgentServiceWithV1(t)
 	if agent.LatestVersion != 1 || agent.Kind != "case_designer" || agent.CreatedBy != 1 {
@@ -85,8 +115,8 @@ func TestAgentCreateWritesVersionOneAtomically(t *testing.T) {
 	if v1.SystemPrompt != "v1" || v1.ApprovalTimeoutSeconds != 900 {
 		t.Fatalf("v1 默认值异常: %+v", v1)
 	}
-	if v1.ToolPolicies != `{"create_case":"ask","list_cases":"allow"}` {
-		t.Fatalf("tool policy 未按 key 规范化: %s", v1.ToolPolicies)
+	if v1.ToolPolicies != `{"create_case":"ask","figma_context":"allow","get_case":"allow","list_cases":"allow","list_modules":"allow","propose_plan":"ask","read_prd":"allow","search_knowledge":"allow"}` {
+		t.Fatalf("tool policy 未按 key 规范化并补齐八项默认值: %s", v1.ToolPolicies)
 	}
 	var model store.AIModel
 	if err := svc.db.First(&model, v1.ModelID).Error; err != nil {

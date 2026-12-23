@@ -35,6 +35,7 @@ type assistantEventPayload struct {
 type toolEventPayload struct {
 	ToolCallID string                  `json:"tool_call_id"`
 	ToolName   string                  `json:"tool_name"`
+	ActionID   int64                   `json:"action_id,omitempty"`
 	Result     modelgateway.ToolResult `json:"result"`
 }
 
@@ -84,6 +85,9 @@ func (s *loopState) execute(ctx context.Context) error {
 		var calls []modelgateway.ToolCall
 		var usage modelgateway.Usage
 		err = s.runtime.Gateway.Stream(ctx, request, func(event modelgateway.StreamEvent) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			switch event.Type {
 			case modelgateway.StreamTextDelta:
 				text.WriteString(event.Text)
@@ -232,6 +236,13 @@ func (s *loopState) reconcileLatestToolCalls(ctx context.Context) (bool, error) 
 				return false, err
 			}
 		case "executed":
+			exists, err := caseDesignerEventExists(s.runner.db, s.run.ID, action.ID, "tool.completed")
+			if err != nil {
+				return false, err
+			}
+			if exists {
+				continue
+			}
 			result, err := s.rebuildExecutedResult(*action, providerCallID)
 			if err != nil {
 				return false, err
@@ -562,6 +573,17 @@ func (s *loopState) processToolCalls(ctx context.Context, calls []modelgateway.T
 		if err := s.validateActive(ctx); err != nil {
 			return false, err
 		}
+		if call.Name == "propose_plan" || call.Name == "create_case" {
+			scoped, err := scopeCreateCall(call, s.session.ProjectID)
+			if err != nil {
+				result := modelgateway.ToolResult{ToolCallID: call.ID, IsError: true, Content: errorMessage(err)}
+				if eventErr := s.appendToolEvent("tool.failed", call, result); eventErr != nil {
+					return false, eventErr
+				}
+				continue
+			}
+			call = scoped
+		}
 		policy := s.policy(call.Name)
 		if policy == service.PolicyDeny {
 			result := modelgateway.ToolResult{
@@ -575,15 +597,6 @@ func (s *loopState) processToolCalls(ctx context.Context, calls []modelgateway.T
 		}
 		if policy == service.PolicyAsk && !s.run.DryRun {
 			if call.Name == "create_case" {
-				scoped, err := scopeCreateCall(call, s.session.ProjectID)
-				if err != nil {
-					result := modelgateway.ToolResult{ToolCallID: call.ID, IsError: true, Content: errorMessage(err)}
-					if eventErr := s.appendToolEvent("tool.failed", call, result); eventErr != nil {
-						return false, eventErr
-					}
-					continue
-				}
-				call = scoped
 				if err := s.runner.cases.AssertPlanApproved(ctx, s.session.ID); err != nil {
 					result := modelgateway.ToolResult{
 						ToolCallID: call.ID, IsError: true,
@@ -648,7 +661,17 @@ func (s *loopState) requestApproval(ctx context.Context, call modelgateway.ToolC
 		return nil, err
 	}
 	if input.RevisionOfActionID != nil {
-		return s.runner.actions.Revise(s.actor, *input.RevisionOfActionID, *s.run, call)
+		var oldAction store.PendingAction
+		if err := s.runner.db.WithContext(ctx).First(&oldAction, *input.RevisionOfActionID).Error; err == nil {
+			var snapshot service.ApprovalSnapshot
+			_ = json.Unmarshal([]byte(oldAction.RequestSnapshotJSON), &snapshot)
+			var createdCount int64
+			countErr := s.runner.db.WithContext(ctx).Model(&store.PendingAction{}).
+				Where("run_id = ? AND tool_call_id = ?", s.run.ID, oldAction.ToolCallID).Count(&createdCount).Error
+			if countErr == nil && createdCount == 0 && call.Name == oldAction.ToolName && snapshot.RequesterPrincipal == s.principal {
+				return s.runner.actions.Revise(s.actor, *input.RevisionOfActionID, *s.run, call)
+			}
+		}
 	}
 	snapshot := service.ApprovalSnapshot{
 		AgentVersionID: s.version.ID, ModelSnapshot: s.version.ModelSnapshot,
@@ -745,6 +768,25 @@ func (r *Runner) resumeApproved(ctx context.Context, run *store.AgentRun, actor 
 	return false, nil
 }
 
+func caseDesignerEventExists(tx *gorm.DB, runID, actionID int64, eventType string) (bool, error) {
+	var events []store.AgentEvent
+	if err := tx.Select("payload_json").Where("run_id = ? AND type = ?", runID, eventType).Find(&events).Error; err != nil {
+		return false, err
+	}
+	for _, event := range events {
+		var payload struct {
+			ActionID int64 `json:"action_id"`
+		}
+		if err := json.Unmarshal([]byte(event.PayloadJSON), &payload); err != nil {
+			return false, err
+		}
+		if payload.ActionID == actionID {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (r *Runner) appendResumedResult(run *store.AgentRun, action store.PendingAction, result modelgateway.ToolResult, planApproved bool) error {
 	var committed []*store.AgentEvent
 	err := r.db.Transaction(func(tx *gorm.DB) error {
@@ -754,6 +796,13 @@ func (r *Runner) appendResumedResult(run *store.AgentRun, action store.PendingAc
 		}
 		runID := run.ID
 		if planApproved {
+			exists, err := caseDesignerEventExists(tx, run.ID, action.ID, "plan.approved")
+			if err != nil {
+				return err
+			}
+			if exists {
+				return nil
+			}
 			event, err := r.events.Append(tx, service.AppendEventInput{
 				SessionID: run.SessionID, RunID: &runID, Type: "plan.approved",
 				Payload: map[string]any{"action_id": action.ID, "tool_call_id": result.ToolCallID},
@@ -762,6 +811,13 @@ func (r *Runner) appendResumedResult(run *store.AgentRun, action store.PendingAc
 				return err
 			}
 			committed = append(committed, event)
+		}
+		exists, err := caseDesignerEventExists(tx, run.ID, action.ID, "tool.completed")
+		if err != nil {
+			return err
+		}
+		if exists {
+			return nil
 		}
 		event, err := r.events.Append(tx, service.AppendEventInput{
 			SessionID: run.SessionID, RunID: &runID, Type: "tool.completed",

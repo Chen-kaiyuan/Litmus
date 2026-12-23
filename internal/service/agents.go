@@ -78,12 +78,28 @@ func normalizeAgentVersionInput(in AgentVersionInput) (AgentVersionInput, error)
 	} else if in.ApprovalTimeoutSeconds < 60 || in.ApprovalTimeoutSeconds > 86400 {
 		return in, fmt.Errorf("%w: approval_timeout_seconds 必须在 60–86400 之间", ErrInvalidArgument)
 	}
+	policies := map[string]ToolPolicy{
+		"read_prd": PolicyAllow, "figma_context": PolicyAllow, "search_knowledge": PolicyAllow,
+		"list_modules": PolicyAllow, "list_cases": PolicyAllow, "get_case": PolicyAllow,
+		"propose_plan": PolicyAsk, "create_case": PolicyAsk,
+	}
+	for name, policy := range in.ToolPolicies {
+		policies[name] = policy
+	}
+	in.ToolPolicies = policies
 	for name, policy := range in.ToolPolicies {
 		if _, ok := agentToolNames[name]; !ok {
 			return in, fmt.Errorf("%w: 工具名 %q 非法", ErrInvalidArgument, name)
 		}
-		switch policy {
-		case PolicyAllow, PolicyAsk, PolicyDeny:
+		switch name {
+		case "read_prd", "figma_context", "search_knowledge", "list_modules", "list_cases", "get_case":
+			if policy != PolicyAllow && policy != PolicyDeny {
+				return in, fmt.Errorf("%w: 只读工具 %q 只允许 allow 或 deny", ErrInvalidArgument, name)
+			}
+		case "propose_plan", "create_case":
+			if policy != PolicyAsk && policy != PolicyDeny {
+				return in, fmt.Errorf("%w: 写工具 %q 只允许 ask 或 deny，必须经过人工审批", ErrInvalidArgument, name)
+			}
 		default:
 			return in, fmt.Errorf("%w: 工具 %q 的策略非法", ErrInvalidArgument, name)
 		}
