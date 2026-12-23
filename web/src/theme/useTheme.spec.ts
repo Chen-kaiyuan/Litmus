@@ -44,12 +44,22 @@ describe('useTheme', () => {
   })
 
   it('keeps V1 white surfaces readable while Case Designer opts into dark tokens', () => {
+    const root = styles.match(/:root\s*\{([^}]*)\}/s)?.[1] ?? ''
     const body = styles.match(/body\s*\{([^}]*)\}/s)?.[1] ?? ''
+    const link = styles.match(/(?<![.\w-])a\s*\{([^}]*)\}/s)?.[1] ?? ''
     const caseDesigner = styles.match(/\.case-designer\s*\{([^}]*)\}/s)?.[1] ?? ''
+    const caseDesignerLink = styles.match(/\.case-designer a\s*\{([^}]*)\}/s)?.[1] ?? ''
 
     expect(body).toContain('background: var(--litmus-v1-bg)')
     expect(body).toContain('color: var(--litmus-v1-text)')
-    expect(styles).toContain('--el-text-color-primary: var(--litmus-v1-text)')
+    expect(root).toContain('--el-text-color-primary: var(--litmus-v1-text)')
+    for (const color of ['primary', 'success', 'warning', 'danger', 'error']) {
+      const v1Color = color === 'error' ? 'danger' : color
+      expect(root).toContain(`--el-color-${color}: var(--litmus-v1-${v1Color})`)
+      expect(caseDesigner).toContain(`--el-color-${color}: var(--litmus-${v1Color})`)
+    }
+    expect(link).toContain('color: var(--litmus-v1-primary)')
+    expect(caseDesignerLink).toContain('color: var(--litmus-primary)')
     expect(caseDesigner).toContain('background: var(--litmus-bg)')
     expect(caseDesigner).toContain('color: var(--litmus-text)')
     expect(caseDesigner).toContain('--el-text-color-primary: var(--litmus-text)')

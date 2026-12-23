@@ -1,9 +1,9 @@
 :root {
-  --el-color-primary: var(--litmus-primary);
-  --el-color-success: var(--litmus-success);
-  --el-color-warning: var(--litmus-warning);
-  --el-color-danger: var(--litmus-danger);
-  --el-color-error: var(--litmus-danger);
+  --el-color-primary: var(--litmus-v1-primary);
+  --el-color-success: var(--litmus-v1-success);
+  --el-color-warning: var(--litmus-v1-warning);
+  --el-color-danger: var(--litmus-v1-danger);
+  --el-color-error: var(--litmus-v1-danger);
   --el-bg-color: var(--litmus-v1-surface);
   --el-bg-color-page: var(--litmus-v1-bg);
   --el-text-color-primary: var(--litmus-v1-text);
@@ -28,6 +28,11 @@ body {
 }
 
 .case-designer {
+  --el-color-primary: var(--litmus-primary);
+  --el-color-success: var(--litmus-success);
+  --el-color-warning: var(--litmus-warning);
+  --el-color-danger: var(--litmus-danger);
+  --el-color-error: var(--litmus-danger);
   --el-bg-color: var(--litmus-surface);
   --el-bg-color-page: var(--litmus-bg);
   --el-text-color-primary: var(--litmus-text);
@@ -40,6 +45,10 @@ body {
 }
 
 a {
-  color: var(--litmus-primary);
+  color: var(--litmus-v1-primary);
   text-decoration: none;
+}
+
+.case-designer a {
+  color: var(--litmus-primary);
 }
