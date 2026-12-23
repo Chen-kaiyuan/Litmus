@@ -1,3 +1,6 @@
+import { existsSync } from 'node:fs'
+import { resolve } from 'node:path'
+
 import { createApp, defineComponent, h, nextTick, type App, type VNode } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -255,6 +258,13 @@ async function select(root: ParentNode, label: string, value: string): Promise<v
 }
 
 describe('Agent 列表与不可变版本', () => {
+  it('聚焦组件仅位于 components/case-designer', () => {
+    for (const name of ['AgentEditor.vue', 'VersionPinPanel.vue', 'SessionCreateDialog.vue']) {
+      expect(existsSync(resolve(process.cwd(), 'src/components/case-designer', name))).toBe(true)
+      expect(existsSync(resolve(process.cwd(), 'src/views/case-designer', name))).toBe(false)
+    }
+  })
+
   beforeEach(() => {
     vi.clearAllMocks()
     vi.mocked(listAgents).mockResolvedValue([])
@@ -312,9 +322,11 @@ describe('Agent 列表与不可变版本', () => {
     expect(container.querySelector('.agent-list')?.textContent).toContain('v1')
   })
 
-  it('从当前版本复制草稿并发布新版本，不重写旧版本', async () => {
+  it('从当前版本复制草稿并发布新版本，保留工具策略且不重写旧版本', async () => {
     const current = agent()
-    const pinnedV1 = version(1)
+    const pinnedV1 = version(1, {
+      tool_policies: { read_prd: 'deny', search_knowledge: 'allow', create_case: 'ask' },
+    })
     vi.mocked(listAgents).mockResolvedValue([current])
     vi.mocked(listAgentVersions).mockResolvedValue([pinnedV1])
     const container = await mountView()
@@ -331,6 +343,7 @@ describe('Agent 列表与不可变版本', () => {
     expect(publishAgentVersion).toHaveBeenCalledWith('agent-1', {
       model_id: 'model-1',
       system_prompt: 'v2 draft prompt',
+      tool_policies: { read_prd: 'deny', search_knowledge: 'allow', create_case: 'ask' },
       max_steps: 20,
       max_input_tokens: 4000,
       max_output_tokens: 2000,

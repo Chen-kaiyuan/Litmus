@@ -1,4 +1,4 @@
-import { createApp, defineComponent, h, nextTick, type App, type VNode } from 'vue'
+import { createApp, defineComponent, h, nextTick, reactive, type App, type VNode } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -9,10 +9,11 @@ import {
   listAgentVersions,
 } from '@/api/caseDesigner'
 import type { Agent, AgentSession, AgentSessionListItem, AgentVersion } from '@/api/caseDesigner'
-import { listEnvs } from '@/api/litmus'
-import type { EnvInfo, ProjectInfo } from '@/api/types'
+import { getEnv, listEnvs } from '@/api/litmus'
+import type { EnvDetail, EnvInfo, ProjectInfo } from '@/api/types'
 import { useProjectsStore } from '@/stores/projects'
 
+import SessionCreateDialog from '@/components/case-designer/SessionCreateDialog.vue'
 import SessionListView from './SessionListView.vue'
 
 vi.mock('@/api/caseDesigner', () => ({
@@ -24,6 +25,7 @@ vi.mock('@/api/caseDesigner', () => ({
 
 vi.mock('@/api/litmus', () => ({
   listEnvs: vi.fn(),
+  getEnv: vi.fn(),
   listProjects: vi.fn(),
   getProject: vi.fn(),
   createProject: vi.fn(),
@@ -224,14 +226,17 @@ function session(overrides: Partial<AgentSession> = {}): AgentSession {
 function legacyGeneration(): AgentSessionListItem {
   return {
     id: 'legacy-generation-7',
-    source: 'legacy',
-    legacy_session_id: '7',
+    source: 'generation',
+    legacy_id: '7',
     project_id: 'p1',
-    name: '旧生成',
     status: 'completed',
+    active_run_id: null,
+    last_run_id: null,
+    last_seq: 0,
+    created_by: 'user-1',
     created_at: '2026-12-24T00:00:00Z',
     updated_at: '2026-12-24T00:00:00Z',
-  } as unknown as AgentSessionListItem
+  }
 }
 
 function legacyCodeAnalysis(): AgentSessionListItem {
@@ -266,7 +271,7 @@ function project(enabled: boolean): ProjectInfo & { case_designer_enabled: boole
   }
 }
 
-function env(): EnvInfo {
+function env(overrides: Partial<EnvDetail> = {}): EnvDetail {
   return {
     id: 'env-1',
     name: ' staging ',
@@ -277,6 +282,9 @@ function env(): EnvInfo {
     updated_at: '2026-12-24T00:00:00Z',
     project_count: 1,
     var_count: 2,
+    vars: [],
+    projects: [{ project_id: 'p1', project_name: '项目一', created_at: '2026-12-24T00:00:00Z' }],
+    ...overrides,
   }
 }
 
@@ -361,6 +369,7 @@ describe('Agent Session 合并列表与钉版创建', () => {
     vi.mocked(listAgentVersions).mockImplementation(async () => [version(1), version(2)])
     vi.mocked(listAgentSessions).mockResolvedValue({ items: [session()], total: 1 })
     vi.mocked(listEnvs).mockResolvedValue([env()])
+    vi.mocked(getEnv).mockResolvedValue(env())
     vi.mocked(createAgentSession).mockResolvedValue(session({
       id: 'session-new',
       agent_version_id: 'version-2',
@@ -400,7 +409,7 @@ describe('Agent Session 合并列表与钉版创建', () => {
 
     expect(button(container, '新建 Session')).toBeDefined()
     const generationLink = container.querySelector<HTMLAnchorElement>('a[href="/projects/p1/generations/7"]')
-    expect(generationLink?.textContent).toContain('旧生成')
+    expect(generationLink?.textContent).toContain('旧生成 7')
     expect(container.querySelector('a[href="/projects/p1/code/reports/99"]')).not.toBeNull()
     expect(container.querySelectorAll('.session-row--legacy')).toHaveLength(2)
     expect(container.textContent).not.toContain('运行 Legacy')
@@ -505,6 +514,12 @@ describe('Agent Session 合并列表与钉版创建', () => {
 
     await select(dialog, 'Agent', 'agent-vision')
     expect(dialog.textContent).toContain('当前版本 v3')
+    expect(field(dialog, '确认当前版本')).toHaveProperty('checked', false)
+    await clickButton(dialog, '创建 Session')
+    expect(dialog.querySelector('[role="alert"]')?.textContent).toContain('确认当前版本')
+    expect(createAgentSession).not.toHaveBeenCalled()
+
+    await check(dialog, '确认当前版本')
     await clickButton(dialog, '创建 Session')
     expect(createAgentSession).toHaveBeenCalledWith('p1', expect.objectContaining({
       agent_id: 'agent-vision',
@@ -514,12 +529,78 @@ describe('Agent Session 合并列表与钉版创建', () => {
     }))
   })
 
+  it('同一 Agent 的当前版本变化后必须重新确认', async () => {
+    const onSubmit = vi.fn()
+    const props = reactive({
+      modelValue: true,
+      agents: [agent()],
+      envs: [env()],
+      versionsByAgent: { 'agent-1': [version(2)] },
+      submitting: false,
+      error: '',
+      onSubmit,
+    })
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const app = createApp(defineComponent({
+      setup: () => () => h(SessionCreateDialog, props),
+    }))
+    for (const [name, component] of Object.entries(stubs)) app.component(name, component)
+    app.mount(container)
+    mounted.push({ app, container })
+    await flush()
+
+    await select(container, 'Agent', 'agent-1')
+    await check(container, '确认当前版本')
+    expect(field(container, '确认当前版本')).toHaveProperty('checked', true)
+
+    props.agents = [agent({ latest_version_id: 'version-3', latest_version: 3 })]
+    props.versionsByAgent = { 'agent-1': [version(2), version(3)] }
+    await flush()
+    expect(container.textContent).toContain('当前版本 v3')
+    expect(field(container, '确认当前版本')).toHaveProperty('checked', false)
+    await clickButton(container, '创建 Session')
+    expect(onSubmit).not.toHaveBeenCalled()
+
+    await check(container, '确认当前版本')
+    await clickButton(container, '创建 Session')
+    expect(onSubmit).toHaveBeenCalledTimes(1)
+  })
+
+  it('环境下拉仅显示关联当前项目的可用环境', async () => {
+    const candidates = [
+      env({ id: 'env-linked', name: '已关联环境' }),
+      env({ id: 'env-unlinked', name: '未关联环境', projects: [], project_count: 0 }),
+      env({
+        id: 'env-other',
+        name: '其他项目环境',
+        projects: [{ project_id: 'p2', project_name: '项目二', created_at: '2026-12-24T00:00:00Z' }],
+      }),
+      env({ id: 'env-disabled', name: '已停用环境', status: 'disabled' }),
+    ]
+    vi.mocked(listEnvs).mockResolvedValue(candidates)
+    vi.mocked(getEnv).mockImplementation(async (envId) => {
+      const detail = candidates.find((candidate) => candidate.id === envId)
+      if (!detail) throw new Error(`未知环境 ${envId}`)
+      return detail
+    })
+    const container = await mountView()
+    await clickButton(container, '新建 Session')
+    const dialog = container.querySelector('[role="dialog"][aria-label="新建 Session"]')!
+
+    const values = Array.from(field(dialog, '环境').querySelectorAll('option')).map((option) => option.value)
+    expect(values).toEqual(['', 'env-linked'])
+    expect(dialog.textContent).not.toContain('未关联环境')
+    expect(dialog.textContent).not.toContain('其他项目环境')
+    expect(dialog.textContent).not.toContain('已停用环境')
+  })
+
   it('项目开关关闭时不显示新建按钮，但 Legacy 历史入口仍只读可用', async () => {
     vi.mocked(listAgentSessions).mockResolvedValue({ items: [legacyGeneration()], total: 1 })
     const container = await mountView(false)
 
     expect(Array.from(container.querySelectorAll('button')).some((item) => item.textContent === '新建 Session')).toBe(false)
-    expect(container.querySelector<HTMLAnchorElement>('a[href="/projects/p1/generations/7"]')?.textContent).toContain('旧生成')
+    expect(container.querySelector<HTMLAnchorElement>('a[href="/projects/p1/generations/7"]')?.textContent).toContain('旧生成 7')
     expect(createAgentSession).not.toHaveBeenCalled()
   })
 })

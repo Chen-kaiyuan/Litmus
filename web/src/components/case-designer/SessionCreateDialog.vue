@@ -8,7 +8,7 @@ import type {
 } from '@/api/caseDesigner'
 import type { EnvInfo } from '@/api/types'
 
-import VersionPinPanel from './VersionPinPanel.vue'
+import VersionPinPanel from '@/components/case-designer/VersionPinPanel.vue'
 
 const props = withDefaults(defineProps<{
   modelValue: boolean
@@ -34,10 +34,10 @@ const form = reactive({
   prd_ref: '',
   prd_content: '',
   design_ref: '',
-  confirmed: false,
 })
 const localError = ref('')
 const clientRequestId = ref('')
+const confirmedVersionKey = ref('')
 
 const selectedAgent = computed(() => props.agents.find((agent) => agent.id === form.agent_id) ?? null)
 const currentVersion = computed(() => {
@@ -49,6 +49,16 @@ const currentVersion = computed(() => {
     ?? null
 })
 const visibleError = computed(() => localError.value || props.error)
+const currentVersionKey = computed(() => selectedAgent.value && currentVersion.value
+  ? `${selectedAgent.value.id}:${currentVersion.value.id}`
+  : '',
+)
+const confirmed = computed({
+  get: () => confirmedVersionKey.value !== '' && confirmedVersionKey.value === currentVersionKey.value,
+  set: (value: boolean) => {
+    confirmedVersionKey.value = value ? currentVersionKey.value : ''
+  },
+})
 
 watch(() => props.modelValue, (open) => {
   if (!open) return
@@ -58,7 +68,7 @@ watch(() => props.modelValue, (open) => {
   form.prd_ref = ''
   form.prd_content = ''
   form.design_ref = ''
-  form.confirmed = false
+  confirmedVersionKey.value = ''
   localError.value = ''
   clientRequestId.value = newClientRequestId()
 }, { immediate: true })
@@ -79,7 +89,7 @@ function submit(): void {
     localError.value = '请选择具有当前版本的 Agent'
     return
   }
-  if (!form.confirmed) {
+  if (!confirmed.value) {
     localError.value = '请确认当前版本后再创建 Session'
     return
   }
@@ -178,7 +188,7 @@ function submit(): void {
         />
       </el-form-item>
       <el-form-item label="确认当前版本" required>
-        <el-checkbox v-model="form.confirmed" :disabled="submitting">
+        <el-checkbox v-model="confirmed" :disabled="submitting">
           确认使用当前钉版模型与环境创建
         </el-checkbox>
       </el-form-item>

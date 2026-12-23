@@ -14,8 +14,8 @@ import { errorMessage } from '@/api/http'
 import type { AIModelOption, ProjectInfo } from '@/api/types'
 import { useProjectsStore } from '@/stores/projects'
 
-import AgentEditor from './AgentEditor.vue'
-import VersionPinPanel from './VersionPinPanel.vue'
+import AgentEditor from '@/components/case-designer/AgentEditor.vue'
+import VersionPinPanel from '@/components/case-designer/VersionPinPanel.vue'
 
 interface AgentDraft {
   name: string
@@ -90,6 +90,7 @@ function versionInput(version: AgentVersion): AgentVersionInput {
   return {
     model_id: version.model_id,
     system_prompt: version.system_prompt,
+    tool_policies: version.tool_policies,
     max_steps: version.max_steps,
     max_input_tokens: version.max_input_tokens,
     max_output_tokens: version.max_output_tokens,

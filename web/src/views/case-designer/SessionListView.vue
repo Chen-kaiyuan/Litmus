@@ -16,12 +16,13 @@ import type {
   CreateAgentSessionRequest,
 } from '@/api/caseDesigner'
 import { errorMessage } from '@/api/http'
-import type { ProjectInfo } from '@/api/types'
+import { getEnv } from '@/api/litmus'
+import type { EnvInfo, ProjectInfo } from '@/api/types'
 import { useEnvsStore } from '@/stores/envs'
 import { useProjectsStore } from '@/stores/projects'
 
-import SessionCreateDialog from './SessionCreateDialog.vue'
-import VersionPinPanel from './VersionPinPanel.vue'
+import SessionCreateDialog from '@/components/case-designer/SessionCreateDialog.vue'
+import VersionPinPanel from '@/components/case-designer/VersionPinPanel.vue'
 
 type ProjectWithCaseDesigner = ProjectInfo & { case_designer_enabled?: boolean }
 
@@ -50,6 +51,7 @@ const items = ref<AgentSessionListItem[]>([])
 const total = ref(0)
 const agents = ref<Agent[]>([])
 const versionsByAgent = ref<Record<string, AgentVersion[]>>({})
+const availableEnvs = ref<EnvInfo[]>([])
 const loading = ref(false)
 const error = ref('')
 const createVisible = ref(false)
@@ -65,6 +67,7 @@ async function boot(): Promise<void> {
   items.value = []
   agents.value = []
   versionsByAgent.value = {}
+  availableEnvs.value = []
   try {
     const [sessionResponse, agentList] = await Promise.all([
       listAgentSessions(projectId.value, { include_legacy: true, limit: 100 }),
@@ -74,6 +77,10 @@ async function boot(): Promise<void> {
     items.value = sessionResponse.items
     total.value = sessionResponse.total
     agents.value = agentList
+    const envDetails = await Promise.all(envsStore.envs.map((env) => getEnv(env.id)))
+    availableEnvs.value = envDetails.filter((env) =>
+      env.status === 'enabled' && env.projects.some((project) => project.project_id === projectId.value),
+    )
     await Promise.all(agentList.map(async (agent) => {
       const versions = await listAgentVersions(agent.id)
       versionsByAgent.value = { ...versionsByAgent.value, [agent.id]: versions }
@@ -227,7 +234,7 @@ async function submitCreate(request: CreateAgentSessionRequest): Promise<void> {
     <SessionCreateDialog
       v-model="createVisible"
       :agents="agents"
-      :envs="envsStore.envs"
+      :envs="availableEnvs"
       :versions-by-agent="versionsByAgent"
       :submitting="creating"
       :error="createError"

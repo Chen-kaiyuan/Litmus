@@ -84,6 +84,7 @@ function submit(): void {
     version: {
       model_id: current.version.model_id,
       system_prompt: current.version.system_prompt.trim(),
+      tool_policies: current.version.tool_policies,
       max_steps: Number(current.version.max_steps),
       max_input_tokens: Number(current.version.max_input_tokens),
       max_output_tokens: Number(current.version.max_output_tokens),
