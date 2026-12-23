@@ -1,0 +1,51 @@
+:root {
+  color-scheme: light;
+  --litmus-bg: #f5f6f8;
+  --litmus-surface: #ffffff;
+  --litmus-text: #1f2329;
+  --litmus-text-secondary: #646a73;
+  --litmus-border: #dee0e3;
+  --litmus-primary: #3370ff;
+  --litmus-success: #34a853;
+  --litmus-warning: #ff7d00;
+  --litmus-danger: #f54a45;
+
+  --litmus-v1-bg: #f5f6f8;
+  --litmus-v1-surface: #ffffff;
+  --litmus-v1-text: #1f2329;
+  --litmus-v1-text-secondary: #646a73;
+  --litmus-v1-border: #dee0e3;
+  --litmus-v1-primary: #3370ff;
+  --litmus-v1-success: #34a853;
+  --litmus-v1-warning: #ff7d00;
+  --litmus-v1-danger: #f54a45;
+
+  --litmus-spacing-xs: 4px;
+  --litmus-spacing-sm: 8px;
+  --litmus-spacing-md: 12px;
+  --litmus-spacing-lg: 16px;
+  --litmus-spacing-xl: 24px;
+  --litmus-spacing-2xl: 32px;
+
+  --litmus-radius-sm: 4px;
+  --litmus-radius-md: 6px;
+  --litmus-radius-lg: 10px;
+
+  --litmus-shadow-sm: 0 1px 3px rgb(31 35 41 / 8%);
+  --litmus-shadow-md: 0 6px 20px rgb(31 35 41 / 12%);
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+  --litmus-bg: #17191d;
+  --litmus-surface: #23262b;
+  --litmus-text: #f0f1f2;
+  --litmus-text-secondary: #a6abb3;
+  --litmus-border: #41454d;
+  --litmus-primary: #7ba7ff;
+  --litmus-success: #62c994;
+  --litmus-warning: #f7ba1e;
+  --litmus-danger: #f76965;
+  --litmus-shadow-sm: 0 1px 3px rgb(0 0 0 / 24%);
+  --litmus-shadow-md: 0 6px 20px rgb(0 0 0 / 36%);
+}
