@@ -24,7 +24,7 @@ import {
 import { ApiError } from '@/api/http'
 import { useAuthStore } from '@/stores/auth'
 import { useProjectsStore } from '@/stores/projects'
-import { caseDesignerSections, resolveRouteModule, switchTargetSection, type Module } from '@/utils/nav'
+import { caseDesignerEnabledForProject, caseDesignerSections, resolveRouteModule, switchTargetSection, type Module } from '@/utils/nav'
 
 // 全局布局（双层侧栏导航，MeterSphere v2 式）：56px 图标 rail（工作台/测试管理/项目管理/
 // 知识库/AI 分析 + 底部系统设置(admin)/个人设置）+ 200px 二级菜单栏。测试管理/知识库/AI 分析
@@ -41,7 +41,7 @@ const showChrome = computed(() => route.name !== 'login')
 const projectId = computed(() => (typeof route.params.projectId === 'string' ? route.params.projectId : ''))
 const inProject = computed(() => projectId.value !== '')
 const caseDesignerEnabled = computed(() =>
-  (projects.current as { case_designer_enabled?: boolean } | null)?.case_designer_enabled === true,
+  caseDesignerEnabledForProject(projects.current, projectId.value),
 )
 
 /** 当前路由归属的一级模块（knowledge 深链优先判定，其余 projectId 路由归测试管理） */
@@ -264,7 +264,8 @@ const KEEPABLE_SECTIONS = new Set(['cases', 'plans', 'defects', 'knowledge', 'da
 /** 切换/选中项目：knowledge 模块锚定固定落知识库页；其余可保持 section 保持，否则回落到用例库 */
 function onSwitchProject(newId: string): void {
   if (!newId || newId === projectId.value) return
-  const keepable = new Set([...KEEPABLE_SECTIONS, ...caseDesignerSections(caseDesignerEnabled.value)])
+  const nextCaseDesignerEnabled = caseDesignerEnabledForProject(projects.current, newId)
+  const keepable = new Set([...KEEPABLE_SECTIONS, ...caseDesignerSections(nextCaseDesignerEnabled)])
   const target = switchTargetSection(selectedModule.value, routeSection(), keepable)
   void router.push(`/projects/${newId}/${target}`)
 }

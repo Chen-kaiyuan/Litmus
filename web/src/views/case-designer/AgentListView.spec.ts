@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 
-import { createApp, defineComponent, h, nextTick, type App, type VNode } from 'vue'
+import { createApp, defineComponent, h, nextTick, reactive, type App, type VNode } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -30,8 +30,10 @@ vi.mock('@/api/http', () => ({
   errorMessage: (err: unknown) => err instanceof Error ? err.message : '请求失败',
 }))
 
+const route = reactive({ params: { projectId: 'p1' }, path: '/projects/p1/agents' })
+
 vi.mock('vue-router', () => ({
-  useRoute: () => ({ params: { projectId: 'p1' }, path: '/projects/p1/agents' }),
+  useRoute: () => route,
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
 }))
 
@@ -182,10 +184,10 @@ function version(number: number, overrides: Partial<AgentVersion> = {}): AgentVe
   }
 }
 
-function project(enabled: boolean): ProjectInfo & { case_designer_enabled: boolean } {
+function project(enabled: boolean, id = 'p1'): ProjectInfo & { case_designer_enabled: boolean } {
   return {
-    id: 'p1',
-    name: '项目一',
+    id,
+    name: id === 'p1' ? '项目一' : '项目二',
     code: 'P1',
     description: '',
     impact_ends: [],
@@ -205,7 +207,15 @@ async function flush(): Promise<void> {
   }
 }
 
-async function mountView(enabled = true): Promise<HTMLElement> {
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((res) => {
+    resolve = res
+  })
+  return { promise, resolve }
+}
+
+async function mountView(enabled = true, flushAfter = true): Promise<HTMLElement> {
   const pinia = createPinia()
   setActivePinia(pinia)
   const projects = useProjectsStore()
@@ -219,7 +229,7 @@ async function mountView(enabled = true): Promise<HTMLElement> {
   app.directive('loading', {})
   app.mount(container)
   mounted.push({ app, container })
-  await flush()
+  if (flushAfter) await flush()
   return container
 }
 
@@ -267,6 +277,8 @@ describe('Agent 列表与不可变版本', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
+    route.params.projectId = 'p1'
+    route.path = '/projects/p1/agents'
     vi.mocked(listAgents).mockResolvedValue([])
     vi.mocked(listAgentVersions).mockResolvedValue([version(1)])
     vi.mocked(getGenerationOptions).mockResolvedValue({
@@ -352,6 +364,95 @@ describe('Agent 列表与不可变版本', () => {
     expect(listAgentVersions).toHaveBeenCalledWith('agent-1')
     expect(container.querySelector('.agent-row')?.textContent).toContain('v2')
     expect(pinnedV1.system_prompt).toBe('v1 prompt')
+  })
+
+  it('A 慢 B 快时旧项目列表与版本响应不得覆盖新项目', async () => {
+    const slowA = deferred<Agent[]>()
+    const agentA = agent({ id: 'agent-a', project_id: 'p1', name: '项目 A Agent' })
+    const agentB = agent({
+      id: 'agent-b',
+      project_id: 'p2',
+      name: '项目 B Agent',
+      latest_version_id: 'version-agent-b',
+    })
+    vi.mocked(listAgents).mockImplementation(async (id) => id === 'p1' ? slowA.promise : [agentB])
+    vi.mocked(listAgentVersions).mockImplementation(async (agentId) => [
+      version(1, { id: `version-${agentId}`, agent_id: agentId }),
+    ])
+    const container = await mountView(true, false)
+
+    useProjectsStore().current = project(true, 'p2')
+    route.params.projectId = 'p2'
+    route.path = '/projects/p2/agents'
+    await flush()
+    expect(container.querySelector('.agent-list')?.textContent).toContain('项目 B Agent')
+    expect(listAgentVersions).toHaveBeenCalledWith('agent-b')
+
+    slowA.resolve([agentA])
+    await flush()
+    expect(container.querySelector('.agent-list')?.textContent).toContain('项目 B Agent')
+    expect(container.querySelector('.agent-list')?.textContent).not.toContain('项目 A Agent')
+    expect(container.textContent).not.toContain('version-agent-a')
+    expect(listAgentVersions).not.toHaveBeenCalledWith('agent-a')
+  })
+
+  it('仅在 current 与路由项目匹配时采用 Case Designer 开关', async () => {
+    const container = await mountView(false)
+    const hasCreateButton = () => Array.from(container.querySelectorAll('button')).some((item) =>
+      item.textContent === '新建 Agent',
+    )
+    expect(hasCreateButton()).toBe(false)
+
+    useProjectsStore().current = project(true, 'p2')
+    await flush()
+    expect(hasCreateButton()).toBe(false)
+
+    route.params.projectId = 'p2'
+    route.path = '/projects/p2/agents'
+    await flush()
+    expect(hasCreateButton()).toBe(true)
+  })
+
+  it('创建 API 失败时在当前弹窗内显示服务端错误', async () => {
+    const container = await mountView()
+    await clickButton(container, '新建 Agent')
+    const dialog = container.querySelector('[role="dialog"][aria-label="新建 Agent"]')!
+    await input(dialog, 'Agent 名称', '支付 Agent')
+    await input(dialog, 'System Prompt', '分析支付需求')
+    vi.mocked(createAgent).mockRejectedValueOnce(new Error('服务端创建失败'))
+
+    await clickButton(dialog, '创建 Agent')
+    expect(dialog.querySelector('[role="alert"]')?.textContent).toContain('服务端创建失败')
+    expect(container.querySelector('[role="dialog"][aria-label="新建 Agent"]')).not.toBeNull()
+  })
+
+  it('发布 API 失败时在当前弹窗内显示服务端错误且保留旧版本', async () => {
+    vi.mocked(listAgents).mockResolvedValue([agent()])
+    const container = await mountView()
+    await clickButton(container.querySelector('.agent-row')!, '发布新版本')
+    const dialog = container.querySelector('[role="dialog"][aria-label="发布新版本"]')!
+    vi.mocked(publishAgentVersion).mockRejectedValueOnce(new Error('服务端发布失败'))
+
+    await clickButton(dialog, '确认发布')
+    expect(dialog.querySelector('[role="alert"]')?.textContent).toContain('服务端发布失败')
+    expect(container.querySelector('[role="dialog"][aria-label="发布新版本"]')).not.toBeNull()
+    expect(container.querySelector('.agent-row')?.textContent).toContain('v1')
+  })
+
+  it('创建成功后的版本刷新失败不伪装成创建失败且关闭弹窗', async () => {
+    const container = await mountView()
+    await clickButton(container, '新建 Agent')
+    const dialog = container.querySelector('[role="dialog"][aria-label="新建 Agent"]')!
+    await input(dialog, 'Agent 名称', '创建成功 Agent')
+    await input(dialog, 'System Prompt', '分析需求')
+    vi.mocked(createAgent).mockResolvedValueOnce(agent({ id: 'agent-new', name: '创建成功 Agent' }))
+    vi.mocked(listAgentVersions).mockRejectedValueOnce(new Error('版本服务暂不可用'))
+
+    await clickButton(dialog, '创建 Agent')
+    expect(container.querySelector('[role="dialog"]')).toBeNull()
+    expect(container.querySelector('.agent-list')?.textContent).toContain('创建成功 Agent')
+    expect(container.querySelector('.agent-page > [role="alert"]')?.textContent).toContain('创建成功')
+    expect(container.querySelector('.agent-page > [role="alert"]')?.textContent).toContain('版本刷新失败')
   })
 
   it('项目开关关闭时保留只读列表但不显示新建与发布按钮', async () => {

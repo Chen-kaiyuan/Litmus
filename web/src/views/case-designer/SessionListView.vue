@@ -17,14 +17,13 @@ import type {
 } from '@/api/caseDesigner'
 import { errorMessage } from '@/api/http'
 import { getEnv } from '@/api/litmus'
-import type { EnvInfo, ProjectInfo } from '@/api/types'
+import type { EnvInfo } from '@/api/types'
 import { useEnvsStore } from '@/stores/envs'
 import { useProjectsStore } from '@/stores/projects'
+import { caseDesignerEnabledForProject } from '@/utils/nav'
 
 import SessionCreateDialog from '@/components/case-designer/SessionCreateDialog.vue'
 import VersionPinPanel from '@/components/case-designer/VersionPinPanel.vue'
-
-type ProjectWithCaseDesigner = ProjectInfo & { case_designer_enabled?: boolean }
 
 interface SessionRow {
   id: string
@@ -43,7 +42,7 @@ const projects = useProjectsStore()
 const envsStore = useEnvsStore()
 const projectId = computed(() => String(route.params.projectId ?? ''))
 const caseDesignerEnabled = computed(() =>
-  (projects.current as ProjectWithCaseDesigner | null)?.case_designer_enabled === true,
+  caseDesignerEnabledForProject(projects.current, projectId.value),
 )
 const canWrite = computed(() => caseDesignerEnabled.value && projects.canWriteCases)
 
@@ -58,37 +57,50 @@ const createVisible = ref(false)
 const creating = ref(false)
 const createError = ref('')
 
+let bootEpoch = 0
+
 watch(projectId, () => void boot(), { immediate: true })
 
 async function boot(): Promise<void> {
-  if (!projectId.value) return
-  loading.value = true
+  const epoch = ++bootEpoch
+  const requestedProjectId = projectId.value
+  loading.value = requestedProjectId !== ''
   error.value = ''
   items.value = []
+  total.value = 0
   agents.value = []
   versionsByAgent.value = {}
   availableEnvs.value = []
+  if (!requestedProjectId) return
+  const isCurrent = () => epoch === bootEpoch && projectId.value === requestedProjectId
+
   try {
     const [sessionResponse, agentList] = await Promise.all([
-      listAgentSessions(projectId.value, { include_legacy: true, limit: 100 }),
-      listAgents(projectId.value),
+      listAgentSessions(requestedProjectId, { include_legacy: true, limit: 100 }),
+      listAgents(requestedProjectId),
       envsStore.fetchEnvs(),
     ])
+    if (!isCurrent()) return
+    const envCandidates = [...envsStore.envs]
+    const envDetails = await Promise.all(envCandidates.map((env) => getEnv(env.id)))
+    if (!isCurrent()) return
+    const versionEntries = await Promise.all(agentList.map(async (agent) => {
+      const versions = await listAgentVersions(agent.id)
+      return [agent.id, versions] as const
+    }))
+    if (!isCurrent()) return
     items.value = sessionResponse.items
     total.value = sessionResponse.total
     agents.value = agentList
-    const envDetails = await Promise.all(envsStore.envs.map((env) => getEnv(env.id)))
     availableEnvs.value = envDetails.filter((env) =>
-      env.status === 'enabled' && env.projects.some((project) => project.project_id === projectId.value),
+      env.status === 'enabled'
+      && env.projects.some((project) => project.project_id === requestedProjectId),
     )
-    await Promise.all(agentList.map(async (agent) => {
-      const versions = await listAgentVersions(agent.id)
-      versionsByAgent.value = { ...versionsByAgent.value, [agent.id]: versions }
-    }))
+    versionsByAgent.value = Object.fromEntries(versionEntries)
   } catch (err) {
-    error.value = errorMessage(err)
+    if (isCurrent()) error.value = errorMessage(err)
   } finally {
-    loading.value = false
+    if (isCurrent()) loading.value = false
   }
 }
 

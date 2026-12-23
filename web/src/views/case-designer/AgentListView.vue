@@ -11,8 +11,9 @@ import {
 } from '@/api/caseDesigner'
 import type { Agent, AgentVersion, AgentVersionInput } from '@/api/caseDesigner'
 import { errorMessage } from '@/api/http'
-import type { AIModelOption, ProjectInfo } from '@/api/types'
+import type { AIModelOption } from '@/api/types'
 import { useProjectsStore } from '@/stores/projects'
+import { caseDesignerEnabledForProject } from '@/utils/nav'
 
 import AgentEditor from '@/components/case-designer/AgentEditor.vue'
 import VersionPinPanel from '@/components/case-designer/VersionPinPanel.vue'
@@ -23,13 +24,11 @@ interface AgentDraft {
   version: AgentVersionInput
 }
 
-type ProjectWithCaseDesigner = ProjectInfo & { case_designer_enabled?: boolean }
-
 const route = useRoute()
 const projects = useProjectsStore()
 const projectId = computed(() => String(route.params.projectId ?? ''))
 const caseDesignerEnabled = computed(() =>
-  (projects.current as ProjectWithCaseDesigner | null)?.case_designer_enabled === true,
+  caseDesignerEnabledForProject(projects.current, projectId.value),
 )
 const canWrite = computed(() => caseDesignerEnabled.value && projects.canWriteCases)
 
@@ -39,32 +38,45 @@ const models = ref<AIModelOption[]>([])
 const loading = ref(false)
 const saving = ref(false)
 const error = ref('')
+const editorError = ref('')
 
 const editorVisible = ref(false)
 const editorMode = ref<'create' | 'publish'>('create')
 const editorInitial = ref<Partial<AgentDraft>>({})
 const activeAgent = ref<Agent | null>(null)
 
+let bootEpoch = 0
+
 watch(projectId, () => void boot(), { immediate: true })
 
 async function boot(): Promise<void> {
-  if (!projectId.value) return
-  loading.value = true
+  const epoch = ++bootEpoch
+  const requestedProjectId = projectId.value
+  loading.value = requestedProjectId !== ''
   error.value = ''
   agents.value = []
   versionsByAgent.value = {}
+  if (!requestedProjectId) return
+  const isCurrent = () => epoch === bootEpoch && projectId.value === requestedProjectId
+
   try {
     const [agentList, options] = await Promise.all([
-      listAgents(projectId.value),
+      listAgents(requestedProjectId),
       getGenerationOptions(),
     ])
+    if (!isCurrent()) return
+    const versionEntries = await Promise.all(agentList.map(async (agent) => {
+      const versions = await listAgentVersions(agent.id)
+      return [agent.id, versions] as const
+    }))
+    if (!isCurrent()) return
     agents.value = agentList
     models.value = options.models
-    await Promise.all(agentList.map((agent) => loadVersions(agent.id)))
+    versionsByAgent.value = Object.fromEntries(versionEntries)
   } catch (err) {
-    error.value = errorMessage(err)
+    if (isCurrent()) error.value = errorMessage(err)
   } finally {
-    loading.value = false
+    if (isCurrent()) loading.value = false
   }
 }
 
@@ -83,6 +95,7 @@ function openCreate(): void {
   editorMode.value = 'create'
   editorInitial.value = {}
   error.value = ''
+  editorError.value = ''
   editorVisible.value = true
 }
 
@@ -101,6 +114,7 @@ function versionInput(version: AgentVersion): AgentVersionInput {
 async function openPublish(agent: Agent): Promise<void> {
   if (!canWrite.value) return
   error.value = ''
+  editorError.value = ''
   try {
     await loadVersions(agent.id)
     const current = versionsByAgent.value[agent.id]?.find((version) =>
@@ -123,19 +137,37 @@ async function submitEditor(draft: AgentDraft): Promise<void> {
   if (saving.value || !canWrite.value || !projectId.value) return
   saving.value = true
   error.value = ''
+  editorError.value = ''
   try {
     if (editorMode.value === 'create') {
-      const created = await createAgent(projectId.value, {
-        name: draft.name,
-        description: draft.description,
-        version: draft.version,
-      })
+      let created: Agent
+      try {
+        created = await createAgent(projectId.value, {
+          name: draft.name,
+          description: draft.description,
+          version: draft.version,
+        })
+      } catch (err) {
+        editorError.value = errorMessage(err)
+        return
+      }
       agents.value = [created, ...agents.value.filter((agent) => agent.id !== created.id)]
-      await loadVersions(created.id)
+      editorVisible.value = false
+      try {
+        await loadVersions(created.id)
+      } catch (err) {
+        error.value = `Agent 创建成功，但版本刷新失败：${errorMessage(err)}`
+      }
     } else {
       const target = activeAgent.value
       if (!target) return
-      const published = await publishAgentVersion(target.id, draft.version)
+      let published: AgentVersion
+      try {
+        published = await publishAgentVersion(target.id, draft.version)
+      } catch (err) {
+        editorError.value = errorMessage(err)
+        return
+      }
       versionsByAgent.value = {
         ...versionsByAgent.value,
         [target.id]: [...(versionsByAgent.value[target.id] ?? []), published],
@@ -149,10 +181,8 @@ async function submitEditor(draft: AgentDraft): Promise<void> {
           }
         : agent,
       )
+      editorVisible.value = false
     }
-    editorVisible.value = false
-  } catch (err) {
-    error.value = errorMessage(err)
   } finally {
     saving.value = false
   }
@@ -211,6 +241,7 @@ async function submitEditor(draft: AgentDraft): Promise<void> {
         :initial="editorInitial"
         :submit-label="editorMode === 'create' ? '创建 Agent' : '确认发布'"
         :loading="saving"
+        :error="editorError"
         @submit="submitEditor"
         @cancel="editorVisible = false"
       />

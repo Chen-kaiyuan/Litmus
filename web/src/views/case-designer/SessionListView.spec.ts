@@ -38,8 +38,10 @@ vi.mock('@/api/http', () => ({
   errorMessage: (err: unknown) => err instanceof Error ? err.message : '请求失败',
 }))
 
+const route = reactive({ params: { projectId: 'p1' }, path: '/projects/p1/agent-sessions' })
+
 vi.mock('vue-router', () => ({
-  useRoute: () => ({ params: { projectId: 'p1' }, path: '/projects/p1/agent-sessions' }),
+  useRoute: () => route,
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
 }))
 
@@ -255,10 +257,10 @@ function legacyCodeAnalysis(): AgentSessionListItem {
   }
 }
 
-function project(enabled: boolean): ProjectInfo & { case_designer_enabled: boolean } {
+function project(enabled: boolean, id = 'p1'): ProjectInfo & { case_designer_enabled: boolean } {
   return {
-    id: 'p1',
-    name: '项目一',
+    id,
+    name: id === 'p1' ? '项目一' : '项目二',
     code: 'P1',
     description: '',
     impact_ends: [],
@@ -295,7 +297,7 @@ async function flush(): Promise<void> {
   }
 }
 
-async function mountView(enabled = true): Promise<HTMLElement> {
+async function mountView(enabled = true, flushAfter = true): Promise<HTMLElement> {
   const pinia = createPinia()
   setActivePinia(pinia)
   const projects = useProjectsStore()
@@ -309,7 +311,7 @@ async function mountView(enabled = true): Promise<HTMLElement> {
   app.directive('loading', {})
   app.mount(container)
   mounted.push({ app, container })
-  await flush()
+  if (flushAfter) await flush()
   return container
 }
 
@@ -365,6 +367,8 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
 describe('Agent Session 合并列表与钉版创建', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    route.params.projectId = 'p1'
+    route.path = '/projects/p1/agent-sessions'
     vi.mocked(listAgents).mockResolvedValue([agent()])
     vi.mocked(listAgentVersions).mockImplementation(async () => [version(1), version(2)])
     vi.mocked(listAgentSessions).mockResolvedValue({ items: [session()], total: 1 })
@@ -593,6 +597,66 @@ describe('Agent Session 合并列表与钉版创建', () => {
     expect(dialog.textContent).not.toContain('未关联环境')
     expect(dialog.textContent).not.toContain('其他项目环境')
     expect(dialog.textContent).not.toContain('已停用环境')
+  })
+
+  it('A 慢 B 快时旧项目会话、版本与环境响应不得覆盖新项目', async () => {
+    const slowA = deferred<{ items: AgentSessionListItem[]; total: number }>()
+    const agentA = agent({ id: 'agent-a', project_id: 'p1', name: '项目 A Agent' })
+    const agentB = agent({ id: 'agent-b', project_id: 'p2', name: '项目 B Agent' })
+    const sessionA = session({ id: 'session-a', project_id: 'p1', agent_id: 'agent-a' })
+    const sessionB = session({ id: 'session-b', project_id: 'p2', agent_id: 'agent-b' })
+    const envA = env({ id: 'env-a', name: '项目 A 环境' })
+    const envB = env({
+      id: 'env-b',
+      name: '项目 B 环境',
+      projects: [{ project_id: 'p2', project_name: '项目二', created_at: '2026-12-24T00:00:00Z' }],
+    })
+    vi.mocked(listAgentSessions).mockImplementation(async (id) =>
+      id === 'p1' ? slowA.promise : { items: [sessionB], total: 1 },
+    )
+    vi.mocked(listAgents).mockImplementation(async (id) => id === 'p1' ? [agentA] : [agentB])
+    vi.mocked(listAgentVersions).mockImplementation(async (agentId) => [
+      version(2, { id: `version-${agentId}`, agent_id: agentId }),
+    ])
+    vi.mocked(listEnvs).mockResolvedValue([envA, envB])
+    vi.mocked(getEnv).mockImplementation(async (envId) => envId === 'env-a' ? envA : envB)
+    const container = await mountView(true, false)
+
+    useProjectsStore().current = project(true, 'p2')
+    route.params.projectId = 'p2'
+    route.path = '/projects/p2/agent-sessions'
+    await flush()
+    expect(container.querySelector('.session-list')?.textContent).toContain('session-b')
+    await clickButton(container, '新建 Session')
+    const dialog = container.querySelector('[role="dialog"][aria-label="新建 Session"]')!
+    expect(Array.from(field(dialog, '环境').querySelectorAll('option')).map((option) => option.value))
+      .toEqual(['', 'env-b'])
+
+    slowA.resolve({ items: [sessionA], total: 1 })
+    await flush()
+    expect(container.querySelector('.session-list')?.textContent).toContain('session-b')
+    expect(container.querySelector('.session-list')?.textContent).not.toContain('session-a')
+    expect(container.textContent).not.toContain('version-agent-a')
+    expect(listAgentVersions).not.toHaveBeenCalledWith('agent-a')
+    expect(Array.from(field(dialog, '环境').querySelectorAll('option')).map((option) => option.value))
+      .toEqual(['', 'env-b'])
+  })
+
+  it('仅在 current 与路由项目匹配时采用 Case Designer 开关', async () => {
+    const container = await mountView(false)
+    const hasCreateButton = () => Array.from(container.querySelectorAll('button')).some((item) =>
+      item.textContent === '新建 Session',
+    )
+    expect(hasCreateButton()).toBe(false)
+
+    useProjectsStore().current = project(true, 'p2')
+    await flush()
+    expect(hasCreateButton()).toBe(false)
+
+    route.params.projectId = 'p2'
+    route.path = '/projects/p2/agent-sessions'
+    await flush()
+    expect(hasCreateButton()).toBe(true)
   })
 
   it('项目开关关闭时不显示新建按钮，但 Legacy 历史入口仍只读可用', async () => {

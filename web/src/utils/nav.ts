@@ -6,6 +6,16 @@ export function caseDesignerSections(enabled: boolean): string[] {
   return enabled ? ['agents', 'agent-sessions'] : []
 }
 
+export function caseDesignerEnabledForProject(
+  current: { id: string; case_designer_enabled?: boolean } | null,
+  routeProjectId: string,
+): boolean {
+  return routeProjectId !== ''
+    && current !== null
+    && current.id === routeProjectId
+    && current.case_designer_enabled === true
+}
+
 /** 路由归属的一级模块（纯函数，App.vue 与单测共用）。判定次序：
  *  1. 项目内且 path 第 4 段为 knowledge / code → 知识库 / AI 分析模块（先于 testing，保证深链高亮）
  *  2. 其余带 projectId 的路由 → 测试管理（避免 /projects 列表页误入测试管理）

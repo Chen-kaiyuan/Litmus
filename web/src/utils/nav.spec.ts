@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { caseDesignerSections, resolveRouteModule, switchTargetSection } from './nav'
+import { caseDesignerEnabledForProject, caseDesignerSections, resolveRouteModule, switchTargetSection } from './nav'
 
 // 与 App.vue 的 KEEPABLE_SECTIONS 保持一致
 const KEEPABLE = new Set(['cases', 'plans', 'defects', 'knowledge', 'dashboard', ...caseDesignerSections(true)])
@@ -53,6 +53,16 @@ describe('Case Designer 导航 section', () => {
   it('仅在项目开关开启时提供 Agent 与 Agent Session 入口', () => {
     expect(caseDesignerSections(false)).toEqual([])
     expect(caseDesignerSections(true)).toEqual(['agents', 'agent-sessions'])
+  })
+})
+
+describe('Case Designer 项目路由归属门控', () => {
+  it('current 与路由项目不匹配时不得沿用其他项目开关', () => {
+    expect(caseDesignerEnabledForProject({ id: 'a', case_designer_enabled: true }, 'a')).toBe(true)
+    expect(caseDesignerEnabledForProject({ id: 'a', case_designer_enabled: true }, 'b')).toBe(false)
+    expect(caseDesignerEnabledForProject({ id: 'b', case_designer_enabled: true }, 'a')).toBe(false)
+    expect(caseDesignerEnabledForProject({ id: 'a', case_designer_enabled: false }, 'a')).toBe(false)
+    expect(caseDesignerEnabledForProject(null, 'a')).toBe(false)
   })
 })
 

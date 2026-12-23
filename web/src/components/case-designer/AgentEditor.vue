@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 
 import type { AgentVersionInput } from '@/api/caseDesigner'
 import type { AIModelOption } from '@/api/types'
@@ -16,9 +16,11 @@ const props = withDefaults(defineProps<{
   initial?: Partial<Draft>
   submitLabel: string
   loading?: boolean
+  error?: string
 }>(), {
   initial: undefined,
   loading: false,
+  error: '',
 })
 
 const emit = defineEmits<{
@@ -28,6 +30,7 @@ const emit = defineEmits<{
 
 const draft = ref<Draft>(emptyDraft())
 const error = ref('')
+const visibleError = computed(() => error.value || props.error)
 
 function emptyDraft(): Draft {
   return {
@@ -96,7 +99,7 @@ function submit(): void {
 
 <template>
   <el-form class="agent-editor" @submit.prevent="submit">
-    <el-alert v-if="error" :title="error" type="error" :closable="false" />
+    <el-alert v-if="visibleError" :title="visibleError" type="error" :closable="false" />
     <template v-if="mode === 'create'">
       <el-form-item label="Agent 名称" required>
         <el-input v-model="draft.name" :disabled="loading" />
