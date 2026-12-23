@@ -24,7 +24,7 @@ import {
 import { ApiError } from '@/api/http'
 import { useAuthStore } from '@/stores/auth'
 import { useProjectsStore } from '@/stores/projects'
-import { resolveRouteModule, switchTargetSection, type Module } from '@/utils/nav'
+import { caseDesignerSections, resolveRouteModule, switchTargetSection, type Module } from '@/utils/nav'
 
 // 全局布局（双层侧栏导航，MeterSphere v2 式）：56px 图标 rail（工作台/测试管理/项目管理/
 // 知识库/AI 分析 + 底部系统设置(admin)/个人设置）+ 200px 二级菜单栏。测试管理/知识库/AI 分析
@@ -40,6 +40,9 @@ const showChrome = computed(() => route.name !== 'login')
 
 const projectId = computed(() => (typeof route.params.projectId === 'string' ? route.params.projectId : ''))
 const inProject = computed(() => projectId.value !== '')
+const caseDesignerEnabled = computed(() =>
+  (projects.current as { case_designer_enabled?: boolean } | null)?.case_designer_enabled === true,
+)
 
 /** 当前路由归属的一级模块（knowledge 深链优先判定，其余 projectId 路由归测试管理） */
 const routeModule = computed<Module>(() =>
@@ -170,12 +173,19 @@ const projectMenu = computed(() => {
     }
     return items
   }
-  return [
+  const items: Array<{ section: string; label: string; icon: Component }> = [
     { section: 'cases', label: t('nav.projectCases'), icon: Document },
     { section: 'plans', label: t('nav.projectPlans'), icon: Calendar },
     { section: 'defects', label: t('nav.projectDefects'), icon: Warning },
     { section: 'dashboard', label: t('nav.projectDashboard'), icon: DataBoard },
   ]
+  if (caseDesignerEnabled.value) {
+    items.push(
+      { section: 'agents', label: 'Agent 管理', icon: MagicStick },
+      { section: 'agent-sessions', label: 'Agent 会话', icon: Tickets },
+    )
+  }
+  return items
 })
 
 /** 非测试/知识库模块的二级菜单（testing 与 knowledge 模块由项目切换器 + 项目菜单单独渲染） */
@@ -211,6 +221,8 @@ const switcherValue = computed(() => projectId.value || projects.activeProjectId
 const SECTION_MAP: Record<string, string> = {
   cases: 'cases',
   generations: 'cases',
+  agents: 'agents',
+  'agent-sessions': 'agent-sessions',
   plans: 'plans',
   defects: 'defects',
   'defect-drafts': 'defects',
@@ -252,7 +264,8 @@ const KEEPABLE_SECTIONS = new Set(['cases', 'plans', 'defects', 'knowledge', 'da
 /** 切换/选中项目：knowledge 模块锚定固定落知识库页；其余可保持 section 保持，否则回落到用例库 */
 function onSwitchProject(newId: string): void {
   if (!newId || newId === projectId.value) return
-  const target = switchTargetSection(selectedModule.value, routeSection(), KEEPABLE_SECTIONS)
+  const keepable = new Set([...KEEPABLE_SECTIONS, ...caseDesignerSections(caseDesignerEnabled.value)])
+  const target = switchTargetSection(selectedModule.value, routeSection(), keepable)
   void router.push(`/projects/${newId}/${target}`)
 }
 
@@ -282,6 +295,8 @@ const pageTitle = computed(() => {
   }
   const labels: Record<string, string> = {
     cases: t('nav.projectCases'),
+    agents: 'Agent 管理',
+    'agent-sessions': 'Agent 会话',
     plans: t('nav.projectPlans'),
     defects: t('nav.projectDefects'),
     knowledge: t('nav.projectKnowledge'),

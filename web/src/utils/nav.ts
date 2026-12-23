@@ -1,6 +1,11 @@
 /** 一级导航模块（rail 分组；system/profile 为 rail 底部独立入口） */
 export type Module = 'workbench' | 'testing' | 'pm' | 'knowledge' | 'code' | 'system' | 'profile'
 
+/** Case Designer 项目菜单段；开关关闭时不提供新建入口，也不展示对应菜单。 */
+export function caseDesignerSections(enabled: boolean): string[] {
+  return enabled ? ['agents', 'agent-sessions'] : []
+}
+
 /** 路由归属的一级模块（纯函数，App.vue 与单测共用）。判定次序：
  *  1. 项目内且 path 第 4 段为 knowledge / code → 知识库 / AI 分析模块（先于 testing，保证深链高亮）
  *  2. 其余带 projectId 的路由 → 测试管理（避免 /projects 列表页误入测试管理）
