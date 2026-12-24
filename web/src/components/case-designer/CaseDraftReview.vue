@@ -66,11 +66,12 @@ async function decide(draft: CaseDraft, decision: 'approved' | 'rejected'): Prom
       :key="item.action.id"
       class="case-draft"
       :class="`case-draft--${item.action.status}`"
+      :data-testid="`case-draft-${item.action.id}`"
     >
       <header class="draft-header">
         <div>
           <h3>{{ item.draft.title }}</h3>
-          <span>Action {{ item.action.id }} · revision {{ item.action.revision }}</span>
+          <span>Action {{ item.action.id }} · revision <span :data-testid="`revision-${item.action.id}`">{{ item.action.revision }}</span></span>
         </div>
         <strong class="draft-status">{{ statusLabels[item.action.status] }}</strong>
       </header>
@@ -89,6 +90,7 @@ async function decide(draft: CaseDraft, decision: 'approved' | 'rejected'): Prom
         <button
           type="button"
           class="approve-action"
+          :data-testid="`approve-${item.action.id}`"
           :disabled="!canWrite || isDeciding(item.action.id)"
           @click="decide(item, 'approved')"
         >批准用例</button>
@@ -101,6 +103,7 @@ async function decide(draft: CaseDraft, decision: 'approved' | 'rejected'): Prom
         <button
           type="button"
           class="revise-action"
+          :data-testid="`clarify-action-${item.action.id}`"
           :disabled="!canWrite || isDeciding(item.action.id)"
           @click="emit('revise', item.action)"
         >追问修订</button>

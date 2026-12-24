@@ -192,7 +192,7 @@ async function submitCreate(request: CreateAgentSessionRequest): Promise<void> {
         <h1>Agent 会话</h1>
         <p>新建 Session 固定当前 Agent 版本；Legacy 记录仅提供原页面只读入口。</p>
       </div>
-      <el-button v-if="canWrite" type="primary" @click="openCreate">新建 Session</el-button>
+      <el-button v-if="canWrite" type="primary" data-testid="new-agent-session" @click="openCreate">新建 Session</el-button>
     </header>
 
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
@@ -209,6 +209,7 @@ async function submitCreate(request: CreateAgentSessionRequest): Promise<void> {
         :key="row.id"
         class="session-row"
         :class="`session-row--${row.kind}`"
+        :data-testid="row.kind === 'legacy' ? 'legacy-session' : `agent-session-${row.id}`"
       >
         <template v-if="row.kind === 'agent'">
           <header class="session-row-header">
