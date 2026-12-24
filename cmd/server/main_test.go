@@ -1,6 +1,9 @@
 package main
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -8,6 +11,57 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
+
+func TestMainAgentServicesShareEventBroker(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "main.go", nil, 0)
+	if err != nil {
+		t.Fatalf("解析生产装配: %v", err)
+	}
+	constructors := map[string]string{
+		"agentRunSvc":      "NewAgentRunService",
+		"pendingActionSvc": "NewPendingActionService",
+	}
+	seen := make(map[string]bool)
+	ast.Inspect(file, func(node ast.Node) bool {
+		assignment, ok := node.(*ast.AssignStmt)
+		if !ok || len(assignment.Lhs) != len(assignment.Rhs) {
+			return true
+		}
+		for i, lhs := range assignment.Lhs {
+			name, ok := lhs.(*ast.Ident)
+			if !ok {
+				continue
+			}
+			constructor, wanted := constructors[name.Name]
+			if !wanted {
+				continue
+			}
+			call, ok := assignment.Rhs[i].(*ast.CallExpr)
+			if !ok {
+				continue
+			}
+			selector, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || selector.Sel.Name != constructor {
+				continue
+			}
+			seen[name.Name] = true
+			if len(call.Args) != 2 || !isMainIdentifier(call.Args[0], "db") || !isMainIdentifier(call.Args[1], "agentEventSvc") {
+				t.Errorf("%s 必须复用生产 agentEventSvc，实际参数: %T", name.Name, call.Args)
+			}
+		}
+		return true
+	})
+	for name := range constructors {
+		if !seen[name] {
+			t.Errorf("生产装配缺少 %s 构造调用", name)
+		}
+	}
+}
+
+func isMainIdentifier(expr ast.Expr, name string) bool {
+	identifier, ok := expr.(*ast.Ident)
+	return ok && identifier.Name == name
+}
 
 // registerStatic 静态服务行为测试（SPA 缓存策略——发版后旧页面会话的可恢复性）：
 //   - /assets/ 未命中 404（不回退 index.html：回退会让旧页面动态 import 拿 HTML 报

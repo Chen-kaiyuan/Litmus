@@ -160,17 +160,13 @@ func (s *CaseDesignerService) authorizeExecution(ctx context.Context, run *store
 		return nil, nil, err
 	}
 	var project struct {
-		ID                  int64
-		CaseDesignerEnabled bool
+		ID int64
 	}
-	if err := s.db.Table("projects").Select("id, case_designer_enabled").Where("id = ?", projectID).Take(&project).Error; err != nil {
+	if err := s.db.Table("projects").Select("id").Where("id = ?", projectID).Take(&project).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil, ErrNotFound
 		}
 		return nil, nil, err
-	}
-	if !project.CaseDesignerEnabled {
-		return nil, nil, fmt.Errorf("%w: 项目未启用 Case Designer", ErrConflict)
 	}
 	if err := authorizeProjectResource(s.db, requester, projectID, ResCases, ScopeWrite); err != nil {
 		return nil, nil, err
