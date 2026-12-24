@@ -330,6 +330,26 @@ func (s *Server) StreamAgentEvents(c *gin.Context, sessionID Id, params StreamAg
 				}
 				continue
 			}
+			if message.Kind == "assistant_delta" {
+				delta := message.Delta
+				if delta == nil || delta.SessionID != id || delta.RunID <= 0 {
+					continue
+				}
+				info := AssistantDeltaInfo{
+					CreatedAt: delta.CreatedAt, Delta: delta.Delta, Kind: AssistantDeltaInfoKindAssistantDelta,
+					RunId: store.ID(delta.RunID), SessionId: store.ID(delta.SessionID), Type: AssistantDeltaInfoTypeAssistantDelta,
+				}
+				data, err := json.Marshal(info)
+				if err != nil {
+					continue
+				}
+				if _, err := fmt.Fprintf(c.Writer, "event: assistant.delta\ndata: %s\n\n", data); err != nil {
+					logAgentEventStreamError(c, err)
+					return
+				}
+				flusher.Flush()
+				continue
+			}
 			if message.Kind != "agent_event" || message.Event == nil {
 				continue
 			}

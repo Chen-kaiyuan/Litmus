@@ -104,6 +104,7 @@ func (f *agentEventAPIFixture) appendEvent(t *testing.T, eventType string, paylo
 type lockedAgentEventRecorder struct {
 	mu       sync.Mutex
 	recorder *httptest.ResponseRecorder
+	flushes  int
 }
 
 func newLockedAgentEventRecorder() *lockedAgentEventRecorder {
@@ -129,7 +130,14 @@ func (w *lockedAgentEventRecorder) Write(p []byte) (int, error) {
 func (w *lockedAgentEventRecorder) Flush() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.flushes++
 	w.recorder.Flush()
+}
+
+func (w *lockedAgentEventRecorder) flushCount() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.flushes
 }
 
 func (w *lockedAgentEventRecorder) snapshot() (int, http.Header, string, bool) {
@@ -427,6 +435,65 @@ func TestAgentEventStreamResumeAndHeaders(t *testing.T) {
 	}
 	assertCanonicalAgentEventFrames(t, body)
 	stream.stop()
+}
+
+func TestAgentEventStreamAssistantDeltaDoesNotConsumeSequence(t *testing.T) {
+	f := newAgentEventAPIFixture(t)
+	stream := startAgentEventStream(t, f.engine, f.path("/events/stream"), cookieHeader(f.admin))
+	stream.waitForBody(t, "retry: 3000\n\n", 2*time.Second)
+	flushesBeforeDelta := stream.recorder.flushCount()
+
+	runID := store.NewID()
+	createdAt := time.Date(2026, 12, 24, 10, 30, 0, 123456000, time.UTC)
+	f.events.PublishDelta(service.AgentEventDelta{
+		SessionID: f.session.ID, RunID: runID, Delta: "首段\n第二段", CreatedAt: createdAt,
+	})
+	stream.waitForBody(t, "event: assistant.delta\n", 2*time.Second)
+	deadline := time.Now().Add(2 * time.Second)
+	for stream.recorder.flushCount() <= flushesBeforeDelta && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if stream.recorder.flushCount() <= flushesBeforeDelta {
+		t.Fatal("assistant.delta 写入后未 Flush")
+	}
+
+	f.events.PublishDelta(service.AgentEventDelta{SessionID: f.session.ID, RunID: 0, Delta: "invalid-delta-marker"})
+	f.appendEvent(t, "assistant.message", map[string]any{"index": 1}, true)
+	f.appendEvent(t, "assistant.message", map[string]any{"index": 2}, true)
+	body := stream.waitForBody(t, "id: 2\n", 2*time.Second)
+	stream.stop()
+
+	info := AssistantDeltaInfo{
+		CreatedAt: createdAt, Delta: "首段\n第二段", Kind: AssistantDeltaInfoKindAssistantDelta,
+		RunId: store.ID(runID), SessionId: store.ID(f.session.ID), Type: AssistantDeltaInfoTypeAssistantDelta,
+	}
+	data, err := json.Marshal(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame := fmt.Sprintf("event: assistant.delta\ndata: %s\n\n", data)
+	if count := strings.Count(body, frame); count != 1 {
+		t.Fatalf("assistant.delta canonical 帧次数=%d, want 1; body=%q", count, body)
+	}
+	if strings.Contains(body, "invalid-delta-marker") {
+		t.Fatalf("无效 delta 不应输出: %q", body)
+	}
+	for seq := int64(1); seq <= 2; seq++ {
+		if count := strings.Count(body, fmt.Sprintf("id: %d\n", seq)); count != 1 {
+			t.Fatalf("delta 后持久 seq=%d 次数=%d, want 1; body=%q", seq, count, body)
+		}
+	}
+	if strings.Contains(body, "id: 3\n") {
+		t.Fatalf("delta 不应消耗持久 seq: %q", body)
+	}
+	var persisted int64
+	if err := f.db.Model(&store.AgentEvent{}).Where("session_id = ?", f.session.ID).Count(&persisted).Error; err != nil {
+		t.Fatal(err)
+	}
+	if persisted != 2 {
+		t.Fatalf("delta 不应落库，持久事件数=%d, want 2", persisted)
+	}
+	assertCanonicalAgentEventFrames(t, body)
 }
 
 func TestAgentEventStreamAfterSeqOverridesLastEventID(t *testing.T) {

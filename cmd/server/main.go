@@ -146,9 +146,9 @@ func main() {
 	identityResolver := service.NewIdentityResolver(db)
 	agentSvc := service.NewAgentService(db)
 	agentSessionSvc := service.NewAgentSessionService(db)
-	agentRunSvc := service.NewAgentRunService(db)
-	pendingActionSvc := service.NewPendingActionService(db)
 	agentEventSvc := service.NewAgentEventService(db)
+	agentRunSvc := service.NewAgentRunService(db, agentEventSvc)
+	pendingActionSvc := service.NewPendingActionService(db, agentEventSvc)
 	sessionFileRoot := "data/agent-session-files"
 	if err := os.MkdirAll(sessionFileRoot, 0o700); err != nil {
 		slog.Error("初始化 Agent Session 文件目录失败", "err", err)

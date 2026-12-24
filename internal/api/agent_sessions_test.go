@@ -331,7 +331,7 @@ func TestCaseDesignerCancelClosesApprovedUnexecutedAction(t *testing.T) {
 	}
 }
 
-func TestCaseDesignerProjectSwitchStopsNewRunsButKeepsHistory(t *testing.T) {
+func TestCaseDesignerProjectSwitchStopsNewRunsAndSessionsButKeepsHistory(t *testing.T) {
 	f, session, _, _ := caseDesignerPendingPlanFixture(t)
 	w := doJSON(t, f.engine, http.MethodPatch, fmt.Sprintf("/api/v1/projects/%d", f.project.Id), `{"case_designer_enabled":false}`, cookieHeader(f.admin))
 	if w.Code != http.StatusOK {
@@ -341,6 +341,15 @@ func TestCaseDesignerProjectSwitchStopsNewRunsButKeepsHistory(t *testing.T) {
 	w = doJSON(t, f.engine, http.MethodPost, fmt.Sprintf("/api/v1/agent-sessions/%d/runs", session.Id), body, cookieHeader(f.admin))
 	if w.Code != http.StatusConflict {
 		t.Fatalf("关闭后新 Run 状态=%d body=%s", w.Code, w.Body.String())
+	}
+	var storedSession store.AgentSession
+	if err := f.db.First(&storedSession, int64(session.Id)).Error; err != nil {
+		t.Fatal(err)
+	}
+	body = fmt.Sprintf(`{"agent_id":"%d","client_request_id":"disabled-session","prd_source":"none"}`, storedSession.AgentID)
+	w = doJSON(t, f.engine, http.MethodPost, fmt.Sprintf("/api/v1/projects/%d/agent-sessions", f.project.Id), body, cookieHeader(f.admin))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("关闭后新 Session 状态=%d body=%s", w.Code, w.Body.String())
 	}
 	w = doJSON(t, f.engine, http.MethodGet, fmt.Sprintf("/api/v1/agent-sessions/%d", session.Id), "", cookieHeader(f.admin))
 	if w.Code != http.StatusOK {

@@ -153,8 +153,17 @@ func TestCaseDesignerExecuteApprovedCreateWritesProvenanceAndArtifactOnce(t *tes
 }
 
 func TestCaseDesignerExecutionRechecksRequesterAndApprover(t *testing.T) {
-	for _, revoked := range []string{"requester", "approver", "requester_scopes", "approver_identity"} {
-		t.Run(revoked, func(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want error
+	}{
+		{name: "requester", want: ErrUnauthenticated},
+		{name: "approver", want: ErrUnauthenticated},
+		{name: "requester_scopes", want: ErrForbidden},
+		{name: "approver_identity", want: ErrIdentityForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			revoked := tc.name
 			fixture, designer, _, run, action := caseDesignerApprovedFixture(t, "propose_plan")
 			now := time.Now().Add(time.Hour)
 			approver := store.User{ID: 2, Username: "approver", DisplayName: "审批者", PasswordHash: "hash"}
@@ -189,8 +198,15 @@ func TestCaseDesignerExecutionRechecksRequesterAndApprover(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if _, err := designer.ExecuteApprovedPlan(context.Background(), action.ID, run.FencingToken); err == nil {
-				t.Fatal("身份撤销后执行必须失败")
+			var session store.AgentSession
+			if err := fixture.db.First(&session, run.SessionID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := fixture.db.Model(&store.Project{}).Where("id = ?", session.ProjectID).Update("case_designer_enabled", false).Error; err != nil {
+				t.Fatal(err)
+			}
+			if _, err := designer.ExecuteApprovedPlan(context.Background(), action.ID, run.FencingToken); !errors.Is(err, tc.want) || errors.Is(err, ErrConflict) {
+				t.Fatalf("关闭开关后身份/权限撤销错误=%v, want %v", err, tc.want)
 			}
 			var storedAction store.PendingAction
 			var storedRun store.AgentRun
@@ -502,7 +518,7 @@ func TestCaseDesignerExpiredApprovedActionCannotExecuteBeforeCleanup(t *testing.
 	})
 }
 
-func TestCaseDesignerExecutionRechecksProjectDesignerEnabled(t *testing.T) {
+func TestCaseDesignerProjectSwitchDoesNotBlockApprovedExecution(t *testing.T) {
 	t.Run("plan", func(t *testing.T) {
 		fixture, designer, _, run, action := caseDesignerApprovedFixture(t, "propose_plan")
 		var session store.AgentSession
@@ -512,15 +528,15 @@ func TestCaseDesignerExecutionRechecksProjectDesignerEnabled(t *testing.T) {
 		if err := fixture.db.Model(&store.Project{}).Where("id = ?", session.ProjectID).Update("case_designer_enabled", false).Error; err != nil {
 			t.Fatal(err)
 		}
-		if _, err := designer.ExecuteApprovedPlan(context.Background(), action.ID, run.FencingToken); err == nil {
-			t.Fatal("项目关闭后 approved plan 仍能执行")
+		if _, err := designer.ExecuteApprovedPlan(context.Background(), action.ID, run.FencingToken); err != nil {
+			t.Fatalf("项目关闭不应拒绝 approved plan: %v", err)
 		}
 		var completed int64
 		if err := fixture.db.Model(&store.AgentEvent{}).Where("run_id = ? AND type IN ?", run.ID, []string{"plan.approved", "tool.completed"}).Count(&completed).Error; err != nil {
 			t.Fatal(err)
 		}
-		if completed != 0 {
-			t.Fatalf("项目关闭后 plan 写入结果事件=%d", completed)
+		if completed != 2 {
+			t.Fatalf("项目关闭后 approved plan 结果事件=%d, want 2", completed)
 		}
 		if err := fixture.db.Model(&store.JobRole{}).Where("name = ?", *fixture.user.JobRole).Update("permissions", store.PermList{"cases:read", "cases:write"}).Error; err != nil {
 			t.Fatal(err)
@@ -542,8 +558,13 @@ func TestCaseDesignerExecutionRechecksProjectDesignerEnabled(t *testing.T) {
 		if err := fixture.db.Model(&store.Project{}).Where("id = ?", session.ProjectID).Update("case_designer_enabled", false).Error; err != nil {
 			t.Fatal(err)
 		}
-		if _, err := designer.ExecuteApprovedCreate(context.Background(), action.ID, run.FencingToken); err == nil {
-			t.Fatal("项目关闭后 approved create 仍能执行")
+		created, err := designer.ExecuteApprovedCreate(context.Background(), action.ID, run.FencingToken)
+		if err != nil {
+			t.Fatalf("项目关闭不应拒绝 approved create: %v", err)
+		}
+		again, err := designer.ExecuteApprovedCreate(context.Background(), action.ID, run.FencingToken)
+		if err != nil || again.ID != created.ID {
+			t.Fatalf("项目关闭后 approved create 幂等重试失败: again=%+v err=%v", again, err)
 		}
 		var cases, artifacts int64
 		if err := fixture.db.Model(&store.TestCase{}).Count(&cases).Error; err != nil {
@@ -552,8 +573,8 @@ func TestCaseDesignerExecutionRechecksProjectDesignerEnabled(t *testing.T) {
 		if err := fixture.db.Model(&store.AgentSessionFile{}).Where("kind = ?", "artifact").Count(&artifacts).Error; err != nil {
 			t.Fatal(err)
 		}
-		if cases != 0 || artifacts != 0 {
-			t.Fatalf("项目关闭后 create 产生业务写入 cases=%d artifacts=%d", cases, artifacts)
+		if cases != 1 || artifacts != 1 {
+			t.Fatalf("项目关闭后 approved create 应只创建一个用例/产物 cases=%d artifacts=%d", cases, artifacts)
 		}
 	})
 }
