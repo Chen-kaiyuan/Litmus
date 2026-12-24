@@ -2,6 +2,8 @@
 
 > 本文记录 Litmus **V1.1.0 as-built** 产品与架构基线（2026-12-17），用于说明当前实现行为及关键取舍。
 >
+> **V2.0 版本范围入口**：[V2.0 PRD](PRD-v2.0.md)、[V2.0 ADR](superpowers/specs/2026-12-21-litmus-v2-design.md)、[V2.0 升级指南](upgrade-v2.0.md)。V2.0 是独立增量范围；上述入口不改写本文的 V1.1.0 as-built 基线。
+>
 > 需求增量见 [PRD-v1.1.0.md](PRD-v1.1.0.md)，升级与回滚见 [upgrade-v1.1.0.md](upgrade-v1.1.0.md)；[PRD.md](PRD.md) 仅为 V1.0.0 历史基线。
 
 ## 1. 产品定位

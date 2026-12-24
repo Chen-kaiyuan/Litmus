@@ -3,6 +3,7 @@
 > **历史基线提示：本文仅描述 V1.0.0（2026-12-15），不是最新版 PRD。**
 > V1.1.0（2026-12-17）请阅读 **[PRD-v1.1.0.md](PRD-v1.1.0.md)**；当前实现架构见 [design-decisions.md](design-decisions.md)，升级见 [upgrade-v1.1.0.md](upgrade-v1.1.0.md)。
 > 以下 V1.0.0 原文为历史追溯而保留，未伪装成已更新到 V1.1.0。
+> **V2.0 版本范围入口**：[V2.0 PRD](PRD-v2.0.md)、[V2.0 ADR](superpowers/specs/2026-12-21-litmus-v2-design.md)、[V2.0 升级指南](upgrade-v2.0.md)。这些增量链接不改变以下 V1.0.0 承诺。
 
 ## 1. 文档信息
 
