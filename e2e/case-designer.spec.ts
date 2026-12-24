@@ -1,6 +1,7 @@
 import { expect, test, type Page, type Route } from '@playwright/test'
 
 import { controllableEventSourceScript } from './support/eventsource'
+import { createLifecycleGates, type CaseDesignerLifecycleGates } from './support/lifecycle'
 
 const NOW = '2026-12-24T00:00:00Z'
 const SESSION_ID = 'session-1'
@@ -17,6 +18,7 @@ interface MockState {
   caseDecisions: Array<Record<string, unknown>>
   runRequests: Array<Record<string, unknown>>
   replayRequests: string[]
+  lastRun?: Record<string, unknown>
 }
 
 function modelSnapshot() {
@@ -122,7 +124,7 @@ async function fulfillJson(route: Route, body: unknown, status = 200) {
   await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) })
 }
 
-async function installApi(page: Page, state: MockState, existingSessions: Array<Record<string, unknown>> = []) {
+async function installApi(page: Page, state: MockState, existingSessions: Array<Record<string, unknown>> = [], gates?: CaseDesignerLifecycleGates) {
   await page.route('**/api/v1/**', async (route) => {
     const request = route.request()
     const url = new URL(request.url())
@@ -164,7 +166,10 @@ async function installApi(page: Page, state: MockState, existingSessions: Array<
     if (path === '/pending-actions/plan-1/decisions' && method === 'POST') {
       expect(body).toMatchObject({ revision: 1, args_sha256: 'c'.repeat(64), decision: 'approved', reason: '' })
       const approved = { ...state.actions[0], status: 'approved', decided_by: 'user-1', decided_at: NOW }
-      state.actions[0] = { ...approved, status: 'executed', executed_at: NOW }
+      state.actions[0] = approved
+      void gates?.planExecuted.passed.then(() => {
+        state.actions[0] = { ...approved, status: 'executed', executed_at: NOW }
+      })
       return fulfillJson(route, approved)
     }
     const decision = path.match(/^\/case-drafts\/([^/]+)\/decisions$/)
@@ -172,40 +177,56 @@ async function installApi(page: Page, state: MockState, existingSessions: Array<
       state.caseDecisions.push({ action_id: decision[1], ...body })
       const index = state.drafts.findIndex((draft) => draft.action.id === decision[1])
       const current = state.drafts[index]
-      const updated = {
+      const approved = {
         ...current,
-        action: { ...current.action, status: 'executed', revision: body.revision, args_sha256: body.args_sha256,
-          decided_by: 'user-1', decided_at: NOW, executed_at: NOW },
-        case_id: `case-${decision[1]}`, case_no: `P1-TC-00${decision[1]}`,
+        action: { ...current.action, status: 'approved', revision: body.revision, args_sha256: body.args_sha256,
+          decided_by: 'user-1', decided_at: NOW, executed_at: null },
+        case_id: null, case_no: null,
       }
-      state.drafts[index] = updated
-      state.actions = state.actions.map((item) => item.id === decision[1] ? updated.action : item)
-      return fulfillJson(route, updated)
+      state.drafts[index] = approved
+      state.actions = state.actions.map((item) => item.id === decision[1] ? approved.action : item)
+      void gates?.caseExecuted[decision[1]]?.passed.then(() => {
+        const executed = {
+          ...approved,
+          action: { ...approved.action, status: 'executed', executed_at: NOW },
+          case_id: `case-${decision[1]}`, case_no: `P1-TC-00${decision[1]}`,
+        }
+        state.drafts[index] = executed
+        state.actions = state.actions.map((item) => item.id === decision[1] ? executed.action : item)
+      })
+      return fulfillJson(route, approved)
     }
     if (path === `/agent-sessions/${SESSION_ID}/runs` && method === 'POST') {
       state.runRequests.push(body)
       if (body.revision_of_action_id === '2') {
-        const revised = caseDraft('2', '退出登录（缓存检查）', {
-          revision: 2, run_id: 'run-2', args_sha256: '0'.repeat(64),
+        const queued = run({
+          input: body.input, revision_of_action_id: '2', status: 'queued',
+          started_at: null, finished_at: null, input_tokens: 0, output_tokens: 0,
         })
-        state.drafts = [state.drafts[0], revised]
-        state.actions = [state.actions[0], state.drafts[0].action, revised.action]
-        state.session = session({ active_run_id: 'run-2', last_run_id: 'run-2', last_seq: 4 })
-        state.events = [
-          event(1, 'approval.requested', { action_id: 'plan-1', revision: 1 }),
-          event(2, 'approval.requested', { action_id: '2', revision: 1 }),
-          event(3, 'plan.approved', { action_id: 'plan-1', revision: 1 }),
-        ]
-        return fulfillJson(route, run({ input: body.input, revision_of_action_id: '2', status: 'waiting_approval', finished_at: null }), 201)
+        state.lastRun = queued
+        state.session = session({ status: 'queued', active_run_id: 'run-2', last_run_id: 'run-2', last_seq: 2 })
+        void gates?.revisionWaitingApproval.passed.then(() => {
+          const revised = caseDraft('2', '退出登录（缓存检查）', {
+            revision: 2, run_id: 'run-2', args_sha256: '0'.repeat(64),
+          })
+          state.drafts = [state.drafts[0], revised]
+          state.actions = [state.actions[0], state.drafts[0].action, revised.action]
+          state.lastRun = { ...queued, status: 'waiting_approval' }
+          state.session = session({ active_run_id: 'run-2', last_run_id: 'run-2', last_seq: 2 })
+        })
+        return fulfillJson(route, queued, 202)
       }
-      state.session = session({ status: 'completed', active_run_id: null, last_run_id: 'run-dry', last_seq: 2 })
-      state.events = [
-        event(1, 'run.created', { attempt: 1, dry_run: true }, 'event-dry'),
-        event(2, 'tool.simulated', { result: { content: '仅模拟，不写正式用例或产物' } }, 'event-simulated'),
-      ]
-      state.drafts = []
-      state.actions = []
-      return fulfillJson(route, run({ id: 'run-dry', input: body.input, dry_run: true, revision_of_action_id: null }), 201)
+      const queued = run({
+        id: 'run-dry', input: body.input, dry_run: true, revision_of_action_id: null,
+        status: 'queued', started_at: null, finished_at: null, input_tokens: 0, output_tokens: 0,
+      })
+      state.lastRun = queued
+      state.session = session({ status: 'queued', active_run_id: 'run-dry', last_run_id: 'run-dry', last_seq: 0 })
+      void gates?.dryRunSucceeded.passed.then(() => {
+        state.lastRun = { ...queued, status: 'succeeded', started_at: NOW, finished_at: NOW }
+        state.session = session({ status: 'completed', active_run_id: null, last_run_id: 'run-dry', last_seq: 2 })
+      })
+      return fulfillJson(route, queued, 202)
     }
     if (path === `/agent-sessions/${SESSION_ID}/files` && method === 'POST') {
       const contentType = request.headers()['content-type'] ?? ''
@@ -252,18 +273,18 @@ async function installApi(page: Page, state: MockState, existingSessions: Array<
   })
 }
 
-async function openPage(page: Page, path: string, state: MockState, theme: 'light' | 'dark' = 'light', sessions: Array<Record<string, unknown>> = []) {
+async function openPage(page: Page, path: string, state: MockState, theme: 'light' | 'dark' = 'light', sessions: Array<Record<string, unknown>> = [], gates?: CaseDesignerLifecycleGates) {
   await page.addInitScript(({ script, selectedTheme }) => {
     localStorage.setItem('litmus.theme', selectedTheme)
     const install = new Function(script)
     install()
   }, { script: controllableEventSourceScript, selectedTheme: theme })
-  await installApi(page, state, sessions)
+  await installApi(page, state, sessions, gates)
   await page.goto(path)
 }
 
-async function openReview(page: Page, state: MockState, theme: 'light' | 'dark' = 'light') {
-  await openPage(page, `/projects/${PROJECT_ID}/agent-sessions/${SESSION_ID}`, state, theme)
+async function openReview(page: Page, state: MockState, theme: 'light' | 'dark' = 'light', gates?: CaseDesignerLifecycleGates) {
+  await openPage(page, `/projects/${PROJECT_ID}/agent-sessions/${SESSION_ID}`, state, theme, [], gates)
   await expect(page.getByRole('heading', { name: 'Agent Session 设计审批' })).toBeVisible()
 }
 
@@ -275,7 +296,8 @@ async function selectElementPlus(page: Page, formLabel: string, option: string) 
 
 test('case designer review gates case writes, reviews two drafts, revises and reconnects SSE without duplicates', async ({ page }) => {
   const state = initialState()
-  await openReview(page, state)
+  const gates = createLifecycleGates()
+  await openReview(page, state, 'light', gates)
 
   await expect(page.getByTestId('revision-2')).toHaveText('1')
   await expect(page.getByTestId('case-draft-2')).toBeVisible()
@@ -286,13 +308,31 @@ test('case designer review gates case writes, reviews two drafts, revises and re
   expect(state.caseDecisions).toHaveLength(0)
 
   await page.getByTestId('approve-plan').click()
+  await expect(page.locator('.plan-review')).toContainText('已批准，等待服务端执行；已审批参数不可编辑。')
+  await expect(page.getByTestId('approve-1')).toHaveCount(0)
+  await expect(page.getByTestId('approve-2')).toHaveCount(0)
+  expect(state.actions[0].status).toBe('approved')
+  gates.planExecuted.release()
+  await page.reload()
   await expect(page.getByTestId('approve-1')).toBeVisible()
   await expect(page.getByTestId('approve-2')).toBeVisible()
 
   await page.getByTestId('approve-1').click()
+  await expect(page.getByTestId('case-draft-1')).toContainText('已批准')
+  await expect(page.getByTestId('case-draft-1')).not.toContainText('已创建用例')
+  await expect(page.getByTestId('approve-2')).toBeVisible()
+  expect(state.drafts[0]).toMatchObject({ case_id: null, case_no: null, action: { status: 'approved' } })
+  gates.caseExecuted['1']!.release()
+  await page.reload()
   await expect(page.getByTestId('case-draft-1')).toContainText('P1-TC-001')
   await expect(page.getByTestId('approve-2')).toBeVisible()
+
   await page.getByTestId('approve-2').click()
+  await expect(page.getByTestId('case-draft-2')).toContainText('已批准')
+  await expect(page.getByTestId('case-draft-2')).not.toContainText('已创建用例')
+  expect(state.drafts[1]).toMatchObject({ case_id: null, case_no: null, action: { status: 'approved' } })
+  gates.caseExecuted['2']!.release()
+  await page.reload()
   await expect(page.getByTestId('case-draft-2')).toContainText('P1-TC-002')
   expect(state.caseDecisions.map((item) => item.action_id)).toEqual(['1', '2'])
 
@@ -304,7 +344,20 @@ test('case designer review gates case writes, reviews two drafts, revises and re
   await expect(page.getByTestId('clarify-action-2')).toBeVisible()
   await page.getByTestId('clarify-action-2').click()
   await page.getByTestId('clarification-input').fill('请补充退出后的缓存检查')
+  const createRunResponse = page.waitForResponse((response) =>
+    response.request().method() === 'POST' && response.url().endsWith(`/api/v1/agent-sessions/${SESSION_ID}/runs`))
   await page.getByTestId('clarification-submit').click()
+  const createdRunResponse = await createRunResponse
+  expect(createdRunResponse.status()).toBe(202)
+  expect(await createdRunResponse.json()).toMatchObject({ id: 'run-2', status: 'queued', finished_at: null })
+  await expect(page.locator('.run-state')).toContainText('waiting_approval')
+  await expect(page.getByTestId('revision-2')).toHaveText('1')
+  expect(state.session).toMatchObject({ status: 'queued', active_run_id: 'run-2' })
+  expect(state.drafts[1].action.revision).toBe(1)
+  expect(state.lastRun).toMatchObject({ status: 'queued' })
+
+  gates.revisionWaitingApproval.release()
+  await page.reload()
   await expect(page.getByTestId('revision-2')).toHaveText('2')
 
   state.events.push(
@@ -408,14 +461,28 @@ test('case designer review disables all write operations after approval expiry',
 
 test('case designer review requires explicit dry-run confirmation and sends a simulated run', async ({ page }) => {
   const state = initialState({ session: session({ status: 'idle', active_run_id: null, last_run_id: null, last_seq: 0 }), actions: [], drafts: [], events: [] })
-  await openReview(page, state)
+  const gates = createLifecycleGates()
+  await openReview(page, state, 'light', gates)
   await page.getByTestId('clarification-input').fill('只模拟登录设计')
   await page.getByTestId('dry-run').check()
   await page.getByTestId('clarification-submit').click()
   await expect(page.getByRole('alert')).toContainText('请确认 Dry-run')
   expect(state.runRequests).toHaveLength(0)
   await page.getByTestId('dry-run-confirm').check()
+  const createRunResponse = page.waitForResponse((response) =>
+    response.request().method() === 'POST' && response.url().endsWith(`/api/v1/agent-sessions/${SESSION_ID}/runs`))
   await page.getByTestId('clarification-submit').click()
+  const createdRunResponse = await createRunResponse
+  expect(createdRunResponse.status()).toBe(202)
+  expect(await createdRunResponse.json()).toMatchObject({ id: 'run-dry', status: 'queued', finished_at: null })
+  await expect(page.locator('.run-state')).toContainText('running')
+  expect(state.session).toMatchObject({ status: 'queued', active_run_id: 'run-dry' })
+  expect(state.lastRun).toMatchObject({ status: 'queued' })
+  gates.dryRunSucceeded.release()
+  state.events = [
+    event(1, 'run.created', { attempt: 1, dry_run: true }, 'event-dry'),
+    event(2, 'tool.simulated', { result: { content: '仅模拟，不写正式用例或产物' } }, 'event-simulated'),
+  ]
   await page.evaluate(({ created, simulated }) => {
     window.__litmusTestEventSource.emitNamed('run.created', created, 0)
     window.__litmusTestEventSource.emitNamed('tool.simulated', simulated, 0)
@@ -425,6 +492,8 @@ test('case designer review requires explicit dry-run confirmation and sends a si
   })
   await expect(page.getByText('Dry-run · 仅模拟', { exact: true })).toBeVisible()
   await expect(page.getByText('仅模拟，不写正式用例或产物', { exact: true })).toBeVisible()
+  await expect(page.locator('.run-state')).toContainText('completed')
+  expect(state.lastRun).toMatchObject({ status: 'succeeded', finished_at: NOW })
   expect(state.runRequests).toHaveLength(1)
   expect(state.runRequests[0]).toMatchObject({ input: '只模拟登录设计', dry_run: true })
   expect(state.caseDecisions).toHaveLength(0)
