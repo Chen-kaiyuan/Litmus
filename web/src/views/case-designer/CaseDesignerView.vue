@@ -53,6 +53,8 @@ const composer = ref<InstanceType<typeof RunComposer> | null>(null)
 
 let bootEpoch = 0
 let refreshEpoch = 0
+let createOperation = 0
+let cancelOperation = 0
 let ready = false
 let deltaSource: EventSource | null = null
 
@@ -89,6 +91,10 @@ watch(() => eventStore.lastSeq, (next, previous) => {
 
 onUnmounted(() => {
   bootEpoch += 1
+  createOperation += 1
+  cancelOperation += 1
+  submitting.value = false
+  cancelling.value = false
   ready = false
   deltaSource?.close()
   deltaSource = null
@@ -98,6 +104,10 @@ onUnmounted(() => {
 async function boot(): Promise<void> {
   const epoch = ++bootEpoch
   refreshEpoch += 1
+  createOperation += 1
+  cancelOperation += 1
+  submitting.value = false
+  cancelling.value = false
   ready = false
   deltaSource?.close()
   deltaSource = null
@@ -229,6 +239,10 @@ function upsertRun(run: AgentRun): void {
 
 async function handleCreate(request: { input: string; dryRun: boolean; revisionOfActionId?: string }): Promise<void> {
   if (!canSubmitRun.value || submitting.value) return
+  const epoch = bootEpoch
+  const id = sessionId.value
+  const operation = ++createOperation
+  const isCurrent = () => epoch === bootEpoch && id === sessionId.value && operation === createOperation
   submitting.value = true
   error.value = ''
   try {
@@ -238,29 +252,35 @@ async function handleCreate(request: { input: string; dryRun: boolean; revisionO
       dry_run: request.dryRun,
     }
     if (request.revisionOfActionId) body.revision_of_action_id = request.revisionOfActionId
-    const created = await createAgentRun(sessionId.value, body)
+    const created = await createAgentRun(id, body)
+    if (!isCurrent()) return
     upsertRun(created)
     composer.value?.reset()
     await refreshCanonical()
   } catch (err) {
-    error.value = errorMessage(err)
+    if (isCurrent()) error.value = errorMessage(err)
   } finally {
-    submitting.value = false
+    if (isCurrent()) submitting.value = false
   }
 }
 
 async function handleCancel(): Promise<void> {
   if (!canCancel.value || cancelling.value) return
+  const epoch = bootEpoch
+  const id = sessionId.value
+  const operation = ++cancelOperation
+  const isCurrent = () => epoch === bootEpoch && id === sessionId.value && operation === cancelOperation
   cancelling.value = true
   error.value = ''
   try {
-    const cancelled = await cancelAgentRun(sessionId.value)
+    const cancelled = await cancelAgentRun(id)
+    if (!isCurrent()) return
     upsertRun(cancelled)
     await refreshCanonical()
   } catch (err) {
-    error.value = errorMessage(err)
+    if (isCurrent()) error.value = errorMessage(err)
   } finally {
-    cancelling.value = false
+    if (isCurrent()) cancelling.value = false
   }
 }
 

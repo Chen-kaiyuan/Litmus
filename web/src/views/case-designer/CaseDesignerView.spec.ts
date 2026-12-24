@@ -23,6 +23,7 @@ import type {
 } from '@/api/caseDesigner'
 import { request, requestBlob } from '@/api/http'
 import type { ProjectInfo } from '@/api/types'
+import { useCaseDesignerStore } from '@/stores/caseDesigner'
 import { useProjectsStore } from '@/stores/projects'
 
 import CaseDesignerView from './CaseDesignerView.vue'
@@ -269,6 +270,20 @@ async function flush(): Promise<void> {
     await Promise.resolve()
     await nextTick()
   }
+}
+
+function deferred<T>(): {
+  promise: Promise<T>
+  resolve: (value: T) => void
+  reject: (reason: Error) => void
+} {
+  let resolve!: (value: T) => void
+  let reject!: (reason: Error) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
 }
 
 async function mountView(flushAfter = true): Promise<{ app: App; container: HTMLElement }> {
@@ -564,6 +579,174 @@ describe('CaseDesignerView 交互式审批工作流', () => {
 
     expect(container.querySelector('.run-controls code')?.textContent).toBe('running')
     expect(container.querySelector('.cancel-persisted')).toBeNull()
+  })
+
+  it('deferred create 挂起时切换 Session，B 控件可用且 A 成功不写 B store/composer', async () => {
+    currentSession = session({ status: 'idle', active_run_id: null, last_run_id: null })
+    currentActions = []
+    currentDrafts = []
+    currentEvents = []
+    currentFiles = []
+    const pendingA = deferred<AgentRun>()
+    vi.mocked(getAgentSession).mockImplementation(async (id) => id === 'session-1'
+      ? currentSession
+      : session({ id: 'session-2', status: 'idle', active_run_id: null, last_run_id: null, last_seq: 0 }))
+    vi.mocked(listAgentEvents).mockImplementation(async (id) => ({ items: id === 'session-2' ? [] : currentEvents }))
+    vi.mocked(createAgentRun).mockReturnValueOnce(pendingA.promise)
+    const { container } = await mountView()
+    await input(container, '消息或追问', 'A 的创建请求')
+    await click(container, '创建 Run')
+    expect(button(container, '正在创建 Run').disabled).toBe(true)
+    expect(createAgentRun).toHaveBeenCalledWith('session-1', expect.anything())
+
+    route.params = { projectId: 'p1', sessionId: 'session-2' }
+    route.path = '/projects/p1/agent-sessions/session-2'
+    await flush()
+    expect(container.textContent).toContain('Session session-2')
+    expect(button(container, '创建 Run').disabled).toBe(false)
+    await input(container, '消息或追问', 'B 的草稿必须保留')
+
+    pendingA.resolve(run({ id: 'run-a', session_id: 'session-1', input: 'A 的创建请求' }))
+    await flush()
+
+    expect(useCaseDesignerStore().session?.id).toBe('session-2')
+    expect(useCaseDesignerStore().runs.map((item) => item.id)).not.toContain('run-a')
+    expect((field(container, '消息或追问') as HTMLTextAreaElement).value).toBe('B 的草稿必须保留')
+    expect(container.textContent).not.toContain('A 的创建请求')
+    expect(container.querySelector('.page-error')).toBeNull()
+    expect(button(container, '创建 Run').disabled).toBe(false)
+  })
+
+  it('deferred create 在新 Session 中失败后不写 B error，也不清理 B 的新操作 pending', async () => {
+    currentSession = session({ status: 'idle', active_run_id: null, last_run_id: null })
+    currentActions = []
+    currentDrafts = []
+    currentEvents = []
+    currentFiles = []
+    const pendingA = deferred<AgentRun>()
+    const pendingB = deferred<AgentRun>()
+    let sessionB = session({ id: 'session-2', status: 'idle', active_run_id: null, last_run_id: null, last_seq: 0 })
+    vi.mocked(listAgentEvents).mockImplementation(async (id) => ({ items: id === 'session-2' ? [] : currentEvents }))
+    vi.mocked(getAgentSession).mockImplementation(async (id) => id === 'session-1' ? currentSession : sessionB)
+    vi.mocked(createAgentRun).mockImplementation((id) => id === 'session-1' ? pendingA.promise : pendingB.promise)
+    const { container } = await mountView()
+    await input(container, '消息或追问', 'A 请求')
+    await click(container, '创建 Run')
+
+    route.params = { projectId: 'p1', sessionId: 'session-2' }
+    route.path = '/projects/p1/agent-sessions/session-2'
+    await flush()
+    await input(container, '消息或追问', 'B 请求')
+    await click(container, '创建 Run')
+    expect(button(container, '正在创建 Run').disabled).toBe(true)
+
+    pendingA.reject(new Error('A create failed'))
+    await flush()
+
+    expect(container.querySelector('.page-error')).toBeNull()
+    expect(container.textContent).not.toContain('A create failed')
+    expect(button(container, '正在创建 Run').disabled).toBe(true)
+    expect(useCaseDesignerStore().session?.id).toBe('session-2')
+
+    sessionB = session({ id: 'session-2', status: 'queued', active_run_id: 'run-b', last_run_id: 'run-b' })
+    pendingB.resolve(run({ id: 'run-b', session_id: 'session-2', input: 'B 请求' }))
+    await flush()
+    expect(useCaseDesignerStore().runs.map((item) => item.id)).toEqual(['run-b'])
+  })
+
+  it('B 刷新失败后 deferred A create 成功也不遗留 A Run', async () => {
+    currentSession = session({ status: 'idle', active_run_id: null, last_run_id: null })
+    currentActions = []
+    currentDrafts = []
+    currentEvents = []
+    currentFiles = []
+    const pendingA = deferred<AgentRun>()
+    vi.mocked(createAgentRun).mockReturnValueOnce(pendingA.promise)
+    vi.mocked(getAgentSession).mockImplementation(async (id) => {
+      if (id === 'session-2') throw new Error('B refresh failed')
+      return currentSession
+    })
+    const { container } = await mountView()
+    await input(container, '消息或追问', 'A 请求')
+    await click(container, '创建 Run')
+
+    route.params = { projectId: 'p1', sessionId: 'session-2' }
+    route.path = '/projects/p1/agent-sessions/session-2'
+    await flush()
+    expect(container.querySelector('.page-error')?.textContent).toContain('B refresh failed')
+
+    pendingA.resolve(run({ id: 'run-a', session_id: 'session-1', input: 'A 请求' }))
+    await flush()
+
+    expect(useCaseDesignerStore().runs).toEqual([])
+    expect(useCaseDesignerStore().session).toBeNull()
+    expect(container.textContent).not.toContain('A 请求')
+    expect(container.querySelector('.page-error')?.textContent).toBe('B refresh failed')
+  })
+
+  it('deferred cancel 挂起时切换 Session，B 可打断且 A 成功不写 B store/error/pending', async () => {
+    currentSession = session({ status: 'running' })
+    currentActions = [planAction()]
+    currentDrafts = []
+    currentFiles = []
+    const pendingA = deferred<AgentRun>()
+    const pendingB = deferred<AgentRun>()
+    vi.mocked(getAgentSession).mockImplementation(async (id) => id === 'session-1'
+      ? currentSession
+      : session({ id: 'session-2', status: 'running', active_run_id: 'run-b', last_run_id: 'run-b' }))
+    vi.mocked(cancelAgentRun).mockImplementation((id) => id === 'session-1' ? pendingA.promise : pendingB.promise)
+    const { container } = await mountView()
+    await click(container, '打断运行')
+    expect(button(container, '正在提交打断').disabled).toBe(true)
+    expect(cancelAgentRun).toHaveBeenCalledWith('session-1')
+
+    route.params = { projectId: 'p1', sessionId: 'session-2' }
+    route.path = '/projects/p1/agent-sessions/session-2'
+    await flush()
+    expect(container.textContent).toContain('Session session-2')
+    expect(button(container, '打断运行').disabled).toBe(false)
+    await click(container, '打断运行')
+    expect(button(container, '正在提交打断').disabled).toBe(true)
+
+    pendingA.resolve(run({ id: 'run-a', session_id: 'session-1', status: 'cancelling', cancel_requested: true }))
+    await flush()
+
+    expect(useCaseDesignerStore().session?.id).toBe('session-2')
+    expect(useCaseDesignerStore().runs.map((item) => item.id)).not.toContain('run-a')
+    expect(container.querySelector('.page-error')).toBeNull()
+    expect(button(container, '正在提交打断').disabled).toBe(true)
+
+    pendingB.resolve(run({ id: 'run-b', session_id: 'session-2', status: 'cancelling', cancel_requested: true }))
+    await flush()
+    expect(useCaseDesignerStore().runs.map((item) => item.id)).toEqual(['run-b'])
+  })
+
+  it('deferred cancel 在新 Session 中失败后不写 B error，B 控件保持服务派生状态', async () => {
+    currentSession = session({ status: 'running' })
+    currentActions = [planAction()]
+    currentDrafts = []
+    currentFiles = []
+    const pendingA = deferred<AgentRun>()
+    vi.mocked(getAgentSession).mockImplementation(async (id) => id === 'session-1'
+      ? currentSession
+      : session({ id: 'session-2', status: 'running', active_run_id: 'run-b', last_run_id: 'run-b' }))
+    vi.mocked(cancelAgentRun).mockReturnValueOnce(pendingA.promise)
+    const { container } = await mountView()
+    await click(container, '打断运行')
+
+    route.params = { projectId: 'p1', sessionId: 'session-2' }
+    route.path = '/projects/p1/agent-sessions/session-2'
+    await flush()
+    expect(button(container, '打断运行').disabled).toBe(false)
+
+    pendingA.reject(new Error('A cancel failed'))
+    await flush()
+
+    expect(container.querySelector('.page-error')).toBeNull()
+    expect(container.textContent).not.toContain('A cancel failed')
+    expect(useCaseDesignerStore().session?.id).toBe('session-2')
+    expect(useCaseDesignerStore().runs).toEqual([])
+    expect(button(container, '打断运行').disabled).toBe(false)
   })
 
   it('Dry-run 在创建前要求明确确认，创建后显示醒目的仅模拟徽标', async () => {
