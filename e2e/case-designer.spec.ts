@@ -1,13 +1,42 @@
 import { expect, test, type Page, type Route } from '@playwright/test'
 
 import { controllableEventSourceScript } from './support/eventsource'
-import { createLifecycleGates, type CaseDesignerLifecycleGates } from './support/lifecycle'
 
 const NOW = '2026-12-24T00:00:00Z'
 const SESSION_ID = 'session-1'
 const PROJECT_ID = 'p1'
 const PRD_REF = 'https://prd.example.test/login'
 const FIGMA_REF = 'https://www.figma.com/design/login?node-id=1-2'
+
+interface TestGate {
+  readonly passed: Promise<void>
+  release(): void
+}
+
+function createTestGate(): TestGate {
+  let release!: () => void
+  const passed = new Promise<void>((resolve) => { release = resolve })
+  return { passed, release }
+}
+
+interface CaseDesignerLifecycleGates {
+  planExecuted: TestGate
+  caseExecuted: Record<string, TestGate>
+  revisionWaitingApproval: TestGate
+  dryRunSucceeded: TestGate
+}
+
+function createLifecycleGates(): CaseDesignerLifecycleGates {
+  return {
+    planExecuted: createTestGate(),
+    caseExecuted: {
+      1: createTestGate(),
+      2: createTestGate(),
+    },
+    revisionWaitingApproval: createTestGate(),
+    dryRunSucceeded: createTestGate(),
+  }
+}
 
 interface MockState {
   session: Record<string, unknown>
