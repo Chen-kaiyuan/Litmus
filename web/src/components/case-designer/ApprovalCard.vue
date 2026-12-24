@@ -68,7 +68,7 @@ async function decide(decision: 'approved' | 'rejected'): Promise<void> {
     <p v-if="action.status === 'superseded'" class="closed-hint">该计划 revision 已被追问取代，不可执行。</p>
     <p v-if="error" role="alert">{{ error }}</p>
     <div v-if="action.status === 'pending'" class="approval-actions">
-      <button type="button" class="approve-action" :disabled="!canWrite || deciding" @click="decide('approved')">批准计划</button>
+      <button type="button" class="approve-action" data-testid="approve-plan" :disabled="!canWrite || deciding" @click="decide('approved')">批准计划</button>
       <button type="button" class="reject-action" :disabled="!canWrite || deciding" @click="decide('rejected')">拒绝计划</button>
       <button type="button" class="revise-action" :disabled="!canWrite || deciding" @click="emit('revise', action)">追问修订计划</button>
     </div>

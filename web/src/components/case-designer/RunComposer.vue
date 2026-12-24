@@ -68,7 +68,7 @@ defineExpose({ reset })
     <h2>消息与追问</h2>
     <label>
       <span>消息或追问</span>
-      <textarea v-model="message" rows="4" :disabled="submitting" placeholder="描述要设计的用例，或针对所选 Action 追问修订" />
+      <textarea v-model="message" rows="4" data-testid="clarification-input" :disabled="submitting" placeholder="描述要设计的用例，或针对所选 Action 追问修订" />
     </label>
     <label>
       <span>追问来源 Action</span>
@@ -87,18 +87,18 @@ defineExpose({ reset })
       仅发送追问消息并携带 revision_of_action_id={{ revisionActionId }}；新参数由后续模型 tool call 形成，前端不会修改 PendingAction。
     </p>
     <label class="dry-run-toggle">
-      <input v-model="dryRun" type="checkbox" :disabled="submitting">
+      <input v-model="dryRun" type="checkbox" data-testid="dry-run" :disabled="submitting">
       <span>Dry-run（仅模拟，不写用例）</span>
     </label>
     <div v-if="dryRun" class="dry-run-confirmation">
       <strong>Dry-run 仅模拟工具调用，不创建正式用例或产物。</strong>
       <label>
-        <input v-model="dryRunConfirmed" type="checkbox" :disabled="submitting">
+        <input v-model="dryRunConfirmed" type="checkbox" data-testid="dry-run-confirm" :disabled="submitting">
         <span>确认 Dry-run 不会创建正式用例或产物</span>
       </label>
     </div>
     <p v-if="error" role="alert">{{ error }}</p>
-    <button type="button" :disabled="!canSubmit || submitting" @click="submit">
+    <button type="button" data-testid="clarification-submit" :disabled="!canSubmit || submitting" @click="submit">
       {{ submitting ? '正在创建 Run' : '创建 Run' }}
     </button>
   </section>

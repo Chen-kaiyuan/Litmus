@@ -290,7 +290,7 @@ function handleUploaded(): void {
 </script>
 
 <template>
-  <section class="case-designer-page">
+  <section class="case-designer-page" data-testid="case-designer">
     <header class="page-header">
       <div>
         <h1>Agent Session 设计审批</h1>
@@ -305,7 +305,7 @@ function handleUploaded(): void {
     <p v-if="loading" class="loading">正在恢复 Session 与事件快照…</p>
 
     <template v-if="designer.session">
-      <details class="session-pin">
+      <details class="session-pin" data-testid="context-snapshot">
         <summary>钉版与环境快照</summary>
         <VersionPinPanel
           :env-snapshot="designer.session.env_snapshot"
