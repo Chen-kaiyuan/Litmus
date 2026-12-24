@@ -210,10 +210,12 @@ pg_dump "$LITMUS_TEST_POSTGRES_DSN" --file="$backup_dir/litmus-v2-pg-backup.sql"
 | 命令/检查 | 实际结果 |
 | --- | --- |
 | `make generate && make docs-spec-check && go test ./... -count=1 && go vet ./...` | **PASS**；Go 全包测试与 vet 成功。其中新增 PostgreSQL 和三项 live 测试因未配置专用环境而 **SKIP**，不代表外部验收通过。 |
-| `go test -race ./internal/modelgateway ./internal/harness ./internal/service ./internal/api -count=1` | **TIMEOUT / NOT PASS**；`modelgateway`、`harness`、`service` **PASS**。整项运行达到 600 秒前台超时后转入后台，继续等待仍无 `internal/api` 最终结果，随后停止该命令；不得把整项 race 门禁记为 PASS，也没有据此断言 API 测试断言失败。 |
+| `go test -race ./internal/modelgateway ./internal/harness ./internal/service ./internal/api -count=1 -timeout=20m` | **PASS**；四包均成功，退出码 0。`modelgateway=4.080s`、`harness=106.096s`、`service=216.454s`、`api=754.177s`，整项墙钟时间 `756.71s`。`-timeout=20m` 是慢套件的明确硬上限；原命令不带该参数时 Go 默认单包 10 分钟上限不足以完成本次 API 套件，故不标记无参数原命令为 PASS。 |
 | `cd web && npm run generate:api && npm run test -- --run && npm run build && npm audit --audit-level=high` | **PASS**；21 个测试文件、188 个测试通过，生产构建成功，审计报告 `found 0 vulnerabilities`。 |
 | `cd e2e && npm ci && npx playwright install --with-deps chromium && npm test && npm audit --audit-level=high` | **PASS**；Chromium 7 个 Playwright 测试通过，安装与审计成功，审计报告 `found 0 vulnerabilities`。 |
 | `git diff --exit-code -- internal/api/gen.go internal/docssite/assets/openapi.yaml web/src/api/schema.ts` | **PASS**；指定生成物无漂移。 |
+
+race 超时诊断使用工作区外日志和独立硬超时：90 秒、9 分钟、12 分钟三次堆栈都显示测试持续推进，超时点当前测试分别只运行约 1 秒、1 秒、4 秒，工作 goroutine 均为 **runnable**，位于共用测试初始化的默认成本 bcrypt，而非锁等待；三个超时点对应的 `TestAIModelAPICRDAndMaskedSecrets`、`TestGitlabLastWriteWins` 及当前知识库路径没有证据表明发生死锁，其中前两个单测以 race 独立运行分别 **PASS**。随后按完整清单的 137 个顶层 API 测试精确分片为 37/39/27/34，四片均 `go test -race ./internal/api -count=1 -timeout=10m` **PASS**，包内耗时分别为 `141.215s`、`267.825s`、`178.165s`、`211.021s`，合计 `798.226s`。最终上述完整四包组合也 **PASS**，所以根因是 race 下 137 个顺序顶层测试的累计初始化/矩阵测试耗时超过默认 10 分钟，不是 Task 20 新增的竞态或死锁；没有修改既有 API 代码或测试。
 
 ### 9.2 SQLite 备份恢复与空 V2 演练库实测
 
