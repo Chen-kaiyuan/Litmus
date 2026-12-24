@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -188,12 +189,47 @@ func runLiveConversation(t *testing.T, gateway mg.Gateway, config liveGatewayCon
 
 func redactLiveError(err error, config liveGatewayConfig) string {
 	message := err.Error()
-	for _, value := range []string{config.APIKey, config.BaseURL, config.Model} {
+	baseURL := strings.TrimSpace(config.BaseURL)
+	normalizedBaseURL := strings.TrimRight(baseURL, "/")
+	derived := []string{config.APIKey, config.Model, baseURL, normalizedBaseURL}
+	if parsed, parseErr := url.Parse(normalizedBaseURL); parseErr == nil && parsed.Host != "" {
+		derived = append(derived, parsed.Host, parsed.Scheme+"://"+parsed.Host)
+	}
+	for _, value := range derived {
 		if value != "" {
 			message = strings.ReplaceAll(message, value, "[REDACTED]")
 		}
 	}
 	return message
+}
+
+func TestLiveErrorRedactsNormalizedBaseURL(t *testing.T) {
+	config := liveGatewayConfig{
+		BaseURL: "http://127.0.0.1:1/v1//",
+		APIKey:  "litmus-local-redaction-key",
+		Model:   "litmus-local-redaction-model",
+	}
+	gateway, err := mg.NewOpenAIChat(mg.Config{
+		APIFormat: "openai-chat", BaseURL: config.BaseURL, APIKey: config.APIKey, Model: config.Model,
+	}, &http.Client{Timeout: time.Second})
+	if err != nil {
+		t.Fatal("construct local redaction fixture")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, streamErr := runLiveStream(ctx, gateway, liveRequest(config.Model))
+	if streamErr == nil {
+		t.Fatal("local connection failure fixture unexpectedly succeeded")
+	}
+	message := redactLiveError(streamErr, config)
+	for index, secret := range []string{config.APIKey, config.Model, config.BaseURL, strings.TrimRight(config.BaseURL, "/")} {
+		if strings.Contains(message, secret) {
+			t.Fatalf("redacted connection error still contains secret material (index %d)", index)
+		}
+	}
+	if strings.Contains(message, "127.0.0.1:1") {
+		t.Fatal("redacted connection error still exposes the normalized endpoint host")
+	}
 }
 
 func TestLiveOpenAIChat(t *testing.T) {

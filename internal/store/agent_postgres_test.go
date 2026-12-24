@@ -26,6 +26,64 @@ var postgresControlTables = []string{
 	"agent_sessions", "agent_versions", "agents",
 }
 
+func TestAgentPostgresDedicatedSchemaGuard(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		schema string
+	}{
+		{name: "public", schema: "public"},
+		{name: "role shadowing schema", schema: "litmus_release_test"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := verifyPostgresDedicatedSchema(test.schema)
+			if test.schema == "public" && err != nil {
+				t.Fatalf("public schema was rejected: %v", err)
+			}
+			if test.schema != "public" {
+				if err == nil {
+					t.Fatal("non-public current_schema was accepted")
+				}
+				if strings.Contains(err.Error(), test.schema) {
+					t.Fatal("schema rejection error should not repeat connection-specific names")
+				}
+			}
+		})
+	}
+}
+
+func verifyPostgresDedicatedSchema(currentSchema string) error {
+	if currentSchema != "public" {
+		return errors.New("refusing PostgreSQL access: current_schema() must be public")
+	}
+	return nil
+}
+
+func currentPostgresSchema(db *gorm.DB) string {
+	var currentSchema string
+	if err := db.Raw("SELECT current_schema()").Scan(&currentSchema).Error; err != nil {
+		return ""
+	}
+	return currentSchema
+}
+
+func verifyPostgresDedicatedTarget(db *gorm.DB) error {
+	if err := verifyPostgresDedicatedSchema(currentPostgresSchema(db)); err != nil {
+		return err
+	}
+	var existing int64
+	if err := db.Raw(`SELECT count(*) FROM pg_catalog.pg_class AS relations
+		JOIN pg_catalog.pg_namespace AS namespaces ON namespaces.oid = relations.relnamespace
+		WHERE namespaces.nspname = current_schema() AND NOT EXISTS (
+			SELECT 1 FROM pg_catalog.pg_namespace WHERE oid = pg_catalog.pg_my_temp_schema()
+			AND nspname = current_schema())`).Scan(&existing).Error; err != nil {
+		return fmt.Errorf("verify empty current PostgreSQL schema: %w", err)
+	}
+	if existing != 0 {
+		return fmt.Errorf("refusing non-empty database: current schema contains %d relations", existing)
+	}
+	return nil
+}
+
 type postgresFixture struct {
 	db        *gorm.DB
 	project   store.Project
@@ -72,24 +130,28 @@ func TestAgentPostgresReleaseGate(t *testing.T) {
 	if err != nil {
 		t.Fatal("cannot obtain the dedicated PostgreSQL connection pool")
 	}
+	if err := verifyPostgresDedicatedTarget(db); err != nil {
+		_ = sqlDB.Close()
+		t.Fatalf("dedicated PostgreSQL schema safety check failed: %v", err)
+	}
 	sqlDB.SetMaxOpenConns(64)
 	sqlDB.SetMaxIdleConns(16)
 
-	var existing int64
-	if err := db.Raw("SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname = 'public'").Scan(&existing).Error; err != nil {
-		t.Fatalf("verify dedicated empty database: %v", err)
-	}
-	if existing != 0 {
-		t.Fatalf("refusing non-empty database: public schema contains %d tables", existing)
-	}
 	t.Cleanup(func() {
-		var tables []string
-		if err := db.Raw("SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname = 'public' ORDER BY tablename").Scan(&tables).Error; err != nil {
-			t.Errorf("list dedicated test tables for cleanup: %v", err)
+		if err := verifyPostgresDedicatedSchema(currentPostgresSchema(db)); err != nil {
+			t.Errorf("refusing cleanup after schema changed: %v", err)
 		} else {
-			for _, table := range tables {
-				if _, err := sqlDB.Exec("DROP TABLE IF EXISTS " + quotePostgresIdentifier(table) + " CASCADE"); err != nil {
-					t.Errorf("drop dedicated test table %s: %v", table, err)
+			var tables []string
+			if err := db.Raw(`SELECT relations.relname FROM pg_catalog.pg_class AS relations
+				JOIN pg_catalog.pg_namespace AS namespaces ON namespaces.oid = relations.relnamespace
+				WHERE namespaces.nspname = current_schema() AND relations.relkind IN ('r', 'p')
+				ORDER BY relations.relname`).Scan(&tables).Error; err != nil {
+				t.Errorf("list dedicated test tables for cleanup: %v", err)
+			} else {
+				for _, table := range tables {
+					if _, err := sqlDB.Exec("DROP TABLE IF EXISTS " + quotePostgresIdentifier(table) + " CASCADE"); err != nil {
+						t.Errorf("drop dedicated test table %s: %v", table, err)
+					}
 				}
 			}
 		}
@@ -121,7 +183,7 @@ func TestAgentPostgresReleaseGate(t *testing.T) {
 			ColumnName string `gorm:"column:column_name"`
 		}
 		if err := db.Raw(`SELECT table_name, column_name FROM information_schema.columns
-			WHERE table_schema = 'public' AND column_name IN
+			WHERE table_schema = current_schema() AND column_name IN
 			('principal_json', 'model_runtime_snapshot', 'credential_sha256', 'decision_principal_json')
 			ORDER BY table_name, column_name`).Scan(&locations).Error; err != nil {
 			t.Fatal(err)
@@ -490,7 +552,10 @@ func TestAgentPostgresReleaseGate(t *testing.T) {
 	assertPostgresVersion(t, db, 24)
 	for _, table := range postgresControlTables {
 		var count int64
-		if err := db.Raw("SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname='public' AND tablename=?", table).Scan(&count).Error; err != nil {
+		if err := db.Raw(`SELECT count(*) FROM pg_catalog.pg_class AS relations
+			JOIN pg_catalog.pg_namespace AS namespaces ON namespaces.oid = relations.relnamespace
+			WHERE namespaces.nspname = current_schema() AND relations.relname = ?
+			AND relations.relkind IN ('r', 'p')`, table).Scan(&count).Error; err != nil {
 			t.Fatal(err)
 		}
 		if count != 0 {
@@ -855,8 +920,10 @@ func assertPostgresVersion(t *testing.T, db *gorm.DB, want int) {
 func snapshotPostgresV1Counts(t *testing.T, db *gorm.DB) map[string]int64 {
 	t.Helper()
 	var tables []string
-	if err := db.Raw(`SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname='public'
-		AND tablename <> 'schema_migrations' AND tablename NOT IN ? ORDER BY tablename`, postgresControlTables).Scan(&tables).Error; err != nil {
+	if err := db.Raw(`SELECT relations.relname FROM pg_catalog.pg_class AS relations
+		JOIN pg_catalog.pg_namespace AS namespaces ON namespaces.oid = relations.relnamespace
+		WHERE namespaces.nspname = current_schema() AND relations.relkind IN ('r', 'p')
+		AND relations.relname <> 'schema_migrations' AND relations.relname NOT IN ? ORDER BY relations.relname`, postgresControlTables).Scan(&tables).Error; err != nil {
 		t.Fatal(err)
 	}
 	counts := make(map[string]int64, len(tables))
