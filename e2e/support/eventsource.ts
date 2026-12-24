@@ -88,7 +88,7 @@ export const controllableEventSourceScript = String.raw`
     emitNamed(type, payload, index) {
       this.pick(index).emitNamed(type, payload);
     },
-    reconnectWithGap(payload, type = 'assistant.message', index) {
+    reconnectWithGap(payload, type = payload.type, index) {
       this.emitNamed(type, payload, index);
     },
   };

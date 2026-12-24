@@ -307,14 +307,46 @@ test('case designer review gates case writes, reviews two drafts, revises and re
   await page.getByTestId('clarification-submit').click()
   await expect(page.getByTestId('revision-2')).toHaveText('2')
 
+  state.events.push(
+    event(3, 'plan.approved', { action_id: 'plan-1', revision: 1 }),
+    event(4, 'approval.requested', { action_id: '2', revision: 2 }),
+  )
+  let releaseReplay!: () => void
+  const replayResponseGate = new Promise<void>((resolve) => { releaseReplay = resolve })
+  await page.route(new RegExp(`/api/v1/agent-sessions/${SESSION_ID}/events\\?after_seq=2$`), async (route) => {
+    state.replayRequests.push(new URL(route.request().url()).search)
+    await replayResponseGate
+    await fulfillJson(route, { items: state.events.filter((item) => Number(item.seq) > 2) })
+  })
+
   await page.evaluate(() => window.__litmusTestEventSource.closeWithError(0))
   await expect.poll(() => page.evaluate(() => window.__litmusTestEventSource.sources.length)).toBeGreaterThan(2)
   await expect.poll(() => page.evaluate(() => window.__litmusTestEventSource.sources.map((source) => source.url)))
     .toContain(`/api/v1/agent-sessions/${SESSION_ID}/events/stream?after_seq=2`)
-  await page.evaluate((payload) => window.__litmusTestEventSource.reconnectWithGap(payload), event(4, 'approval.requested', { action_id: '2', revision: 2 }))
-  await expect(page.locator('.semantic-event').filter({ has: page.locator('.event-seq', { hasText: '#4' }) })).toHaveCount(1)
+  const liveFourth = event(4, 'approval.requested', { action_id: '2', revision: 2 })
+  const emittedTypes = await page.evaluate((payload) => {
+    const observed: string[] = []
+    const sources = window.__litmusTestEventSource.sources
+    const source = sources[sources.length - 1] as unknown as EventSource
+    source.addEventListener('approval.requested', () => { observed.push('approval.requested') })
+    source.addEventListener('assistant.message', () => { observed.push('assistant.message') })
+    window.__litmusTestEventSource.reconnectWithGap(payload)
+    window.__litmusTestEventSource.reconnectWithGap(payload)
+    return observed
+  }, liveFourth)
+  expect(emittedTypes).toEqual(['approval.requested', 'approval.requested'])
+  await expect.poll(() => state.replayRequests.filter((query) => query.includes('after_seq='))).toEqual(['?after_seq=2'])
+  releaseReplay()
+
+  const timeline = page.locator('.semantic-event')
+  await expect(timeline).toHaveCount(4)
+  await expect(timeline.locator('.event-seq')).toHaveText(['#1', '#2', '#3', '#4'])
+  await expect(timeline.filter({ has: page.locator('.event-seq', { hasText: '#3' }) })).toHaveCount(1)
+  await expect(timeline.filter({ has: page.locator('.event-seq', { hasText: '#4' }) })).toHaveCount(1)
+  await expect(timeline.last()).toContainText('approval.requested')
+  await expect(timeline.last()).toContainText('"revision": 2')
   await expect(page.getByTestId('revision-2')).toHaveText('2')
-  expect(state.replayRequests.some((query) => query.includes('after_seq=2'))).toBe(true)
+  expect(state.replayRequests.filter((query) => query.includes('after_seq='))).toEqual(['?after_seq=2'])
   expect(state.runRequests).toHaveLength(1)
   expect(state.runRequests[0]).toMatchObject({
     input: '请补充退出后的缓存检查', dry_run: false, revision_of_action_id: '2',
