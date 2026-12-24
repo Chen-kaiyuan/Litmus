@@ -202,3 +202,50 @@ pg_dump "$LITMUS_TEST_POSTGRES_DSN" --file="$backup_dir/litmus-v2-pg-backup.sql"
 - 三种真实模型协议的命令、时间和非 SKIP 结果，以及两个 Run 间模型更新/Key 轮换的钉版测试，不记录连接配置或秘密。
 - 数据库/文件/密钥备份位置、备份目录权限、SQLite integrity_check、源库/恢复库行数核对、空 V2 演练库 down 到 24 并重新 up 到 25 的结论。
 - 灰度项目范围、监控观察、V1 回归和项目开关/应用回退演练结论。
+
+### 9.1 2026-12-24 本地实测
+
+执行目录为 V2.0 工作树，基线为 Task 20 指定的 `7153434`。以下均为实际命令结果，不使用历史计划作为证据。
+
+| 命令/检查 | 实际结果 |
+| --- | --- |
+| `make generate && make docs-spec-check && go test ./... -count=1 && go vet ./...` | **PASS**；Go 全包测试与 vet 成功。其中新增 PostgreSQL 和三项 live 测试因未配置专用环境而 **SKIP**，不代表外部验收通过。 |
+| `go test -race ./internal/modelgateway ./internal/harness ./internal/service ./internal/api -count=1` | **TIMEOUT / NOT PASS**；`modelgateway`、`harness`、`service` **PASS**。整项运行达到 600 秒前台超时后转入后台，继续等待仍无 `internal/api` 最终结果，随后停止该命令；不得把整项 race 门禁记为 PASS，也没有据此断言 API 测试断言失败。 |
+| `cd web && npm run generate:api && npm run test -- --run && npm run build && npm audit --audit-level=high` | **PASS**；21 个测试文件、188 个测试通过，生产构建成功，审计报告 `found 0 vulnerabilities`。 |
+| `cd e2e && npm ci && npx playwright install --with-deps chromium && npm test && npm audit --audit-level=high` | **PASS**；Chromium 7 个 Playwright 测试通过，安装与审计成功，审计报告 `found 0 vulnerabilities`。 |
+| `git diff --exit-code -- internal/api/gen.go internal/docssite/assets/openapi.yaml web/src/api/schema.ts` | **PASS**；指定生成物无漂移。 |
+
+### 9.2 SQLite 备份恢复与空 V2 演练库实测
+
+本次使用 `umask 077` 和 `mktemp` 语义的隔离临时目录，实测目录权限为 `0700`；只创建合成测试数据，不触碰开发或生产数据库，不记录绝对数据路径。测试库通过真实迁移 SQL 到达版本 `25`（`dirty=0`），写入 V1 项目、模块、正式用例及版本，以及 Agent、AgentVersion、Session、Run、PendingAction、Event 控制面行。没有启动应用进程；备份前明确关闭全部数据库连接，停机检查 `PRAGMA wal_checkpoint(TRUNCATE)` 返回 `0|0|0`。
+
+通过 SQLite CLI 的 `VACUUM INTO` 生成独立备份，再复制该完整备份为独立恢复库；没有分别复制主库、WAL、SHM。实测结果：
+
+- 备份库和恢复库的 `PRAGMA integrity_check` 均为 `ok`。
+- 源库和恢复库逐表核对共 **40 张表**；按表名排序的 `table|row_count` 清单逐字一致，SHA-256 均为 `251ce5cd9613b8cad029c7ae799145a3b45306f0f2c770dbbc1af2c904fe26fb`。
+- 恢复库中 `projects=1`、`modules=1`、`test_cases=1`、`test_case_versions=1`；`agents/agent_versions/agent_sessions/agent_runs/pending_actions/agent_events` 各为 `1`，`agent_session_files=0`，均与源库一致。
+- 在另一专用 **V2 数据为空**、仅含 V1 样本的 SQLite 演练库中，实际执行 `000025_agent_control_plane.down.sql` 并将版本状态登记为 **24、非 dirty**；七类控制面表均删除，V1 表存在且逐表行数不变。随后仅重放 `000025` up 到 **25、非 dirty**，V1 行数仍不变，历史用例来源列均为 NULL，存量项目开关仍为 false。
+- `go test ./internal/store -run '^(TestMigrateSQLite|TestAgentControlPlaneMigration)$' -count=1 -v` **PASS**，覆盖真实 Store 迁移、V1 来源保持 NULL 和空 V2 down。
+
+**回滚结论**：该隔离 SQLite 样本的一致性备份、独立恢复完整性、逐表保留及空 V2 down/up **PASS**。临时数据已在核验后删除；这不是任何生产实例已备份或已恢复的证明，应用停机/重启、实际备份替换和生产恢复仍须按发布环境单独验收。
+
+PostgreSQL 备份目录仍须执行 `umask 077`、专用 `mktemp` 目录、`pg_dump`、隔离恢复库和逐表行数核对。本机没有 DSN、`psql`/`pg_dump`/Docker，故 PostgreSQL 备份恢复及版本化 down/up 演练为 **BLOCKED / NOT RUN**，不得沿用上述 SQLite PASS。
+
+### 9.3 专用 PostgreSQL 与真实协议发布门禁
+
+新增测试均走生产 Store/Service/Runner/Gateway 路径，不输出 DSN、Base URL、模型名或密钥。无配置时可编译并 SKIP；显式 require 开关缺少任一组配置会非零失败。本地已实测四个 require 开关均会失败关闭，因此不会出现“SKIP 被当作发布 PASS”。
+
+| 门禁 | 本地实际状态 | 专用环境执行入口 |
+| --- | --- | --- |
+| PostgreSQL | **SKIP / 发布 BLOCKED**；无 DSN，且无 PostgreSQL 客户端/备份工具 | 配置 `LITMUS_TEST_POSTGRES_DSN` 和专用空库确认 `LITMUS_TEST_POSTGRES_DEDICATED=1` 后，以 `LITMUS_REQUIRE_POSTGRES=1 go test ./internal/store -run '^TestAgentPostgresReleaseGate$' -count=1 -v` 执行 |
+| OpenAI Chat | **SKIP / 发布 BLOCKED** | 配置 `LITMUS_LIVE_OPENAI_CHAT_{BASE_URL,API_KEY,MODEL}`，以 `LITMUS_REQUIRE_LIVE_OPENAI_CHAT=1 go test ./internal/modelgateway -run '^TestLiveOpenAIChat$' -count=1 -v` 执行 |
+| OpenAI Responses | **SKIP / 发布 BLOCKED** | 配置 `LITMUS_LIVE_OPENAI_RESPONSES_{BASE_URL,API_KEY,MODEL}`，以 `LITMUS_REQUIRE_LIVE_OPENAI_RESPONSES=1 go test ./internal/modelgateway -run '^TestLiveOpenAIResponses$' -count=1 -v` 执行 |
+| Anthropic Messages | **SKIP / 发布 BLOCKED** | 配置 `LITMUS_LIVE_ANTHROPIC_{BASE_URL,API_KEY,MODEL}`，以 `LITMUS_REQUIRE_LIVE_ANTHROPIC=1 go test ./internal/modelgateway -run '^TestLiveAnthropic$' -count=1 -v` 执行 |
+
+PostgreSQL 测试在非空 `public` schema 上拒绝运行，结束后清理专用库对象。其覆盖生产 up 到 25、内嵌 `000025 down.sql` 与版本表同事务回到 24、V1 行数保留、16 并发 Event、竞争审批、租约接管/fencing、取消/超时/追问关闭 pending+approved、Run 先于 PendingAction 的真实行锁等待、条件变化零业务写入、PAT 撤销后的新 Runner 恢复拒绝，以及终态 Run 不恢复动作。上述覆盖是**待执行测试实现**，当前不是实测 PASS。
+
+三组 live 测试分别要求真实 `text → tool_call → tool_result → usage`：首轮 `ToolChoice=required`，第二轮回送相同 `ToolCallID`，检查非空 ToolCallID、ToolResult 回执、最终文本以及两轮非零 `TotalTokens`。只有对应命令退出码为 0 且输出无 `SKIP`/`FAIL`，才能把该组改记为 PASS。
+
+本地 SQLite migration/API 自动化已覆盖默认关闭、全局管理员逐项目开启、禁用后拒绝写路径及空 V2 down/up；真实灰度项目范围、第 7 节指标观察、禁用开关回滚、V1 回归和 PostgreSQL 空 V2 演练库 down 到 24 再 up 25 仍待专用环境证据。已有任何 V2 数据时仍禁止 destructive down，不能用本次隔离测试替代生产数据检查。
+
+**发布结论：BLOCKED。** 在上述 PostgreSQL 与三协议逐组非 SKIP PASS、PostgreSQL 备份恢复、实际灰度/回退证据补齐前，不得宣布 V2.0 发布验收完成。

@@ -5,6 +5,7 @@
 > **状态**：Task 1 验收基线，待 Task 2–20 实现与验证
 > **关联文档**：[V2.0 架构设计与 ADR](superpowers/specs/2026-12-21-litmus-v2-design.md)、[V2.0 总计划](superpowers/plans/2026-12-21-litmus-v2.md)、[V2.0 升级指南](upgrade-v2.0.md)
 > **历史基线**：[V1.1.0 增量 PRD](PRD-v1.1.0.md)
+> **Task 20 证据状态（2026-12-24）**：实际本地命令、SQLite 备份恢复和外部阻塞见 [升级指南 §9](upgrade-v2.0.md#9-task-20-实际验收证据)。当前专用 PostgreSQL 与三组真实协议均为无凭据 SKIP，且 race 整项因 `internal/api` 未在 600 秒内得出最终结果而记为 TIMEOUT / NOT PASS；发布仍为 **BLOCKED**，SKIP 不计为验收 PASS。旧向导仍仅按第 9.6 节采用率门禁弃用，本次证据更新不改变该规则。
 
 本文是 Litmus V2.0 的产品与验收基线。第 8 节的 12 个场景是强制验收集合，每个场景均给出 Given/When/Then 和后续实现 Task。静态 Mockups 只提供视觉 Token，Prototype 只提供交互参考；其中的固定假数据、固定状态或明文秘密展示均不是产品契约。API 字段与路径以 Task 2 冻结的 `api/openapi.yaml` 为准。
 
