@@ -3,6 +3,8 @@
 
   <h1>Litmus</h1>
 
+  <p><strong>中文</strong> · <a href="README.en.md">English</a></p>
+
   <p><strong>面向团队内部的 AI 测试平台</strong></p>
   <p>从 PRD / Figma 到可审计测试用例，再到执行、缺陷与知识沉淀。</p>
   <p>Go 单二进制 · SQLite 默认 / PostgreSQL 可选 · 自托管 · API-first</p>
@@ -265,7 +267,7 @@ go vet ./...
 go test -race ./internal/modelgateway ./internal/harness ./internal/service ./internal/api -count=1 -timeout=20m
 go test -race ./internal/store -count=1 -timeout=10m
 cd web
-npm run test -- --run    # 21 个测试文件、188 项 Vitest 测试
+npm run test -- --run    # 21 个测试文件、189 项 Vitest 测试
 npm run build
 ```
 

@@ -44,9 +44,8 @@
   }
   .brand { display: flex; align-items: center; gap: 8px; min-width: 150px; }
   .brand .logo {
-    width: 26px; height: 26px; border-radius: 7px; background: var(--accent); color: #fff;
-    display: inline-flex; align-items: center; justify-content: center;
-    font-size: 13px; font-weight: 700; letter-spacing: .5px;
+    width: 28px; height: auto; max-height: 28px; object-fit: contain;
+    display: block; flex: none;
   }
   .brand b { font-size: 16px; letter-spacing: .3px; }
   .brand span { color: var(--ink-soft); font-size: 13px; }
@@ -257,7 +256,7 @@
 <body>
 
 <header class="topbar">
-  <div class="brand"><span class="logo">L</span><b>Litmus</b><span>AI 测试平台</span></div>
+  <div class="brand"><img class="logo" src="/favicon.svg" alt=""><b>Litmus</b><span>AI 测试平台</span></div>
   <div class="tb-search">
     <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
     <input id="global-search" type="text" placeholder="搜索 REST API 接口…" autocomplete="off">
