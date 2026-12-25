@@ -1,6 +1,6 @@
 # Litmus
 
-**面向团队内部的 AI 测试平台**：用例库 → AI 生成 → AI 代码分析 → 测试计划执行 → 缺陷管理 → 知识沉淀全流程，单二进制自托管部署。
+**面向团队内部的 AI 测试平台**：用例库 → Case Designer / AI 生成 → AI 代码分析 → 测试计划执行 → 缺陷管理 → 知识沉淀全流程，单二进制自托管部署。
 
 ## 功能特性
 
@@ -8,6 +8,7 @@
 
 - **用例库**：项目 → 模块树 → 用例；步骤表/前置条件/优先级；编号 `{项目短码}-TC-{序号}`（可编辑、项目内唯一）；版本链 + 乐观锁（冲突 409 带差异）、版本 diff 与恢复（历史不破坏）
 - **AI 生成**：PRD（飞书文档 / 上传文件 / 粘贴文本）与 Figma 设计稿可独立或组合输入，二者至少提供一种；创建会话时一次性读取并固化设计上下文与截图，计划、用例草稿及重生成均复用该快照；计划审阅 → 用例草稿审阅两阶段人审，采纳后正式入库；整批重生成；Mock Provider 可无 key 冒烟；含设计输入时必须选择启用视觉能力的模型
+- **Case Designer（V2.0）**：不可变 AgentVersion 与钉版 AgentSession；可恢复 Run、持久 Event 与 SSE 断线续传；PRD/Figma 上下文快照与按当前身份授权的知识检索、八项白名单工具、计划与逐条用例人工审批、追问/取消/超时、dry-run 和 SessionFile 安全上传/下载；项目开关默认关闭且仅全局管理员可开启，关闭后阻止新 Session/Run，历史只读与 V1 功能不受影响
 - **自定义 AI 模型**：管理员在模型注册表中维护多套模型，支持 OpenAI Chat、OpenAI Responses、Anthropic Messages 三种协议；模型 CRUD、启停、唯一默认模型、真实连接测试与视觉能力标记；生成会话可按模型选择，默认模型同时供缺陷分析与代码分析使用；旧单 Provider 配置仅用于 Mock 或空注册表首启种子
 - **AI 代码分析**：粘贴 GitLab MR 地址、分支地址或 IID 发起代码审查（正确性/边界/安全/性能/规范/测试影响六维）；支持 MR 与分支两种输入（分支分析 = 分支 vs 基线分支自 merge-base 起的全量变更，基线可选指定——版本线仓库如与默认分支无共同历史时指定上一版本分支即可——缺省为仓库默认分支，可配合维度圈定 iOS/版本类审查）；异步执行 + 前端轮询；P0~P3 问题分级、自包含 HTML 报告（在线查看/导出）；分析维度（客户端/版本等）字典化配置并随记录快照；问题一键转缺陷草稿；大 diff 截断保护；重新分析保留历史
 - **测试计划与执行**：计划为用例快照（用例后续修改不影响）；步骤级 通过/失败/阻塞/跳过 + 实际结果 + 附件；失败项一键转缺陷草稿
@@ -19,12 +20,12 @@
 - **飞书通知**：缺陷事件（新建/状态/指派）+ 计划完成群通知；两层降级、异步发送失败不阻断
 - **权限体系**：身份权限制——读操作全员登录可用；写/删走身份门（9 资源 × read/write/delete 可配矩阵，身份未配置默认全开）；项目管理（建/删项目、设置、GitLab 映射）仅全局管理员；PAT 个人令牌（scope 可收窄）+ 会话管理（在线查看/强制下线）
 - **系统集成配置**：AI 模型、旧 AI Provider、飞书、GitLab 与 Figma MCP 凭据入库管理（AES-256-GCM 加密、接口脱敏、保存后热重建，无需重启）
-- **开放接口**：全功能 OpenAPI（78 个路径 / 117 个操作）+ MCP endpoint（无状态 JSON-RPC 2.0，15 个工具，PAT 鉴权）+ 开发者文档站 `/docs`（API 参考 + MCP 配置指南 + 版本更新说明，随服务内嵌）；全量审计日志
+- **开放接口**：全功能 OpenAPI（93 个路径 / 136 个操作）+ MCP endpoint（无状态 JSON-RPC 2.0，15 个工具，PAT 鉴权）+ 开发者文档站 `/docs`（API 参考 + MCP 配置指南 + 版本更新说明，随服务内嵌）；全量审计日志
 
 **界面（前端）**
 
 - 登录、工作台首页、项目管理、用例库（模块树导航/编辑器/版本对比/冲突提示）
-- AI 生成向导（计划审阅/草稿审阅）、测试计划与执行页、缺陷列表与详情、缺陷草稿箱
+- AI 生成向导（计划审阅/草稿审阅）、Case Designer（Agent/Session 管理、Run/Event 时间线、计划与用例审批、追问/取消、文件面板）、测试计划与执行页、缺陷列表与详情、缺陷草稿箱
 - AI 分析：代码分析（发起 + 轮询结果表）、分析报告（HTML 报告/问题清单/一键转缺陷）、页面设置（维度字典，admin）
 - 知识库（目录树/文档编辑/版本面板）、看板、环境管理
 - 系统设置：用户/身份字典/会话/个人令牌/AI 模型/系统集成（含 Figma MCP）
@@ -78,7 +79,7 @@ make dev-frontend   # 仅前端（vite dev）
 | 段 | 用途 | 说明 |
 |---|---|---|
 | `server` | 监听地址 | 默认 `:8080` |
-| `database` | 数据库 | `type: sqlite`（默认，`sqlite_path`）/ `postgres`（`postgres_dsn`） |
+| `database` | 数据库 | `type: sqlite`（默认，`sqlite_path`）/ `postgres`（`postgres_dsn`）；PostgreSQL 模式要求应用进程设置 `TZ=UTC` |
 | `ai` | 旧单 Provider / 模型种子 | `type: mock`（本地冒烟，`mock_responses` 注入固定响应）/ `openai-compatible`（base_url/api_key/model/temperature；仅空模型注册表首启种子） |
 | `feishu` | 飞书凭据 | PRD 文档读取 + 群通知共用（应用需 docx 只读 + im:message 权限） |
 | `gitlab` | 双向同步 + 代码分析 SSH 通道 | base_url/api_token（出向）、webhook_secret（入向校验，**只能在此配置**）、ssh_base_url/ssh_key_path（代码分析专用，见下注）；旧单项目映射仅首启迁移用 |
@@ -112,7 +113,7 @@ database:
   postgres_dsn: "host=127.0.0.1 user=litmus password=xxx dbname=litmus port=5432"
 ```
 
-迁移在启动时自动执行（golang-migrate，SQLite/PG 同一套 SQL）；知识库检索在 PG 下走 ILIKE（FTS5 为 SQLite 专属，向量增强见路线图）。
+迁移在启动时自动执行（golang-migrate，SQLite/PG 同一套 SQL）；知识库检索在 PG 下走 ILIKE（FTS5 为 SQLite 专属，向量增强见路线图）。现有迁移使用无时区 `TIMESTAMP`，PostgreSQL 模式要求应用进程全年使用 UTC；启动前设置 `TZ=UTC`，非 UTC 会在建立数据库连接前明确失败，SQLite 不受此限制。
 
 ### 自定义 AI 模型
 
@@ -179,6 +180,16 @@ Content-Type: application/json
 - 设计上下文和截图仅在创建会话时读取一次并随会话固化；后续计划生成、用例草稿生成及计划/用例重生成均复用快照，不再次访问 MCP。
 - 审阅分两个阶段：先勾选测试计划行，再生成并逐条采纳或拒绝用例草稿；采纳后才创建正式用例。
 
+### Case Designer（V2.0）
+
+Case Designer 与原 AI 生成向导并行，提供可恢复、可审计的 Agent 控制面：
+
+- 管理员创建 Agent 时同时发布不可变 v1，后续发布只追加 AgentVersion；新 Session 固定创建时的版本、模型非敏感快照、环境密文快照与工具预算，发布新版本不改写旧 Session。
+- Run 通过持久 Event 记录执行，支持事件列表、`after_seq` 重放与 SSE 断线续传；首个 Run 固化 PRD/Figma 上下文，追问、取消、审批超时和进程重启均走服务端状态机与 fencing 防护。
+- 八项白名单工具受策略约束，读工具可配置 `allow/deny`，计划与正式用例写工具必须经过人工审批；dry-run 调用真实模型但不写正式业务产物。
+- SessionFile 对上传、下载和产物执行大小、扩展名、MIME、SHA 与项目权限校验。项目 `case_designer_enabled` 默认关闭，仅全局管理员可修改；关闭不影响历史只读、V1 生成向导或代码分析。
+- V1 生成会话与代码分析报告通过 Legacy 只读适配显示，不回填伪造 Agent Event。升级、灰度、PostgreSQL UTC 要求和回退步骤见 [V2.0 升级指南](docs/upgrade-v2.0.md)。
+
 ## 目录结构
 
 ```text
@@ -194,8 +205,10 @@ litmus/
 │   ├── feishu/          # 飞书开放 API 客户端
 │   ├── figma/           # Figma design URL 解析 + Streamable HTTP MCP 出站客户端
 │   ├── gitlab/          # GitLab API 客户端
+│   ├── harness/         # V2 Agent 工具执行、审批与恢复循环
 │   ├── mcp/             # MCP endpoint（无状态 JSON-RPC）
 │   ├── middleware/      # 鉴权 / 审计 / 请求日志
+│   ├── modelgateway/    # OpenAI Chat / Responses 与 Anthropic 流式协议适配
 │   ├── service/         # 业务逻辑（权限矩阵在各服务内）
 │   └── store/           # GORM 模型 / 迁移执行 / FTS 检索 / 加密
 ├── migrations/          # golang-migrate SQL（SQLite/PG 通用）
@@ -207,25 +220,31 @@ litmus/
 
 ```bash
 make generate
+make docs-spec-check
 go test ./... -count=1
 go vet ./...
-go test -race ./internal/service -count=1
+go test -race ./internal/modelgateway ./internal/harness ./internal/service ./internal/api -count=1 -timeout=20m
+go test -race ./internal/store -count=1 -timeout=10m
 cd web
-npm run test -- --run    # 当前 132 项 Vitest 测试
+npm run test -- --run    # 当前 21 个测试文件、188 项 Vitest 测试
 npm run build
 ```
 
-也可运行 `make test` 执行 Go 全量与前端测试（首次自动 npm install）。外部依赖全桩化：AI 走 Mock Provider 或 httptest 假服务，GitLab/飞书/Figma MCP 同样无需真实凭据即可全量跑通。
+也可运行 `make test` 执行 Go 全量与前端测试（首次自动 npm install）。外部依赖全桩化：AI 走 Mock Provider 或 httptest 假服务，GitLab/飞书/Figma MCP 同样无需真实凭据即可全量跑通。上述结果只覆盖本地自动化；PostgreSQL 专用库、三协议 live、备份恢复与灰度发布门禁见 [V2.0 升级指南](docs/upgrade-v2.0.md)，Mock 或 SKIP 不计为发布验收通过。
 
 ## API
 
-- **REST 契约**：[api/openapi.yaml](api/openapi.yaml)（78 个路径 / 117 个操作；服务端代码由 oapi-codegen 生成，`make generate` 同步）
+- **REST 契约**：[api/openapi.yaml](api/openapi.yaml)（93 个路径 / 136 个操作；服务端代码由 oapi-codegen 生成，`make generate` 同步）
 - **开发者文档站**：`/docs`——REST API 参考（中文分组、嵌套字段说明、请求/响应示例、cURL 请求窗体，深浅主题）+ MCP 配置指南 + 版本更新说明；随服务端内嵌提供，个人设置页有入口
 - **鉴权**：Web 走 session cookie；API/Agent 走 PAT（`Authorization: Bearer <token>`，个人设置页创建，scope 可收紧）；全局管理与新 PAT 签发仅允许 Web 会话
 - **MCP endpoint**：`POST /api/v1/mcp`（无状态 JSON-RPC 2.0，仅 PAT），AI 工具/本地 Agent 可经 MCP 调用平台 15 个工具（查用例/建缺陷/搜知识库等）
 
 ## 文档
 
+- [docs/PRD-v2.0.md](docs/PRD-v2.0.md) — V2.0 产品需求与验收基线（Case Designer、Agent 控制面、灰度与兼容性）
+- [docs/upgrade-v2.0.md](docs/upgrade-v2.0.md) — V2.0 升级、备份恢复、灰度、回滚与实际发布门禁证据
+- [docs/superpowers/specs/2026-12-21-litmus-v2-design.md](docs/superpowers/specs/2026-12-21-litmus-v2-design.md) — V2.0 架构设计与 ADR
+- [docs/superpowers/plans/2026-12-21-litmus-v2.md](docs/superpowers/plans/2026-12-21-litmus-v2.md) — V2.0 Task1–20 实施计划与完成状态
 - [docs/PRD-v1.1.0.md](docs/PRD-v1.1.0.md) — V1.1.0 产品需求文档（自定义 AI 模型、Figma MCP 与生成流程）
 - [docs/upgrade-v1.1.0.md](docs/upgrade-v1.1.0.md) — V1.1.0 升级指南（配置、迁移与兼容性）
 - [docs/superpowers/specs/2026-12-15-custom-ai-figma-mcp-design.md](docs/superpowers/specs/2026-12-15-custom-ai-figma-mcp-design.md) — V1.1.0 专项设计文档（模型 registry、协议适配、Figma MCP 与设计快照）

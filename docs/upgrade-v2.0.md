@@ -3,10 +3,10 @@
 > **目标版本**：V2.0
 > **日期**：2026-12-21
 > **适用基线**：V1.1.0 / migration version 24
-> **状态**：Task 1 运维基线；实际发布证据由 Task 20 补充
+> **状态**：Task 1–20 已完成实现及本地/隔离验收；2026-12-25 发布门禁证据见第 9 节，实际生产发布环境验收与签署仍待完成
 > **关联文档**：[V2.0 PRD](PRD-v2.0.md)、[V2.0 架构设计与 ADR](superpowers/specs/2026-12-21-litmus-v2-design.md)、[V2.0 总计划](superpowers/plans/2026-12-21-litmus-v2.md)
 
-> **验证边界**：本文在 Task 1 只固化升级与回退契约，不声明迁移、真实 PostgreSQL、真实模型或生产备份已经执行。Task 20 必须补充实际命令结果、备份位置、恢复/回滚结论和非 SKIP 验收证据；证据不得包含 DSN、API Key、Token、Cookie 或敏感响应正文。
+> **验证边界**：第 9 节已记录实际迁移、SQLite/PostgreSQL 备份恢复、真实 PostgreSQL 与三种真实模型协议的非 SKIP 验收结果；不声明生产备份恢复、生产灰度/指标观察/应用回退或实际环境非空 SessionFile 恢复已经签署。证据不得包含 DSN、API Key、Token、Cookie 或敏感响应正文。
 
 ## 1. 升级范围与不变量
 
