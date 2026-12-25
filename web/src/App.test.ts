@@ -34,28 +34,44 @@ vi.mock('@/api/http', () => ({
   errorMessage: () => '',
 }))
 
-describe('App 导航状态', () => {
+function mountApp() {
+  const app = createApp(App)
+  const pinia = createPinia()
+  app.use(pinia)
+  const auth = useAuthStore()
+  auth.user = {
+    id: '1', username: 'admin', display_name: '管理员', job_role: null,
+    is_admin: true, identity_permissions: null,
+  }
+  const projects = useProjectsStore()
+  projects.activeProjectId = 'p1'
+  app.component('RouterView', { template: '<div />' })
+  app.component('RouterLink', { template: '<a><slot /></a>' })
+  const stub = { template: '<div><slot /><slot name="content" /></div>' }
+  for (const name of ['el-container', 'el-aside', 'el-header', 'el-main', 'el-tooltip', 'el-icon', 'el-tag', 'el-menu', 'el-menu-item', 'el-scrollbar', 'el-select', 'el-option', 'el-button']) {
+    app.component(name, stub)
+  }
+  app.directive('loading', {})
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  app.mount(container)
+  return { app, container }
+}
+
+describe('App 品牌与导航状态', () => {
+  it('侧栏使用统一闪电 Logo', () => {
+    const { app, container } = mountApp()
+
+    const logo = container.querySelector<HTMLImageElement>('.rail-brand img')
+    expect(logo?.getAttribute('src')).toBe('/favicon.svg')
+    expect(logo?.getAttribute('alt')).toBe('app.title')
+
+    app.unmount()
+    container.remove()
+  })
+
   it('router.push 返回 navigation failure 时不提前切换 selectedModule', async () => {
-    const app = createApp(App)
-    const pinia = createPinia()
-    app.use(pinia)
-    const auth = useAuthStore()
-    auth.user = {
-      id: '1', username: 'admin', display_name: '管理员', job_role: null,
-      is_admin: true, identity_permissions: null,
-    }
-    const projects = useProjectsStore()
-    projects.activeProjectId = 'p1'
-    app.component('RouterView', { template: '<div />' })
-    app.component('RouterLink', { template: '<a><slot /></a>' })
-    const stub = { template: '<div><slot /><slot name="content" /></div>' }
-    for (const name of ['el-container', 'el-aside', 'el-header', 'el-main', 'el-tooltip', 'el-icon', 'el-tag', 'el-menu', 'el-menu-item', 'el-scrollbar', 'el-select', 'el-option', 'el-button']) {
-      app.component(name, stub)
-    }
-    app.directive('loading', {})
-    const container = document.createElement('div')
-    document.body.appendChild(container)
-    app.mount(container)
+    const { app, container } = mountApp()
     await nextTick()
 
     const buttons = Array.from(container.querySelectorAll('button.rail-item'))

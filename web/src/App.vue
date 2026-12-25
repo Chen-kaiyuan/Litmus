@@ -327,7 +327,9 @@ async function onLogout(): Promise<void> {
   <RouterView v-if="!showChrome" />
   <el-container v-else class="layout">
     <aside class="rail">
-      <RouterLink class="rail-brand" to="/" :title="t('app.title')">L</RouterLink>
+      <RouterLink class="rail-brand" to="/" :title="t('app.title')">
+        <img class="rail-brand-logo" src="/favicon.svg" :alt="t('app.title')">
+      </RouterLink>
       <nav class="rail-nav">
         <el-tooltip v-for="m in railModules" :key="m.key" :content="m.label" placement="right">
           <button class="rail-item" :class="{ active: selectedModule === m.key }" @click="onRailClick(m.key)">
@@ -486,10 +488,15 @@ async function onLogout(): Promise<void> {
   width: 36px;
   height: 36px;
   margin-bottom: 8px;
-  font-size: 18px;
-  font-weight: 700;
-  color: var(--el-color-primary);
   text-decoration: none;
+}
+
+.rail-brand-logo {
+  display: block;
+  width: 32px;
+  height: auto;
+  max-height: 32px;
+  object-fit: contain;
 }
 
 .rail-nav {
