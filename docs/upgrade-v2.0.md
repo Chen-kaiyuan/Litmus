@@ -67,7 +67,7 @@ pg_dump "$LITMUS_TEST_POSTGRES_DSN" --file="$backup_dir/litmus-v2-pg-backup.sql"
 
 ## 3. 执行 000025 升级
 
-1. 确认第 2 节备份和恢复验证完成，保持原 `security.encryption_key` 不变。
+1. 确认第 2 节备份和恢复验证完成，保持原 `security.encryption_key` 不变；PostgreSQL 部署同时确认应用与验收进程设置 `TZ=UTC`，否则连接前会明确失败。
 2. 部署兼容 V2.0 的应用并启动，由现有 `store.Migrate` 按顺序应用尚未执行的 `000025_agent_control_plane.up.sql`；不要手工跳号或重建 schema。
 3. 检查启动日志和 migration 状态，确认版本到达 **25** 且没有失败或 dirty。
 4. 核对七类控制面表、项目开关、TestCase 四个可空来源列和唯一约束均存在。
@@ -120,11 +120,11 @@ pg_dump "$LITMUS_TEST_POSTGRES_DSN" --file="$backup_dir/litmus-v2-pg-backup.sql"
 
 ### 5.3 强制发布门禁
 
-- [ ] PostgreSQL 专用空库完成 `000025` up、并发事件、竞争审批、approved 未执行动作行锁、取消/超时/追问关闭、租约/fencing、PAT 撤销重启恢复、V1 数据保留与空 V2 数据 down 演练，结果实际 PASS 且非 SKIP。
-- [ ] OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 分别完成真实 text → tool_call → tool_result → usage 测试，结果实际 PASS 且非 SKIP。
-- [ ] `go test ./...`、目标包 race、`go vet`、前端测试/构建、Playwright、OpenAPI/类型生成一致性与依赖安全门禁全部通过。
-- [ ] 真实模型、PostgreSQL 或 V1 回归任一失败时已停止发布；Mock/httptest/page.route 结果未被用来替代真实门禁。
-- [ ] 实际证据已追加到第 9 节，且不含 DSN、密钥、Cookie 或敏感响应。
+- [x] PostgreSQL 专用空库完成 `000025` up、并发事件、竞争审批、approved 未执行动作行锁、取消/超时/追问关闭、租约/fencing、PAT 撤销重启恢复、V1 数据保留与空 V2 数据 down 演练；2026-12-25 在 PostgreSQL 16.16、`TZ=UTC` 下实际 **PASS 且非 SKIP**。
+- [x] OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 分别完成真实 text → tool_call → tool_result → usage 测试；2026-12-25 三组均实际 **PASS 且非 SKIP**。
+- [x] `go test ./...`、目标包 race、`go vet`、前端测试/构建、Playwright、OpenAPI/类型生成一致性与依赖安全门禁全部通过；2026-12-24 完整基线与 2026-12-25 Go/Store race 回归记录见第 9 节。
+- [x] 真实模型、PostgreSQL 或 V1 回归失败时已停止发布并修复后重验；Mock/httptest/page.route 结果未被用来替代真实门禁。
+- [x] 实际证据已追加到第 9 节，且不含 DSN、密钥、Cookie 或敏感响应。
 
 ## 6. 回滚策略
 
@@ -231,23 +231,48 @@ race 超时诊断使用工作区外日志和独立硬超时：90 秒、9 分钟�
 
 **回滚结论**：该隔离 SQLite 样本的一致性备份、独立恢复完整性、逐表保留及空 V2 down/up **PASS**。临时数据已在核验后删除；这不是任何生产实例已备份或已恢复的证明，应用停机/重启、实际备份替换和生产恢复仍须按发布环境单独验收。
 
-PostgreSQL 备份目录仍须执行 `umask 077`、专用 `mktemp` 目录、`pg_dump`、隔离恢复库和逐表行数核对。本机没有 DSN、`psql`/`pg_dump`/Docker，故 PostgreSQL 备份恢复及版本化 down/up 演练为 **BLOCKED / NOT RUN**，不得沿用上述 SQLite PASS。
+2026-12-24 的 PostgreSQL 工具缺失状态仅适用于当时。2026-12-25 已安装隔离 PostgreSQL 16.16 并完成真实门禁、备份恢复，实际结果见 §9.3 和 §9.4；SQLite PASS 未被用作 PostgreSQL 证据。
 
 ### 9.3 专用 PostgreSQL 与真实协议发布门禁
 
-新增测试均走生产 Store/Service/Runner/Gateway 路径，不输出 DSN、Base URL、模型名或密钥。无配置时可编译并 SKIP；显式 require 开关缺少任一组配置会非零失败。本地已实测四个 require 开关均会失败关闭，因此不会出现“SKIP 被当作发布 PASS”。
+新增测试均走生产 Store/Service/Runner/Gateway 路径，不输出 DSN、Base URL、模型名或密钥。无配置时可编译并 SKIP；显式 require 开关缺少任一组配置会非零失败。本地已实测四个 require 开关在**缺少对应配置时**均会失败关闭，因此不会出现“SKIP 被当作发布 PASS”。
 
 | 门禁 | 本地实际状态 | 专用环境执行入口 |
 | --- | --- | --- |
-| PostgreSQL | **SKIP / 发布 BLOCKED**；无 DSN，且无 PostgreSQL 客户端/备份工具 | 配置 `LITMUS_TEST_POSTGRES_DSN` 和专用空库确认 `LITMUS_TEST_POSTGRES_DEDICATED=1` 后，以 `LITMUS_REQUIRE_POSTGRES=1 go test ./internal/store -run '^TestAgentPostgresReleaseGate$' -count=1 -v` 执行 |
-| OpenAI Chat | **SKIP / 发布 BLOCKED** | 配置 `LITMUS_LIVE_OPENAI_CHAT_{BASE_URL,API_KEY,MODEL}`，以 `LITMUS_REQUIRE_LIVE_OPENAI_CHAT=1 go test ./internal/modelgateway -run '^TestLiveOpenAIChat$' -count=1 -v` 执行 |
-| OpenAI Responses | **SKIP / 发布 BLOCKED** | 配置 `LITMUS_LIVE_OPENAI_RESPONSES_{BASE_URL,API_KEY,MODEL}`，以 `LITMUS_REQUIRE_LIVE_OPENAI_RESPONSES=1 go test ./internal/modelgateway -run '^TestLiveOpenAIResponses$' -count=1 -v` 执行 |
-| Anthropic Messages | **SKIP / 发布 BLOCKED** | 配置 `LITMUS_LIVE_ANTHROPIC_{BASE_URL,API_KEY,MODEL}`，以 `LITMUS_REQUIRE_LIVE_ANTHROPIC=1 go test ./internal/modelgateway -run '^TestLiveAnthropic$' -count=1 -v` 执行 |
+| PostgreSQL | **PASS（2026-12-25，非 SKIP）**；PostgreSQL 16.16 专用空库，`TZ=UTC`，整项及 10 个子测试全部通过 | 配置 `LITMUS_TEST_POSTGRES_DSN` 和专用空库确认 `LITMUS_TEST_POSTGRES_DEDICATED=1` 后，以 `TZ=UTC LITMUS_REQUIRE_POSTGRES=1 go test ./internal/store -run '^TestAgentPostgresReleaseGate$' -count=1 -v` 执行 |
+| OpenAI Chat | **PASS（2026-12-25，非 SKIP）**；两轮真实请求完成，测试体 `9.42s` | 配置 `LITMUS_LIVE_OPENAI_CHAT_{BASE_URL,API_KEY,MODEL}`，以 `LITMUS_REQUIRE_LIVE_OPENAI_CHAT=1 go test ./internal/modelgateway -run '^TestLiveOpenAIChat$' -count=1 -v` 执行 |
+| OpenAI Responses | **PASS（2026-12-25，非 SKIP）**；两轮真实请求完成，测试体 `5.60s` | 配置 `LITMUS_LIVE_OPENAI_RESPONSES_{BASE_URL,API_KEY,MODEL}`，以 `LITMUS_REQUIRE_LIVE_OPENAI_RESPONSES=1 go test ./internal/modelgateway -run '^TestLiveOpenAIResponses$' -count=1 -v` 执行 |
+| Anthropic Messages | **PASS（2026-12-25，非 SKIP）**；两轮真实请求完成，测试体 `5.63s` | 配置 `LITMUS_LIVE_ANTHROPIC_{BASE_URL,API_KEY,MODEL}`，以 `LITMUS_REQUIRE_LIVE_ANTHROPIC=1 go test ./internal/modelgateway -run '^TestLiveAnthropic$' -count=1 -v` 执行 |
 
-PostgreSQL 测试在非空 `public` schema 上拒绝运行，结束后清理专用库对象。其覆盖生产 up 到 25、内嵌 `000025 down.sql` 与版本表同事务回到 24、V1 行数保留、16 并发 Event、竞争审批、租约接管/fencing、取消/超时/追问关闭 pending+approved、Run 先于 PendingAction 的真实行锁等待、条件变化零业务写入、PAT 撤销后的新 Runner 恢复拒绝，以及终态 Run 不恢复动作。上述覆盖是**待执行测试实现**，当前不是实测 PASS。
+PostgreSQL 测试在非空 `public` schema 上拒绝运行，结束后清理专用库对象。其覆盖生产 up 到 25、内嵌 `000025 down.sql` 与版本表同事务回到 24、V1 行数保留、16 并发 Event、竞争审批、租约接管/fencing、取消/超时/追问关闭 pending+approved、Run 先于 PendingAction 的真实行锁等待、条件变化零业务写入、PAT 撤销后的新 Runner 恢复拒绝，以及终态 Run 不恢复动作。上述覆盖已于 2026-12-25 在 PostgreSQL 16.16 专用空库以 `TZ=UTC` 实际执行，整项及全部子测试 **PASS 且非 SKIP**。首次在本机 `Asia/Shanghai` 时区执行时，超时关闭和过期租约恢复两个子测试实际 **FAIL**；仅用 `TZ=UTC` 的对照执行全部通过，定位为无时区 `TIMESTAMP` 的往返比较偏移。随后按已批准设计在 `store.Open` 增加连接前 UTC fail-fast，新增非 UTC 回归测试并验证 RED→GREEN，再重跑完整门禁通过；初始失败未被记为 PASS。
 
 三组 live 测试分别要求真实 `text → tool_call → tool_result → usage`：首轮 `ToolChoice=required`，第二轮回送相同 `ToolCallID`，检查非空 ToolCallID、ToolResult 回执、最终文本以及两轮非零 `TotalTokens`。只有对应命令退出码为 0 且输出无 `SKIP`/`FAIL`，才能把该组改记为 PASS。
 
-本地 SQLite migration/API 自动化已覆盖默认关闭、全局管理员逐项目开启、禁用后拒绝写路径及空 V2 down/up；真实灰度项目范围、第 7 节指标观察、禁用开关回滚、V1 回归和 PostgreSQL 空 V2 演练库 down 到 24 再 up 25 仍待专用环境证据。已有任何 V2 数据时仍禁止 destructive down，不能用本次隔离测试替代生产数据检查。
+2026-12-25 已使用同一大模型服务账号及三端共同可用的统一模型逐组实际执行，三组均为 **PASS、非 SKIP、非 Mock**：OpenAI Chat `9.42s`、OpenAI Responses `5.60s`、Anthropic Messages `5.63s`。每组均完成文本先行、一次真实工具调用、相同 ToolCallID 的 ToolResult 回送、最终回执文本及两轮非零 input/output/total usage。提供方、Base URL、模型名和 Key 不写入本文；临时 Key 文件权限为 0600，测试后已删除，仓库与证据中不保存凭据。
 
-**发布结论：BLOCKED。** 在上述 PostgreSQL 与三协议逐组非 SKIP PASS、PostgreSQL 备份恢复、实际灰度/回退证据补齐前，不得宣布 V2.0 发布验收完成。
+本地 SQLite migration/API 自动化与 2026-12-25 隔离真实服务演练共同覆盖默认关闭、全局管理员逐项目开启、禁用后拒绝写路径及空 V2 down/up；隔离实测见 §9.4。生产灰度项目范围、生产指标观察、应用回退和生产数据检查仍须在实际发布环境签署，已有任何 V2 数据时仍禁止 destructive down。
+
+### 9.4 2026-12-25 PostgreSQL 备份恢复与隔离真实服务灰度实测
+
+本次使用 PostgreSQL 16.16 的独立临时实例，仅监听受限 Unix socket，不开放 TCP；应用和测试进程均为 `TZ=UTC`。真实 `server` 进程连接独立应用数据库，启动自动迁移到 **25、非 dirty**，七类控制面表齐全。全部数据均为合成验收数据，不触碰开发或生产实例，证据不记录 DSN、Cookie、API Key、模型响应正文或临时绝对路径。
+
+**真实服务灰度与回退**：
+
+- 两个项目创建时 `case_designer_enabled=false`；开启灰度项目后，对照项目仍保持 false。灰度项目关闭时，使用已创建的合法 Agent 新建 Session 返回 **409**；重新开启后 Session 创建为 **201**、dry-run Run 创建为 **202**。
+- Run 通过真实 server、模型注册表、Gateway 和本地受控 OpenAI Chat SSE fixture 到达 `succeeded`，Session 为 `completed`，输入/输出 token 为 **16/2**。该 fixture 只证明灰度流程与真实 HTTP/Runner/Event 链路，**不计为三协议真实模型门禁**。
+- 持久事件共 **6** 个，依次为 `run.created`、`message.user`、`run.started`、`session.context_ready`、`assistant.message`、`run.succeeded`，seq 为 **1–6**；`after_seq=6` 重放无重复，真实 SSE 连接也按 id 1–6 收到终态事件。dry-run 后 Agent 来源用例为 **0**。
+- 终态后关闭项目开关，新 Session 和新 Run 均返回 **409**；历史 Session、事件列表和 SSE 仍可只读，V1 用例读取为 **200**，新 V1 模块和用例仍创建为 **201**。备份前活跃 Run 为 **0**、两个项目开关均为 false。
+- 此结果是**单项目灰度 + 对照项目的隔离演练**，不是生产灰度、生产指标观察或生产应用回退已完成的证明。
+
+**非空备份、独立恢复与配套密钥**：
+
+- 停止应用和 fixture 后，确认源库没有其他客户端连接；使用 `umask 077`、专用 `mktemp` 目录和 `pg_dump` 生成一致性 plain SQL 备份。实测备份目录为 **0700**，最终 SQL 备份与配套合成加密密钥文件均为 **0600**；脱敏相对位置为 `backup/pg.bySgBw`，SQL SHA-256 为 `b58b82cc455ffcd5d5bb89777a3433168f6b10175538e1a10fd2d736e3a46ea1`。
+- 备份恢复到独立 PostgreSQL 数据库，恢复库 migration 为 **25、非 dirty**。源库/恢复库按表名排序逐表核对共 **40 张表**，`table|row_count` 清单逐字一致，SHA-256 均为 `3a41a1889e384de291f8d253ad2925a585cfb789a7ca1b777a3f520833230227`。其中 `projects=2`、`modules=2`、`test_cases=2`、`test_case_versions=2`，`agents/agent_versions/agent_sessions/agent_runs` 各为 **1**，`agent_events=6`，`pending_actions=0`、`agent_session_files=0`，源库与恢复库一致。
+- 使用恢复库和配套密钥重新启动真实应用后，健康检查、登录、模型列表解密与脱敏、V1 用例、历史 Session/Event 和项目关闭状态读取均 **PASS**；公开模型响应不含 fixture Key。
+- 本次没有产生 SessionFile，故 `data/agent-session-files` 为 **0 个文件**；磁盘文件备份/恢复为 **N/A（未产生文件）**，不宣称已验证非空文件恢复。
+
+**本节结论**：隔离 PostgreSQL 非空备份、独立恢复、逐表保留、配套密钥及应用只读冒烟 **PASS**；真实服务默认关闭、逐项目开关、Run/Event/SSE 观测、项目开关回退和 V1 冒烟 **PASS**。生产备份恢复、生产灰度与非空 SessionFile 恢复仍须按实际环境验收。
+
+本次代码与证据变更后，`make generate && make docs-spec-check && go test ./... -count=1 && go vet ./...` **PASS**，`go test -race ./internal/store -count=1 -timeout=10m` **PASS**（包内 `9.486s`），指定 OpenAPI/类型生成物 diff 为零。UTC 修复的独立规格审查为 **PASS**，独立代码质量审查为 **APPROVED**。
+
+**发布结论：BLOCKED（仅剩实际发布环境验收与签署）。** PostgreSQL 专用库门禁、三组真实协议门禁、本地隔离备份恢复及真实服务灰度/回退均已 **PASS 且非 SKIP**；外部模型协议不再是阻塞项。生产备份恢复、生产灰度/指标观察/应用回退，以及实际环境非空 SessionFile 恢复或明确的零文件 N/A 尚未签署，因此仍不得宣布完整 V2.0 生产发布验收完成。
