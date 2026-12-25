@@ -17,7 +17,7 @@ database:
   type: sqlite
   # type=sqlite 时生效
   sqlite_path: litmus.db
-  # type=postgres 时生效
+  # type=postgres 时生效；进程必须使用 UTC 时区（部署时设置 TZ=UTC），非 UTC 会在连接前拒绝启动
   postgres_dsn: "host=127.0.0.1 user=litmus password=CHANGE_ME dbname=litmus port=5432"
 
 ai:
