@@ -3,8 +3,10 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/driver/postgres"
@@ -27,6 +29,14 @@ func Open(cfg config.DatabaseConfig) (*gorm.DB, error) {
 		dsn := fmt.Sprintf("%s?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_txlock=immediate", cfg.SQLitePath)
 		dialector = sqlite.Open(dsn)
 	case "postgres":
+		// 现有迁移使用 TIMESTAMP（无时区）；非 UTC 进程会改变时间写入/读取后的比较语义。
+		year := time.Now().Year()
+		for _, month := range []time.Month{time.January, time.July} {
+			_, offset := time.Date(year, month, 1, 0, 0, 0, 0, time.Local).Zone()
+			if offset != 0 {
+				return nil, errors.New("PostgreSQL 模式要求进程使用 UTC 时区，请设置 TZ=UTC")
+			}
+		}
 		dialector = postgres.Open(cfg.PostgresDSN)
 	default:
 		return nil, fmt.Errorf("不支持的数据库类型 %q", cfg.Type)

@@ -26,6 +26,20 @@ var postgresControlTables = []string{
 	"agent_sessions", "agent_versions", "agents",
 }
 
+func TestPostgresRejectsNonUTCProcessTimezone(t *testing.T) {
+	previousLocal := time.Local
+	time.Local = time.FixedZone("UTC+8", 8*60*60)
+	t.Cleanup(func() { time.Local = previousLocal })
+
+	db, err := store.Open(config.DatabaseConfig{Type: "postgres", PostgresDSN: "invalid-dsn"})
+	if db != nil {
+		t.Fatal("non-UTC PostgreSQL initialization returned a database handle")
+	}
+	if err == nil || !strings.Contains(err.Error(), "TZ=UTC") {
+		t.Fatalf("non-UTC PostgreSQL initialization error=%v, want explicit TZ=UTC requirement", err)
+	}
+}
+
 func TestAgentPostgresDedicatedSchemaGuard(t *testing.T) {
 	for _, test := range []struct {
 		name   string
