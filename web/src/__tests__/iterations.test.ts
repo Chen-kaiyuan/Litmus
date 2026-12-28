@@ -1,6 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import ElementPlus from 'element-plus'
+import { createPinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import IterationView from '../views/IterationView.vue'
 
@@ -34,7 +35,6 @@ vi.mock('element-plus', async () => {
 describe('iteration API 与页面', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    localStorage.setItem('litmus_current_project_id', '1')
     mocks.request.mockResolvedValue({})
     mocks.listTasks.mockResolvedValue([])
     mocks.getTask.mockResolvedValue({ task: {}, rounds: [] })
@@ -69,7 +69,7 @@ describe('iteration API 与页面', () => {
     const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/projects/:projectId/iterations', component: IterationView }] })
     await router.push('/projects/1/iterations')
     await router.isReady()
-    const wrapper = mount(IterationView, { global: { plugins: [router, ElementPlus] } })
+    const wrapper = mount(IterationView, { global: { plugins: [router, ElementPlus, createPinia()] } })
     await flushPromises()
     await wrapper.findAll('button').find(button => button.text() === '新建迭代任务')?.trigger('click')
     await flushPromises()
@@ -100,7 +100,7 @@ describe('iteration API 与页面', () => {
     const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/projects/:projectId/iterations', component: IterationView }] })
     await router.push('/projects/1/iterations')
     await router.isReady()
-    const wrapper = mount(IterationView, { global: { plugins: [router, ElementPlus] } })
+    const wrapper = mount(IterationView, { global: { plugins: [router, ElementPlus, createPinia()] } })
     await flushPromises()
     expect(wrapper.text()).toContain('自迭代')
     for (const label of ['概览', '运行', '优化', '复盘', '设置']) expect(wrapper.text()).toContain(label)

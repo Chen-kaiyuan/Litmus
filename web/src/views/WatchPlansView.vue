@@ -25,11 +25,14 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { useRoute } from 'vue-router'
+import { useProjectsStore } from '@/stores/projects'
 import { listAgentCatalog, type AgentCatalogItem } from '../api/agents'
 import { listTestEnvs, type ExecutionEnv } from '../api/execution-envs'
 import { advanceWatchRun, cancelWatchRun, completeWatchRun, createWatchPlan, deleteWatchPlan, listWatchPlans, listWatchRuns, setWatchPlanEnabled, startNextWatchRun, triggerWatchPlan, updateWatchPlan, type WatchPlan, type WatchPlanInput, type WatchRun } from '../api/watchplans'
 
-const projectId = localStorage.getItem('litmus_current_project_id') || ''
+const route = useRoute(), projects = useProjectsStore()
+const projectId = computed(() => String(route.params.projectId ?? projects.current?.id ?? ''))
 const tab = ref('plans'), plans = ref<WatchPlan[]>([]), runs = ref<WatchRun[]>([]), agents = ref<AgentCatalogItem[]>([]), envs = ref<ExecutionEnv[]>([])
 const selectedPlan = ref<WatchPlan | null>(null), activeRun = ref<WatchRun | null>(null), editing = ref<WatchPlan | null>(null)
 const agentFilter = ref(''), statusFilter = ref(''), runStatus = ref(''), loading = ref(false), saving = ref(false)
@@ -42,10 +45,10 @@ function errorMessage(err: unknown): string { return err instanceof Error ? err.
 function agentName(id?: string): string { return agents.value.find(agent => agent.id === id)?.name || id || '—' }
 function runTag(status?: string): 'success' | 'danger' | 'info' | 'warning' { return status === 'succeeded' ? 'success' : ['failed','rolled_back','cancelled'].includes(status || '') ? 'danger' : status === 'queued' ? 'info' : 'warning' }
 function isActive(run: WatchRun): boolean { return ['queued','running','precheck','fixing','retesting','publishing'].includes(run.status || '') }
-async function loadPlans(): Promise<void> { loading.value=true; try { plans.value = await listWatchPlans(projectId, agentFilter.value, statusFilter.value) } catch(err) { ElMessage.error(errorMessage(err)) } finally { loading.value=false } }
+async function loadPlans(): Promise<void> { loading.value=true; try { plans.value = await listWatchPlans(projectId.value, agentFilter.value, statusFilter.value) } catch(err) { ElMessage.error(errorMessage(err)) } finally { loading.value=false } }
 async function loadRuns(): Promise<void> { if (!selectedPlan.value) return; try { runs.value = await listWatchRuns(selectedPlan.value.id || '', runStatus.value) } catch(err) { ElMessage.error(errorMessage(err)) } }
 function openEditor(row?: Record<string, unknown>): void { const plan = row as WatchPlan | undefined; editing.value=plan || null; form.value = plan ? { name:plan.name||'',agent_id:plan.agent_id||'',test_env_id:plan.test_env_id||'',trigger_type:plan.trigger_type||'webhook',schedule_type:plan.schedule_type||'fixed',cron_expression:plan.cron_expression||'*/5 * * * *',timezone:plan.timezone||'UTC',window_start:plan.window_start,window_end:plan.window_end,quality_gate:plan.quality_gate||false,enabled:plan.enabled??true } : { name:'',agent_id:'',test_env_id:'',trigger_type:'cron',schedule_type:'cron',cron_expression:'0 0 * * *',timezone:'Asia/Shanghai',quality_gate:false,enabled:true }; workerLabels.value=(plan?.worker_labels||[]).join(','); editorOpen.value=true }
-async function savePlan(): Promise<void> { saving.value=true; try { const body={...form.value,worker_labels:workerLabels.value.split(',').map(v=>v.trim()).filter(Boolean)}; if(editing.value?.id) await updateWatchPlan(editing.value.id,body); else await createWatchPlan(projectId,body); editorOpen.value=false; await loadPlans() } catch(err) { ElMessage.error(errorMessage(err)) } finally { saving.value=false } }
+async function savePlan(): Promise<void> { saving.value=true; try { const body={...form.value,worker_labels:workerLabels.value.split(',').map(v=>v.trim()).filter(Boolean)}; if(editing.value?.id) await updateWatchPlan(editing.value.id,body); else await createWatchPlan(projectId.value,body); editorOpen.value=false; await loadPlans() } catch(err) { ElMessage.error(errorMessage(err)) } finally { saving.value=false } }
 async function togglePlan(row: Record<string,unknown>): Promise<void> { const plan=row as WatchPlan; try { await setWatchPlanEnabled(plan.id||'',!plan.enabled); await loadPlans() } catch(err) { ElMessage.error(errorMessage(err)) } }
 async function removePlan(row: Record<string,unknown>): Promise<void> { const plan=row as WatchPlan; try { await ElMessageBox.confirm(`删除计划「${plan.name}」及其历史？`,'确认删除',{type:'warning'}); await deleteWatchPlan(plan.id||''); if(selectedPlan.value?.id===plan.id){selectedPlan.value=null;runs.value=[]}; await loadPlans() } catch(err) { if(err!=='cancel') ElMessage.error(errorMessage(err)) } }
 function openTrigger(row: Record<string,unknown>): void { selectedPlan.value=row as WatchPlan; triggerForm.event_key=''; triggerInput.value='{}'; triggerOpen.value=true }
@@ -56,6 +59,6 @@ function showEvidence(row: Record<string,unknown>): void { activeRun.value=row a
 function openResult(row: Record<string,unknown>): void { activeRun.value=row as WatchRun; resultSuccess.value=true; resultError.value=''; resultEvidence.value='{}'; resultPhase.value=nextPhases.value[0]||''; resultOpen.value=true }
 async function submitResult(): Promise<void> { if(!activeRun.value?.id)return; try { const evidence=JSON.parse(resultEvidence.value) as Record<string,unknown>; if(selectedPlan.value?.quality_gate){ await advanceWatchRun(activeRun.value.id,{phase:resultPhase.value as 'precheck'|'fix'|'retest'|'publish',success:resultSuccess.value,error_message:resultError.value,evidence,candidate_version:resultPhase.value==='publish'?candidateVersion.value:undefined}) } else { await completeWatchRun(activeRun.value.id,{success:resultSuccess.value,error_message:resultError.value,evidence}) }; resultOpen.value=false; await loadRuns() } catch(err) { ElMessage.error(errorMessage(err)) } }
 async function cancelRun(row: Record<string,unknown>): Promise<void> { try { await cancelWatchRun((row as WatchRun).id||''); await loadRuns() } catch(err) { ElMessage.error(errorMessage(err)) } }
-onMounted(async()=>{ try { [agents.value,envs.value]=await Promise.all([listAgentCatalog(projectId),listTestEnvs(projectId,false)]); await loadPlans() } catch(err) { ElMessage.error(errorMessage(err)) } })
+onMounted(async()=>{ try { [agents.value,envs.value]=await Promise.all([listAgentCatalog(projectId.value),listTestEnvs(projectId.value,false)]); await loadPlans() } catch(err) { ElMessage.error(errorMessage(err)) } })
 </script>
 <style scoped>.watch-page{padding:20px}.page-head,.toolbar{display:flex;gap:12px;align-items:center;justify-content:space-between;margin-bottom:16px}.page-head h2{margin:0}.page-head p{margin:4px 0 0;color:var(--el-text-color-secondary)}.toolbar{justify-content:flex-start;margin-top:16px}.hint{margin-left:10px;color:var(--el-text-color-secondary)}.json{white-space:pre-wrap;word-break:break-all;background:var(--el-fill-color-light);padding:12px;border-radius:6px;max-height:420px;overflow:auto}</style>

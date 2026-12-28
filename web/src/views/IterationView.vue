@@ -115,6 +115,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { useRoute } from 'vue-router'
+import { useProjectsStore } from '@/stores/projects'
 import { listAgentCatalog, type AgentCatalogItem } from '../api/agents'
 import { listEvaluationRuns, listEvaluationSets, type EvalRun, type EvalSet } from '../api/evaluations'
 import { applyIterationRound, checkIterationDrift, createIterationTask, getIterationRound, getIterationTask, listIterationTasks, runIterationRound, type CreateIterationTaskInput, type IterationResult, type IterationRound, type IterationRoundView, type IterationTask } from '../api/iterations'
@@ -122,7 +124,8 @@ import type { components } from '../api/schema'
 
 type Evidence = components['schemas']['EvalEvidence']
 type Dimension = components['schemas']['EvalDimensionResult']
-const projectId = localStorage.getItem('litmus_current_project_id') || ''
+const route = useRoute(), projects = useProjectsStore()
+const projectId = computed(() => String(route.params.projectId ?? projects.current?.id ?? ''))
 const tab = ref('overview')
 const tasks = ref<IterationTask[]>([])
 const selectedTask = ref<IterationTask | null>(null)
@@ -161,9 +164,9 @@ function focusEvidence(result: IterationResult, evidence: Evidence): void {
   void nextTick(() => document.getElementById(`iteration-output-${result.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }))
 }
 async function loadTasks(): Promise<void> {
-  if (!projectId) return
+  if (!projectId.value) return
   loading.value = true
-  try { tasks.value = await listIterationTasks(projectId, '', statusFilter.value) } catch (err) { ElMessage.error(errorMessage(err)) } finally { loading.value = false }
+  try { tasks.value = await listIterationTasks(projectId.value, '', statusFilter.value) } catch (err) { ElMessage.error(errorMessage(err)) } finally { loading.value = false }
 }
 async function selectTask(task: IterationTask | null): Promise<void> {
   if (!task) return
@@ -191,7 +194,7 @@ async function createTask(): Promise<void> {
   saving.value = true
   try {
     const body = { ...createForm.value, judge_model_id: baseline.judge_model_id } as CreateIterationTaskInput
-    const task = await createIterationTask(projectId, body)
+    const task = await createIterationTask(projectId.value, body)
     createOpen.value = false
     ElMessage.success('迭代任务已创建，生产 Agent 未改变')
     await loadTasks()
@@ -229,8 +232,8 @@ async function applyRound(): Promise<void> {
 }
 onMounted(async () => {
   await loadTasks()
-  if (!projectId) return
-  try { [agents.value, evalSets.value] = await Promise.all([listAgentCatalog(projectId), listEvaluationSets(projectId)]) } catch (err) { ElMessage.error(errorMessage(err)) }
+  if (!projectId.value) return
+  try { [agents.value, evalSets.value] = await Promise.all([listAgentCatalog(projectId.value), listEvaluationSets(projectId.value)]) } catch (err) { ElMessage.error(errorMessage(err)) }
 })
 </script>
 

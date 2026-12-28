@@ -1,5 +1,6 @@
 import { request } from './http'
 import type { components } from './schema'
+import { unwrapItems, type ListEnvelope } from './list'
 
 export type EvalSet = components['schemas']['EvalSet']
 export type EvalItem = components['schemas']['EvalItem']
@@ -36,12 +37,13 @@ export interface EvalRunView {
   results: EvalResultView[]
 }
 
-export function listEvaluationSets(projectId: string, search = '', source = ''): Promise<EvalSet[]> {
+export async function listEvaluationSets(projectId: string, search = '', source = ''): Promise<EvalSet[]> {
   const params = new URLSearchParams()
   if (search) params.set('search', search)
   if (source) params.set('source', source)
   const suffix = params.size ? `?${params.toString()}` : ''
-  return request('GET', `/projects/${projectId}/eval-sets${suffix}`)
+  const response = await request<ListEnvelope<EvalSet>>('GET', `/projects/${projectId}/eval-sets${suffix}`)
+  return unwrapItems(response)
 }
 
 export function createEvaluationSet(projectId: string, body: Record<string, unknown>): Promise<EvalSetView> {
