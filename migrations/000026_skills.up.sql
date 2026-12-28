@@ -21,8 +21,8 @@ CREATE TABLE skill_versions (
     id BIGINT PRIMARY KEY,
     skill_id BIGINT NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
     version INTEGER NOT NULL,
-    content_md BIGTEXT NOT NULL,
-    files_json BIGTEXT NOT NULL DEFAULT '[]',
+    content_md TEXT NOT NULL,
+    files_json TEXT NOT NULL DEFAULT '[]',
     created_by BIGINT NOT NULL,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(skill_id, version)
@@ -57,8 +57,8 @@ CREATE TABLE skill_market_versions (
     entry_id BIGINT NOT NULL REFERENCES skill_market_entries(id) ON DELETE CASCADE,
     version INTEGER NOT NULL,
     changelog TEXT NOT NULL DEFAULT '',
-    content_md BIGTEXT NOT NULL,
-    files_json BIGTEXT NOT NULL DEFAULT '[]',
+    content_md TEXT NOT NULL,
+    files_json TEXT NOT NULL DEFAULT '[]',
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(entry_id, version)
 );

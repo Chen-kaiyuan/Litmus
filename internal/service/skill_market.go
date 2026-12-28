@@ -129,6 +129,9 @@ func (s *SkillsService) InstallSkillMarket(actor *Identity, projectID, entryID i
 		if findErr != nil {
 			return findErr
 		}
+		if marketVersion.Version <= skill.MarketVersion {
+			return fmt.Errorf("%w: market version %d is already installed or newer", ErrConflict, skill.MarketVersion)
+		}
 		row := store.SkillVersion{
 			ID: store.NewID(), SkillID: skill.ID, Version: skill.CurrentVersion + 1,
 			ContentMD: marketVersion.ContentMD, FilesJSON: marketVersion.FilesJSON, CreatedBy: actor.UserID,

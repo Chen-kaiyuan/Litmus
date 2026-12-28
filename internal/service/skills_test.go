@@ -259,6 +259,20 @@ func TestKnowledgeSkillDistillation(t *testing.T) {
 	}
 }
 
+func TestDistillChecklistMixedHeadingsAndNumberedLists(t *testing.T) {
+	content := "# Scope\n\n1. Verify checkout\n2. Confirm rollback\n- Check totals\n"
+	want := []string{"Scope", "Verify checkout", "Confirm rollback", "Check totals"}
+	got := distillChecklist(content)
+	if len(got) != len(want) {
+		t.Fatalf("混合 Markdown 提炼 = %#v, want %#v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("混合 Markdown 提炼 = %#v, want %#v", got, want)
+		}
+	}
+}
+
 func TestSkillVersionTimestampIsStored(t *testing.T) {
 	f := newSkillServiceFixture(t)
 	before := time.Now().Add(-time.Second)

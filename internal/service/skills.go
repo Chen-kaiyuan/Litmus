@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +22,8 @@ const (
 	maxSkillContentBytes = 20 * 1024 * 1024
 	maxSkillFiles        = 200
 )
+
+var numberedSkillListPattern = regexp.MustCompile(`^\d+[.)]\s+`)
 
 type SkillsService struct{ db *gorm.DB }
 
@@ -502,6 +505,7 @@ func distillChecklist(content string) []string {
 	seen := map[string]bool{}
 	appendCandidate := func(value string) {
 		value = strings.TrimSpace(value)
+		value = numberedSkillListPattern.ReplaceAllString(value, "")
 		value = strings.TrimSpace(strings.TrimLeft(value, "#-*+> "))
 		value = strings.TrimSpace(strings.TrimPrefix(value, "[ ]"))
 		value = strings.TrimSpace(strings.TrimPrefix(value, "[x]"))
@@ -514,7 +518,7 @@ func distillChecklist(content string) []string {
 	}
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "-") || strings.HasPrefix(trimmed, "*") || strings.HasPrefix(trimmed, "+") {
+		if strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "-") || strings.HasPrefix(trimmed, "*") || strings.HasPrefix(trimmed, "+") || numberedSkillListPattern.MatchString(trimmed) {
 			appendCandidate(trimmed)
 		}
 	}
