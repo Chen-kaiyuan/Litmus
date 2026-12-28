@@ -219,7 +219,7 @@ onMounted(() => { void loadSets() })
           <el-select v-model="sourceFilter" placeholder="全部来源" clearable class="full" @change="loadSets">
             <el-option label="自由文本" value="free_text" /><el-option label="需求合成" value="requirement" />
             <el-option label="文件合成" value="file" /><el-option label="运行记录" value="run_records" />
-            <el-option label="在线采样" value="online_sampling" /><el-option label="用例集" value="cases" />
+            <el-option label="在线采样" value="online_sampling" /><el-option label="用例集" value="test_cases" />
           </el-select>
           <el-table v-loading="loading" :data="sets" size="small" @row-click="openSet($event)">
             <el-table-column prop="name" label="名称" min-width="120" />
