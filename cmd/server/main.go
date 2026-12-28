@@ -218,6 +218,7 @@ func main() {
 		Vault:       service.NewVaultService(db, vaultKey),
 		Workers:     service.NewWorkerService(db),
 		Watchplans:  watchPlanSvc,
+		Audit:       service.NewAuditService(db),
 		Dashboards:  dashboardSvc, JobRoles: jobRoleSvc, Settings: settingsSvc,
 		CodeAnalyses: codeAnalysisSvc, CodeDims: codeDimSvc, LarkAuth: larkAuthSvc,
 		Agents: agentSvc, Sessions: agentSessionSvc, Runs: agentRunSvc, Actions: pendingActionSvc,
