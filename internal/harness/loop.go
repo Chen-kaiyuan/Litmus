@@ -351,6 +351,36 @@ func (s *loopState) rebuildMessages(ctx context.Context) ([]modelgateway.Message
 	messages := []modelgateway.Message{
 		{Role: modelgateway.RoleSystem, Content: []modelgateway.ContentPart{{Type: "text", Text: s.version.SystemPrompt}}},
 	}
+	if s.session.SkillSnapshotJSON != "" && s.session.SkillSnapshotJSON != "[]" {
+		var snapshot []service.AgentSessionSkillEntry
+		if err := json.Unmarshal([]byte(s.session.SkillSnapshotJSON), &snapshot); err != nil {
+			return nil, fmt.Errorf("解析 Skill 启动快照: %w", err)
+		}
+		ids := make([]int64, 0, len(snapshot))
+		for _, entry := range snapshot {
+			ids = append(ids, entry.SkillVersionID)
+		}
+		var versions []store.SkillVersion
+		if len(ids) > 0 {
+			if err := s.runner.db.WithContext(ctx).Where("id IN ?", ids).Find(&versions).Error; err != nil {
+				return nil, fmt.Errorf("加载 Skill 启动快照: %w", err)
+			}
+		}
+		byID := make(map[int64]store.SkillVersion, len(versions))
+		for _, version := range versions {
+			byID[version.ID] = version
+		}
+		for _, entry := range snapshot {
+			version, ok := byID[entry.SkillVersionID]
+			if !ok || version.SkillID != entry.SkillID || version.Version != entry.Version {
+				return nil, fmt.Errorf("%w: Skill 启动快照版本不可用", service.ErrNotFound)
+			}
+			messages = append(messages, modelgateway.Message{
+				Role:    modelgateway.RoleSystem,
+				Content: []modelgateway.ContentPart{{Type: "text", Text: fmt.Sprintf("# Skill: %s (v%d)\n\n%s", entry.Name, entry.Version, version.ContentMD)}},
+			})
+		}
+	}
 	if s.session.ContextSnapshotJSON != "" && s.session.ContextSnapshotJSON != "{}" {
 		messages = append(messages, modelgateway.Message{
 			Role:    modelgateway.RoleSystem,
