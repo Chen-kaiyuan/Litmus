@@ -214,6 +214,99 @@ func TestEvaluationRunImportFiltersAndDeterministicSampling(t *testing.T) {
 	}
 }
 
+func TestEvaluationImportCasesUsesContractSource(t *testing.T) {
+	agents, project, _ := newAgentServiceFixture(t)
+	svc := NewEvaluationService(agents.db)
+	module := store.Module{ProjectID: project.ID, Name: "Auth", Path: "Auth", CreatedBy: agentAdminIdentity().UserID}
+	if err := agents.db.Create(&module).Error; err != nil {
+		t.Fatal(err)
+	}
+	testCase := store.TestCase{ProjectID: project.ID, ModuleID: module.ID, CaseNo: "C-1", Title: "Login", Priority: "P1", CreatedBy: agentAdminIdentity().UserID}
+	if err := agents.db.Create(&testCase).Error; err != nil {
+		t.Fatal(err)
+	}
+	created, err := svc.ImportCases(agentAdminIdentity(), CreateEvalSetInput{ProjectID: project.ID, Name: "case source"}, []int64{testCase.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.Set.Source != "test_cases" {
+		t.Fatalf("source=%q, want test_cases", created.Set.Source)
+	}
+}
+
+func TestEvaluationRejectsMismatchedRunBindings(t *testing.T) {
+	agents, project, model := newAgentServiceFixture(t)
+	actor := agentAdminIdentity()
+	subject := store.Agent{ProjectID: project.ID, Name: "subject", Kind: "code_reviewer", LatestVersion: 2, Enabled: true, CreatedBy: actor.UserID}
+	other := store.Agent{ProjectID: project.ID, Name: "other", Kind: "code_reviewer", LatestVersion: 1, Enabled: true, CreatedBy: actor.UserID}
+	if err := agents.db.Create(&subject).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := agents.db.Create(&other).Error; err != nil {
+		t.Fatal(err)
+	}
+	subjectV1 := store.AgentVersion{AgentID: subject.ID, Version: 1, ModelID: model.ID, CreatedBy: actor.UserID}
+	subjectV2 := store.AgentVersion{AgentID: subject.ID, Version: 2, ModelID: model.ID, CreatedBy: actor.UserID}
+	otherV1 := store.AgentVersion{AgentID: other.ID, Version: 1, ModelID: model.ID, CreatedBy: actor.UserID}
+	for _, version := range []*store.AgentVersion{&subjectV1, &subjectV2, &otherV1} {
+		if err := agents.db.Create(&version).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	judgeModel := store.AIModel{ModelID: "claude-opus-4-8", DisplayName: "Judge", Enabled: true}
+	if err := agents.db.Create(&judgeModel).Error; err != nil {
+		t.Fatal(err)
+	}
+	svc := NewEvaluationService(agents.db, func(int64) (ai.Provider, string, error) {
+		return &evaluationJudgeFake{}, judgeModel.ModelID, nil
+	})
+	set, err := svc.CreateSet(actor, CreateEvalSetInput{ProjectID: project.ID, Name: "binding validation", Source: "free_text", Items: []EvalItemInput{{Query: "q"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.PublishSetVersion(actor, set.Set.ID); err != nil {
+		t.Fatal(err)
+	}
+	items, err := svc.sortedItems(set.Set.ID, 1)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("items=%+v err=%v", items, err)
+	}
+	newRun := func(name string, agent store.Agent, version store.AgentVersion, status string) store.AgentRun {
+		session := store.AgentSession{ProjectID: project.ID, AgentID: agent.ID, AgentVersionID: version.ID, ClientRequestID: name + "-session", CreatedBy: actor.UserID}
+		if err := agents.db.Create(&session).Error; err != nil {
+			t.Fatal(err)
+		}
+		run := store.AgentRun{SessionID: session.ID, Attempt: 1, Status: status, ClientRequestID: name, CreatedBy: actor.UserID}
+		if err := agents.db.Create(&run).Error; err != nil {
+			t.Fatal(err)
+		}
+		return run
+	}
+	cases := []struct {
+		name string
+		run  store.AgentRun
+	}{
+		{name: "cross agent", run: newRun("cross-agent", other, otherV1, "succeeded")},
+		{name: "cross version", run: newRun("cross-version", subject, subjectV2, "succeeded")},
+		{name: "unfinished run", run: newRun("unfinished", subject, subjectV1, "failed")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := svc.RunEvaluation(context.Background(), actor, set.Set.ID, RunEvaluationInput{AgentID: subject.ID, AgentVersion: 1, JudgeModelID: judgeModel.ID, Bindings: map[int64]int64{items[0].ID: tc.run.ID}})
+			if !errors.Is(err, ErrInvalidArgument) {
+				t.Fatalf("binding must be rejected before scoring: err=%v", err)
+			}
+			var count int64
+			if err := agents.db.Model(&store.EvalRun{}).Count(&count).Error; err != nil {
+				t.Fatal(err)
+			}
+			if count != 0 {
+				t.Fatalf("invalid binding persisted %d evaluation runs", count)
+			}
+		})
+	}
+}
+
 func mustJSON(v any) []byte {
 	b, err := json.Marshal(v)
 	if err != nil {

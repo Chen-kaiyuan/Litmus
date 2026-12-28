@@ -46,6 +46,23 @@ func TestEvaluationHTTPPreviewVersionRunAndIsolation(t *testing.T) {
 	if err != nil || parsedSetID <= 1<<53 {
 		t.Fatalf("evaluation set id %q must be an exact snowflake decimal string", setID)
 	}
+	listed := doJSON(t, engine, http.MethodGet, "/api/v1/projects/"+projectID+"/eval-sets", ``, auth)
+	if listed.Code != http.StatusOK {
+		t.Fatalf("list=%d %s", listed.Code, listed.Body.String())
+	}
+	var listBody []struct {
+		ID             string `json:"id"`
+		Name           string `json:"name"`
+		Source         string `json:"source"`
+		CurrentVersion int    `json:"current_version"`
+		ItemCount      int    `json:"item_count"`
+	}
+	if err := json.Unmarshal(listed.Body.Bytes(), &listBody); err != nil {
+		t.Fatalf("list must be a flat EvalSet array: %v; body=%s", err, listed.Body.String())
+	}
+	if len(listBody) != 1 || listBody[0].ID != setID || listBody[0].Name != "release" || listBody[0].Source != "free_text" || listBody[0].CurrentVersion != 0 || listBody[0].ItemCount != 1 {
+		t.Fatalf("flat list contract mismatch: %+v; body=%s", listBody, listed.Body.String())
+	}
 	published := doJSON(t, engine, http.MethodPost, "/api/v1/eval-sets/"+setID+"/versions", ``, auth)
 	if published.Code != http.StatusCreated {
 		t.Fatalf("publish=%d %s", published.Code, published.Body.String())

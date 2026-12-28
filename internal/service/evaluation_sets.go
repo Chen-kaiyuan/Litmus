@@ -693,6 +693,7 @@ func (s *EvaluationService) GetSet(actor *Identity, id int64, versions ...int) (
 	if err := s.db.Where("eval_set_id = ? AND version = ?", id, version).Order("ordinal").Find(&items).Error; err != nil {
 		return nil, err
 	}
+	set.ItemCount = len(items)
 	rubric := EvalRubric{}
 	rubricJSON := set.RubricJSON
 	if version > 0 {
@@ -719,7 +720,7 @@ func (s *EvaluationService) ImportCases(actor *Identity, in CreateEvalSetInput, 
 	if len(cases) != len(caseIDs) {
 		return nil, ErrNotFound
 	}
-	in.Source = "cases"
+	in.Source = "test_cases"
 	in.Items = make([]EvalItemInput, 0, len(cases))
 	for _, testCase := range cases {
 		expected := make([]string, 0, len(testCase.Steps))
@@ -735,7 +736,7 @@ func (s *EvaluationService) ImportCases(actor *Identity, in CreateEvalSetInput, 
 	return s.CreateSet(actor, in)
 }
 
-func (s *EvaluationService) ListSets(actor *Identity, projectID int64, search, source string) ([]EvalSetView, error) {
+func (s *EvaluationService) ListSets(actor *Identity, projectID int64, search, source string) ([]store.EvalSet, error) {
 	if err := s.authorizeProjectResource(actor, projectID, ResCases, ScopeRead); err != nil {
 		return nil, err
 	}
@@ -750,15 +751,28 @@ func (s *EvaluationService) ListSets(actor *Identity, projectID int64, search, s
 	if err := query.Find(&sets).Error; err != nil {
 		return nil, err
 	}
-	views := make([]EvalSetView, 0, len(sets))
-	for _, set := range sets {
-		rubric := EvalRubric{}
-		if err := json.Unmarshal([]byte(set.RubricJSON), &rubric); err != nil {
-			return nil, err
-		}
-		views = append(views, EvalSetView{Set: set, Rubric: rubric})
+	if len(sets) == 0 {
+		return sets, nil
 	}
-	return views, nil
+	setIDs := make([]int64, 0, len(sets))
+	for _, set := range sets {
+		setIDs = append(setIDs, set.ID)
+	}
+	var counts []struct {
+		EvalSetID int64
+		ItemCount int
+	}
+	if err := s.db.Model(&store.EvalItem{}).Select("eval_set_id, COUNT(*) AS item_count").Where("eval_set_id IN ? AND version = 0", setIDs).Group("eval_set_id").Scan(&counts).Error; err != nil {
+		return nil, err
+	}
+	countBySet := make(map[int64]int, len(counts))
+	for _, count := range counts {
+		countBySet[count.EvalSetID] = count.ItemCount
+	}
+	for index := range sets {
+		sets[index].ItemCount = countBySet[sets[index].ID]
+	}
+	return sets, nil
 }
 
 func (s *EvaluationService) ListSetVersions(actor *Identity, id int64) ([]store.EvalSetVersion, error) {

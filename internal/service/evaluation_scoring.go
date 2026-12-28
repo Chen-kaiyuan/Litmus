@@ -118,6 +118,9 @@ func (s *EvaluationService) RunEvaluation(ctx context.Context, actor *Identity, 
 	if err != nil || len(items) == 0 {
 		return nil, ErrInvalidArgument
 	}
+	if err := s.validateEvalRunBindings(items, in.Bindings, agent, agentVersion); err != nil {
+		return nil, err
+	}
 	if in.ComparisonOfRunID != nil {
 		var comparison store.AgentRun
 		if err := s.db.First(&comparison, *in.ComparisonOfRunID).Error; err != nil {
@@ -130,7 +133,7 @@ func (s *EvaluationService) RunEvaluation(ctx context.Context, actor *Identity, 
 		if comparisonSession.ProjectID != set.ProjectID {
 			return nil, ErrNotFound
 		}
-		if comparisonSession.AgentID != in.AgentID {
+		if comparisonSession.AgentID != in.AgentID || comparisonSession.AgentVersionID != agentVersion.ID || comparison.Status != "succeeded" {
 			return nil, ErrConflict
 		}
 	}
@@ -191,6 +194,54 @@ func (s *EvaluationService) RunEvaluation(ctx context.Context, actor *Identity, 
 		return nil, err
 	}
 	return &EvalRunView{Run: run, Results: results}, nil
+}
+
+// validateEvalRunBindings rejects attribution errors before an EvalRun or any
+// score is persisted. Missing bindings remain item-level system errors, but a
+// binding that is present must identify the exact successful Agent/version run.
+func (s *EvaluationService) validateEvalRunBindings(items []store.EvalItem, bindings map[int64]int64, agent store.Agent, agentVersion store.AgentVersion) error {
+	knownItems := make(map[int64]struct{}, len(items))
+	for _, item := range items {
+		knownItems[item.ID] = struct{}{}
+	}
+	for itemID := range bindings {
+		if _, ok := knownItems[itemID]; !ok {
+			return ErrInvalidArgument
+		}
+	}
+	validated := make(map[int64]struct{})
+	for _, item := range items {
+		sourceRunID := int64(0)
+		if item.SourceRunID != nil {
+			sourceRunID = *item.SourceRunID
+		}
+		boundRunID, explicitlyBound := bindings[item.ID]
+		if explicitlyBound {
+			if boundRunID == 0 {
+				return ErrInvalidArgument
+			}
+			sourceRunID = boundRunID
+		}
+		if sourceRunID == 0 {
+			continue
+		}
+		if _, ok := validated[sourceRunID]; ok {
+			continue
+		}
+		var agentRun store.AgentRun
+		if err := s.db.First(&agentRun, sourceRunID).Error; err != nil {
+			return ErrInvalidArgument
+		}
+		var session store.AgentSession
+		if err := s.db.First(&session, agentRun.SessionID).Error; err != nil {
+			return ErrInvalidArgument
+		}
+		if session.ProjectID != agent.ProjectID || session.AgentID != agent.ID || session.AgentVersionID != agentVersion.ID || agentRun.Status != "succeeded" {
+			return ErrInvalidArgument
+		}
+		validated[sourceRunID] = struct{}{}
+	}
+	return nil
 }
 
 func (s *EvaluationService) evaluateItem(ctx context.Context, evalRun store.EvalRun, agent store.Agent, item store.EvalItem, rubric EvalRubric, bindings map[int64]int64, provider ai.Provider) store.EvalResult {

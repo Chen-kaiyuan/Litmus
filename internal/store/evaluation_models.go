@@ -14,6 +14,7 @@ type EvalSet struct {
 	Source         string    `json:"source"`
 	AgentID        *int64    `json:"agent_id"`
 	CurrentVersion int       `json:"current_version"`
+	ItemCount      int       `gorm:"-" json:"item_count"`
 	RubricJSON     string    `json:"rubric_json"`
 	CreatedBy      int64     `json:"created_by"`
 	CreatedAt      time.Time `json:"created_at"`
