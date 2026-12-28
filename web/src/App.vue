@@ -190,6 +190,7 @@ const projectMenu = computed(() => {
       { section: 'evaluations', label: '评测与 Rubric', icon: DataBoard },
       { section: 'iterations', label: '自迭代', icon: DataBoard },
       { section: 'vault', label: '安全与 Worker', icon: Tools },
+      { section: 'watch-plans', label: '值守计划', icon: DataBoard },
     )
   }
   return items
@@ -310,6 +311,7 @@ const pageTitle = computed(() => {
     evaluations: '评测与 Rubric',
     iterations: '自迭代',
     vault: '安全与 Worker',
+    'watch-plans': '值守计划',
     plans: t('nav.projectPlans'),
     defects: t('nav.projectDefects'),
     knowledge: t('nav.projectKnowledge'),

@@ -177,6 +177,7 @@ func (s *WorkerService) HeartbeatWorker(token string, in WorkerHeartbeatInput) (
 			return nil, err
 		}
 	}
+	_ = NewWatchPlanService(s.db).StartNextWorker(worker.ID)
 	return s.workerByID(worker.ID)
 }
 
