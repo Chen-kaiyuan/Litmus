@@ -9436,8 +9436,6 @@ export interface operations {
                 };
                 content: {
                     "application/octet-stream": string;
-                    "text/markdown": string;
-                    "application/zip": string;
                 };
             };
             /** @description 未登录或凭证无效 */
@@ -12236,6 +12234,8 @@ export interface operations {
                 };
                 content: {
                     "application/octet-stream": string;
+                    "text/markdown": string;
+                    "application/zip": string;
                 };
             };
             default: components["responses"]["AgentAPIError"];

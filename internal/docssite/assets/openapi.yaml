@@ -3301,13 +3301,6 @@ paths:
               schema:
                 type: string
                 format: binary
-            text/markdown:
-              schema:
-                type: string
-            application/zip:
-              schema:
-                type: string
-                format: binary
         "401":
           description: 未登录或凭证无效
           content:
@@ -5671,6 +5664,13 @@ paths:
                 type: string
           content:
             application/octet-stream:
+              schema:
+                type: string
+                format: binary
+            text/markdown:
+              schema:
+                type: string
+            application/zip:
               schema:
                 type: string
                 format: binary
