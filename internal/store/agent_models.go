@@ -64,6 +64,7 @@ type AgentSession struct {
 	InputJSON           string `gorm:"column:input_json"`
 	ContextSnapshotJSON string `gorm:"column:context_snapshot_json"`
 	ContextSHA256       string `gorm:"column:context_sha256"`
+	SkillSnapshotJSON   string `gorm:"column:skill_snapshot_json"`
 	Status              string
 	LatestRunID         *int64
 	LastSeq             int64 `gorm:"column:last_seq"`
