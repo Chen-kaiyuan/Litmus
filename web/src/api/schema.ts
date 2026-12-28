@@ -3016,6 +3016,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/workers/{id}/rotate-token": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 轮换 Worker 注册 Token，旧 Token 立即失效 */
+        post: operations["RotateWorkerToken"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{projectId}/security-audits": {
         parameters: {
             query?: never;
@@ -15104,6 +15121,30 @@ export interface operations {
         };
         responses: {
             /** @description 升级进入 rolling，完成以心跳版本为准 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerView"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    RotateWorkerToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 新 Token 仅此响应返回一次，数据库仅保存 SHA-256 */
             200: {
                 headers: {
                     [name: string]: unknown;

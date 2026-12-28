@@ -84,6 +84,9 @@ func (s *VaultService) CreateSecret(actor *Identity, in CreateVaultSecretInput) 
 	if err := authorizeProjectResource(s.db, actor, in.ProjectID, ResEnvs, ScopeWrite); err != nil {
 		return nil, err
 	}
+	if err := s.ensureAvailable(); err != nil {
+		return nil, err
+	}
 	if in.Type == "" {
 		in.Type = "bearer"
 	}
@@ -208,6 +211,9 @@ func (s *VaultService) RotateSecret(actor *Identity, id int64, plaintext string)
 	if secret.CreatedBy != actor.UserID {
 		return nil, ErrForbidden
 	}
+	if err := s.ensureAvailable(); err != nil {
+		return nil, err
+	}
 	if plaintext == "" {
 		return nil, fmt.Errorf("%w: plaintext required", ErrInvalidArgument)
 	}
@@ -301,6 +307,9 @@ func (s *VaultService) InjectIntoRequest(actor *Identity, id int64, request *htt
 	}
 	secret, err := s.loadSecret(actor, id, ScopeRead)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.ensureAvailable(); err != nil {
 		return nil, err
 	}
 	host := request.URL.Host
@@ -397,7 +406,14 @@ func (s *VaultService) audit(actor *Identity, projectID int64, action, resourceT
 		host = hostURL.Host
 	}
 	// details is constructed by callers from non-sensitive primitives only.
-	return s.db.Create(&store.SecurityAuditLog{ProjectID: projectID, ActorUserID: actorID, Action: action, ResourceType: resourceType, ResourceID: id, TargetHost: host, DetailsJSON: string(vaultJSON(details))}).Error
+	return s.db.Create(&store.SecurityAuditLog{ProjectID: projectID, ActorUserID: actorID, Action: action, ResourceType: resourceType, ResourceID: id, TargetHost: host, RequestID: fmt.Sprintf("audit-%d", store.NewID()), DetailsJSON: string(vaultJSON(details))}).Error
+}
+
+func (s *VaultService) ensureAvailable() error {
+	if len(s.key) != 32 {
+		return fmt.Errorf("%w: vault encryption key unavailable", ErrUnavailable)
+	}
+	return nil
 }
 
 func vaultSecretView(secret store.VaultSecret) *VaultSecretView {
@@ -419,7 +435,7 @@ func validateVaultSecretInput(name, kind, headerName, scope string, patterns []s
 	if kind == "" {
 		kind = "bearer"
 	}
-	if kind != "bearer" && kind != "header" {
+	if kind != "bearer" && kind != "header" && kind != "api_key" && kind != "basic" {
 		return nil, fmt.Errorf("%w: invalid secret type", ErrInvalidArgument)
 	}
 	if scope == "" {

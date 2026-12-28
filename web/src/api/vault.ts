@@ -130,6 +130,10 @@ export function upgradeWorker(id: string, targetVersion: string): Promise<Worker
   return apiFetch<Worker>(`/workers/${id}/upgrade`, { method: 'POST', body: { target_version: targetVersion } })
 }
 
+export function rotateWorkerToken(id: string): Promise<Worker> {
+  return apiFetch<Worker>(`/workers/${id}/rotate-token`, { method: 'POST', body: {} })
+}
+
 export function listSecurityAudits(projectId: string, filters: { resource_type?: string; resource_id?: string } = {}): Promise<SecurityAudit[]> {
   const query = new URLSearchParams()
   if (filters.resource_type) query.set('resource_type', filters.resource_type)

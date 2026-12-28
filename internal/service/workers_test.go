@@ -108,3 +108,29 @@ func TestWorkerOfflineDetection(t *testing.T) {
 		t.Fatalf("workers=%+v err=%v", workers, err)
 	}
 }
+
+func TestWorkerTokenRotationInvalidatesOldToken(t *testing.T) {
+	agents, project, _ := newAgentServiceFixture(t)
+	svc := NewWorkerService(agents.db)
+	created, err := svc.CreateWorker(agentAdminIdentity(), CreateWorkerInput{ProjectID: project.ID, Name: "worker-rotate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotated, err := svc.RotateWorkerToken(agentAdminIdentity(), created.ID)
+	if err != nil || rotated.RegistrationToken == "" || rotated.RegistrationToken == created.RegistrationToken {
+		t.Fatalf("rotated=%+v err=%v", rotated, err)
+	}
+	if _, err := svc.HeartbeatWorker(created.RegistrationToken, WorkerHeartbeatInput{}); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("old token err=%v", err)
+	}
+	if _, err := svc.HeartbeatWorker(rotated.RegistrationToken, WorkerHeartbeatInput{}); err != nil {
+		t.Fatalf("new token err=%v", err)
+	}
+	var raw store.Worker
+	if err := agents.db.First(&raw, created.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if raw.RegistrationTokenHash == "" || strings.Contains(raw.RegistrationTokenHash, rotated.RegistrationToken) {
+		t.Fatal("rotated token was not hashed")
+	}
+}

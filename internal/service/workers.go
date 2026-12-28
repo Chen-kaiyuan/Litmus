@@ -114,6 +114,32 @@ func (s *WorkerService) RegisterWorker(token string, in WorkerRegistrationInput)
 	return s.workerByID(worker.ID)
 }
 
+func (s *WorkerService) RotateWorkerToken(actor *Identity, id int64) (*WorkerView, error) {
+	worker, err := s.workerByID(id)
+	if err != nil {
+		return nil, err
+	}
+	if err := authorizeProjectResource(s.db, actor, worker.ProjectID, ResEnvs, ScopeWrite); err != nil {
+		return nil, err
+	}
+	token, hash, err := workerToken()
+	if err != nil {
+		return nil, err
+	}
+	if err := s.db.Model(&store.Worker{}).Where("id = ?", id).Updates(map[string]any{"registration_token_hash": hash, "updated_at": s.timestamp()}).Error; err != nil {
+		return nil, err
+	}
+	if err := s.audit(actor, worker.ProjectID, "worker.token_rotated", id, map[string]any{}); err != nil {
+		return nil, err
+	}
+	view, err := s.workerByID(id)
+	if err != nil {
+		return nil, err
+	}
+	view.RegistrationToken = token
+	return view, nil
+}
+
 func (s *WorkerService) HeartbeatWorker(token string, in WorkerHeartbeatInput) (*WorkerView, error) {
 	worker, err := s.workerByToken(token)
 	if err != nil {

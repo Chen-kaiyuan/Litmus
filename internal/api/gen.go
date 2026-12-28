@@ -6979,6 +6979,9 @@ type ServerInterface interface {
 	// SetWorkerEnabled 启停 Worker
 	// (PATCH /api/v1/workers/{id})
 	SetWorkerEnabled(c *gin.Context, id IdPathParam)
+	// RotateWorkerToken 轮换 Worker 注册 Token，旧 Token 立即失效
+	// (POST /api/v1/workers/{id}/rotate-token)
+	RotateWorkerToken(c *gin.Context, id IdPathParam)
 	// StartWorkerUpgrade 启动 Worker 滚动升级
 	// (POST /api/v1/workers/{id}/upgrade)
 	StartWorkerUpgrade(c *gin.Context, id IdPathParam)
@@ -12506,6 +12509,31 @@ func (siw *ServerInterfaceWrapper) SetWorkerEnabled(c *gin.Context) {
 	siw.Handler.SetWorkerEnabled(c, id)
 }
 
+// RotateWorkerToken operation middleware
+func (siw *ServerInterfaceWrapper) RotateWorkerToken(c *gin.Context) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "id" -------------
+	var id IdPathParam
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", c.Param("id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter id: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.RotateWorkerToken(c, id)
+}
+
 // StartWorkerUpgrade operation middleware
 func (siw *ServerInterfaceWrapper) StartWorkerUpgrade(c *gin.Context) {
 
@@ -12763,6 +12791,7 @@ func RegisterHandlersWithOptions(router gin.IRouter, si ServerInterface, options
 	router.GET(options.BaseURL+"/api/v1/workers/:id", wrapper.GetWorker)
 	router.PATCH(options.BaseURL+"/api/v1/workers/:id", wrapper.SetWorkerEnabled)
 	router.POST(options.BaseURL+"/api/v1/workers/:id/upgrade", wrapper.StartWorkerUpgrade)
+	router.POST(options.BaseURL+"/api/v1/workers/:id/rotate-token", wrapper.RotateWorkerToken)
 	router.GET(options.BaseURL+"/api/v1/projects/:projectId/security-audits", wrapper.ListSecurityAudits)
 }
 
@@ -13643,25 +13672,26 @@ var swaggerSpec = []string{
 	"r0sh0xMnAr194QidKjMR4wuU98lX8fPV/s6TXeFe31dXpdCJa2LgRr8Y8n1N98lH9d+QGNRPwY/eOYrl",
 	"lOC+rb3BKQJSEPUIqsVF3MyfY+M/x8aRUHzg7aFbj5vu04ZfIHGwpzJJZXaNOQVPtbUdSr25SiGlPMiT",
 	"TEJ5OyH8x5W//Fmg8BEA3nUoLisLk1HLRTL/2mcwDlatDfdRUHLvDTazXU6YeRCLnWGr+tmBACUheVCq",
-	"1zIbpHifzL/W3i1slxPs3JGVISU5Uh1OQaTg8qQ6sQAYWf9/5q5mt20jCL/KIucC7CsIaYsYiFHDTY9F",
-	"wdisLdRNAsrppQhAJtUfXUcWZFSGq8gmXLlEUkso3DYyKduHPoq4JHXKKxQzs6REeSWhqWL7JIjY/XZ2",
-	"ZrjcnZ0fS5IgZ+xF5fkW36mCypy0Roy08fKQss9S6lNlXVP1zYeaOmU3fi9ukmTe/BDXKASejPUfkmd+",
-	"fF3JMy9fRG9P5/w9j7OlIvYdiYB0bS2b2yRxTNnyYStNvwYRLY8QdAulRBlGP4yUCFsipeEFxySj/Xtm",
-	"rb02e/10por5z9lWn0adq5n+i5jjnz5SH27IAi5u5ASkCWpmB1HELW/6nDNdL2hfnLpkns8t2k6Hmw2W",
-	"vDT/83wz8o4qT5+s6erqtGidTVUXyvOlaHs7lEdYbuJAuRnn6Al2n7j37darOKHZLxDHrD/e2Mg+WkOv",
-	"NFjYfa9Fn0uy9/hdlxcLc1U9y0nyVXv73HKInPfUw/HoEHF6vov5UDFA5KMf7jzR9BzYDDMrK1ouh9va",
-	"OHZE7OLklcHD3QNePedVJ2gcYPjIBe1yycNQoWt9hS6lIcUflt0L33SC5r7fvegb5jdaNrf+9OuVdRUi",
-	"a/uGKbaUdCaBUAq82w//8ILatn/ekPlKloduOUQVhgZccT+AUupuDR2yf+aVt3DQsRyqkwSk5R3hE4JS",
-	"HdQuUsDUfyJw4Nj8VT04rGJ6YSh3JwYsFULvxxQSNZUgZRYYUTNaJhnMiogETK10BkaZLS1/onyWXftO",
-	"ZVH7ImrbkC7RsXlziyJAYC4Y0Mt/3Q53nb5hioJDbXuwlwfjQb6FfLgyOxpdQtkYQRQhlhT+HthnQAI+",
-	"DL1a0Gyk5zvSWcY/8j1FaSaWjuAvMzr/HY2sYCzpG2ZmgfFSIWjupOnGzhNRo+1y6FwCoeeQbor3KvQ8",
-	"qP9N0gfzzZsttprNrTz+XtO1Vcbzp5G5KxmEsCRDJUygNDR43Lb83qFCiUKU4Kcy8WZgn/FS3e+mFYt6",
-	"yaZw0Io6BTAf20foJjqun8D0IwOjm0apxW7crckgKeyr+5JX9iCqJWY6/eVGT9RUOdnjz500KvakdhJg",
-	"kavePQbUxlbwCphOiv5PnZSLKUxwytiPLovhyyI4+SBreanAuy/S4yGIZKTFZQX0YLfDMgvM947CQ5O3",
-	"bXR/LvHe8+CkRWoCVfq8P7l7TO8CqFLxNRWhZ/ceLN5ngdXiVWvY7KTO892YIyOUDIdBXBlX0aVLgZ+i",
-	"q4jKkAik3Ff1b9nnEInHqNUQdzyPrHRlAQ8odMlMRDVj/Uv5Q12FhDxRrksVgylW5V2vtJR58K5XFn0S",
-	"JGpKjWRaX3zN2/v+WRnkQMsPr1hB/Tf4rzCxiitscNT0z46ZwmjFWry7JJxjEoPIrBmdeqF3QB8WCR1i",
-	"IF50+U6VDQ2Ronf84NlXz/4dAA==",
+	"1zIbpHifzL/W3i1slxPs3JGVISU5Uh1OQaTg8qQ6sQAYWf9/6q6vt20jhn+VQ583aF/B6DY0QIMFWfc4",
+	"DG6iJcaytpDTvQwF5Hb+pyy1DRtzkLlOhNSZ0NQ2hmyrIznJwz5KdJL81K8wkDzJknOxsc5Ns6cgxh2P",
+	"Iinqjkf+aEgAciZeVJ7v8GoNTKbbiQVpQ/eQiM8S9Kmyrqa1zftqespu/E44JELefB/XKEQ8WutfgGd+",
+	"cl3gmefPgjfHc/6eh2ipSPuWREGaupbJbpI6pmz5cJSqXYOKlmMM3UAtEcLo+9ES0ZZoaXzBcVXQ/h1R",
+	"a68tXj9dqOL55xyrT1Kda5j+y1Dinz1I39+QFVx8kBOQKriZXUQRjvzQ55zpdkH74sQl83xu0ap9nmux",
+	"6KX5j+eb2DsqDs8fI2rjrCM0rY+bjP/rmwuXDbRLArDn7ktoXW03aD/pDnTvNWQwi0QSu+46+bAslLAs",
+	"531uTThSYgzWb/4mmIzDg85X748frWnp1WlVWptpTTiNr8TYm+E0RMQuLJCcET+5It4Xzr7Z/iQEsvsV",
+	"6te1hxsbmQdrmI0IH3TX6dA2ieJ87sDmxcJcXY5hRQbq7HLDInbe0Q4nq4JE1OQ24uBiYdBHP956pGpZ",
+	"iBWnVlbUbJY8jagZErt3eUd4v7HHa6e8ZnmtPSwbOqPTDWWWKpTOoVAyAkA7YrtF/6jvtXfdwdmFnvtW",
+	"zWTXH3+zsp6GiuoLPSeOEnQWhRIazOnwf3e8+rZ72pLlyJbH6VjEFZaEXEo7gRb6dh0T8X/hlTdwwDUs",
+	"6o8FrOUtkQuEWh3VzxKEaf6VhD3L5C+a3n4NYaWhzaFYsFTwnZ8SlGiohFJqgRE38fbYEE5GSiDUSn+k",
+	"l9nS8qfK55m179Ms6J0FPRNgMi2Tt7eo8geeBQu5+cttv2Fd6DnRaKpnjnbyEDTKd1AOl56OVpdwNsEQ",
+	"VQZGDd9H5gmwgD/6Tt1rt5LPG5sskx/lHKM2owiX92cuOH2NwXUIkl3oudQC46WC164m+cbJV1INtsu+",
+	"dQ6MngLMGB9W6Hev+RdpH8J2R1tsNZNdefiDqqmrjOePg1xDsgjRkiwVCYHghzDMYrjDfYUAYhTv5zLJ",
+	"ZmSe8FLTHSQNi2bJHmGvE/QLcG1gHmB68KR9gtAPdKxqi3OL07hdl5Gkcr/Bc17ZgWqmUOj0L9eHopdO",
+	"d4c/tZJUcSaNkxAWPQrsQ6Da2vJegNDJ0P9uknExhQlJ6bvBedF/XoTkLhQtLxX44FlyPSQiWWlxWQE7",
+	"aPRZaoG5zoG/n+M9E9PeS3z41Ot2yEygO6PzB7cP6V0AUyq+gr591SN2597iXeYZHV4zxsO6TZ4fhBKJ",
+	"cTJeBunKpIqpfAr8KdqK6AiKhJS7ae079gVUYDIaNaY7iR8s9SyQ+YapuJGqZvi/RB7cZZKAD2bb1Cma",
+	"apTeDktLqXtvh2UxJ6JEQ2mQzOqLr3hv1z0pgx7I/fCKARuo1AJTmPDiChsdtN2TQ6Yw8liLt5dEUlQU",
+	"CJv1RMeO7+zRh0XCh1iIF21erbFxAFrMDn948vWTfwYA",
 }
 
 // decodeSpec returns the embedded OpenAPI spec as raw JSON bytes,

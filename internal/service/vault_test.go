@@ -167,3 +167,46 @@ func TestVaultSharedGrantsAndURLBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestVaultSupportsDeclaredSecretTypes(t *testing.T) {
+	for _, kind := range []string{"bearer", "header", "api_key", "basic"} {
+		t.Run(kind, func(t *testing.T) {
+			svc, project := newVaultFixture(t)
+			secret, err := svc.CreateSecret(agentAdminIdentity(), CreateVaultSecretInput{ProjectID: project.ID, Name: "typed-" + kind, Type: kind, Scope: "private", AllowedPatterns: []string{"https://api.example.com/*"}, Plaintext: "typed-secret"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest("GET", "https://api.example.com/v1", nil)
+			if _, err := svc.InjectIntoRequest(agentAdminIdentity(), secret.ID, req); err != nil {
+				t.Fatal(err)
+			}
+			expected := "typed-secret"
+			if kind == "bearer" {
+				expected = "Bearer typed-secret"
+			}
+			if req.Header.Get("Authorization") != expected {
+				t.Fatalf("header=%q want %q", req.Header.Get("Authorization"), expected)
+			}
+		})
+	}
+}
+
+func TestVaultUnavailableWithoutEncryptionKey(t *testing.T) {
+	valid, project := newVaultFixture(t)
+	secret := createVaultSecret(t, valid, project.ID, "private")
+	unavailable := NewVaultService(valid.db, nil)
+	_, err := unavailable.CreateSecret(agentAdminIdentity(), CreateVaultSecretInput{ProjectID: project.ID, Name: "no-key", Type: "bearer", Scope: "private", AllowedPatterns: []string{"https://api.example.com/*"}, Plaintext: "secret"})
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("create err=%v", err)
+	}
+	if _, err := unavailable.RotateSecret(agentAdminIdentity(), secret.ID, "new-secret"); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("rotate err=%v", err)
+	}
+	req := httptest.NewRequest("GET", "https://api.example.com/v1/models", nil)
+	if _, err := unavailable.InjectIntoRequest(agentAdminIdentity(), secret.ID, req); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("inject err=%v", err)
+	}
+	if req.Header.Get("Authorization") != "" {
+		t.Fatal("unavailable vault injected a value")
+	}
+}

@@ -32,7 +32,7 @@
           <el-table-column label="版本 / 升级" min-width="125"><template #default="{ row }"><div>{{ row.version || '未注册' }}</div><el-tag v-if="row.upgrade_status === 'rolling'" size="small" type="warning">rolling → {{ row.upgrade_target_version }}</el-tag></template></el-table-column>
           <el-table-column label="任务" width="90"><template #default="{ row }">{{ row.running_tasks }} / {{ row.waiting_tasks }}</template></el-table-column>
           <el-table-column label="心跳" min-width="145"><template #default="{ row }">{{ formatTime(row.last_heartbeat_at) }}</template></el-table-column>
-          <el-table-column label="操作" width="180" fixed="right"><template #default="{ row }"><el-button link type="primary" @click="openUpgrade(row)">滚动升级</el-button><el-button link :type="row.enabled ? 'danger' : 'success'" @click="toggleWorker(row)">{{ row.enabled ? '停止' : '启用' }}</el-button></template></el-table-column>
+          <el-table-column label="操作" width="270" fixed="right"><template #default="{ row }"><el-button link type="primary" @click="openUpgrade(row)">滚动升级</el-button><el-button link type="primary" @click="rotateToken(row)">轮换 Token</el-button><el-button link :type="row.enabled ? 'danger' : 'success'" @click="toggleWorker(row)">{{ row.enabled ? '停止' : '启用' }}</el-button></template></el-table-column>
         </el-table>
       </el-tab-pane>
       <el-tab-pane label="注入测试" name="injection">
@@ -83,7 +83,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { listAgentCatalog, type AgentCatalogItem } from '@/api/agents'
-import { createVaultSecret, createWorker, deleteVaultSecret, injectVaultSecret, listSecurityAudits, listVaultSecrets, listWorkers, rotateVaultSecret, setVaultGrant, setWorkerEnabled, updateVaultSecret, upgradeWorker, type SecurityAudit, type VaultInjectionResult, type VaultSecret, type VaultSecretInput, type Worker } from '@/api/vault'
+import { createVaultSecret, createWorker, deleteVaultSecret, injectVaultSecret, listSecurityAudits, listVaultSecrets, listWorkers, rotateVaultSecret, rotateWorkerToken, setVaultGrant, setWorkerEnabled, updateVaultSecret, upgradeWorker, type SecurityAudit, type VaultInjectionResult, type VaultSecret, type VaultSecretInput, type Worker } from '@/api/vault'
 
 const projectId = ref(localStorage.getItem('litmus_current_project_id') || '')
 const tab = ref('vault')
@@ -140,6 +140,7 @@ async function removeSecret(row: Record<string, unknown>): Promise<void> { const
 async function saveWorker(): Promise<void> { if (!projectId.value) return; saving.value = true; try { const worker = await createWorker(projectId.value, { name: workerForm.value.name, labels: workerForm.value.labels.split(',').map((item) => item.trim()).filter(Boolean), agent_ids: workerForm.value.agent_ids }); registrationToken.value = worker.registration_token || ''; workerDialog.value = false; tokenDialog.value = true; workerForm.value.name = ''; workerForm.value.labels = ''; workerForm.value.agent_ids = []; await Promise.all([loadWorkers(), loadAudits()]) } catch (err) { ElMessage.error(errorMessage(err)) } finally { saving.value = false } }
 async function copyToken(): Promise<void> { await navigator.clipboard.writeText(registrationToken.value); ElMessage.success('已复制') }
 async function toggleWorker(row: Record<string, unknown>): Promise<void> { const worker = row as unknown as Worker; try { await setWorkerEnabled(worker.id, !worker.enabled); await Promise.all([loadWorkers(), loadAudits()]) } catch (err) { ElMessage.error(errorMessage(err)) } }
+async function rotateToken(row: Record<string, unknown>): Promise<void> { const worker = row as unknown as Worker; try { const rotated = await rotateWorkerToken(worker.id); registrationToken.value = rotated.registration_token || ''; tokenDialog.value = true; await Promise.all([loadWorkers(), loadAudits()]) } catch (err) { ElMessage.error(errorMessage(err)) } }
 function openUpgrade(row: Record<string, unknown>): void { const worker = row as unknown as Worker; activeWorker.value = worker; upgradeVersion.value = ''; upgradeDialog.value = true }
 async function saveUpgrade(): Promise<void> { if (!activeWorker.value) return; saving.value = true; try { await upgradeWorker(activeWorker.value.id, upgradeVersion.value); upgradeDialog.value = false; ElMessage.success('已进入 rolling，等待 Worker 以目标版本心跳确认'); await Promise.all([loadWorkers(), loadAudits()]) } catch (err) { ElMessage.error(errorMessage(err)) } finally { saving.value = false } }
 async function testInjection(): Promise<void> { injecting.value = true; injectionResult.value = null; try { injectionResult.value = await injectVaultSecret(injectForm.value.secret_id, { target_url: injectForm.value.target_url, method: injectForm.value.method, body: injectForm.value.body }); await loadAudits() } catch (err) { ElMessage.error(errorMessage(err)); await loadAudits().catch(() => undefined) } finally { injecting.value = false } }

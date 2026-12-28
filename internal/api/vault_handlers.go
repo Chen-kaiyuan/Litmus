@@ -303,6 +303,19 @@ func (s *Server) SetWorkerEnabled(c *gin.Context, id IdPathParam) {
 	evalWriteJSON(c, http.StatusOK, worker)
 }
 
+func (s *Server) RotateWorkerToken(c *gin.Context, id IdPathParam) {
+	resourceID := vaultWorkerID(c, id)
+	if resourceID == 0 {
+		return
+	}
+	worker, err := s.Workers.RotateWorkerToken(actorV21(c), resourceID)
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	evalWriteJSON(c, http.StatusOK, worker)
+}
+
 func (s *Server) StartWorkerUpgrade(c *gin.Context, id IdPathParam) {
 	resourceID := vaultWorkerID(c, id)
 	if resourceID == 0 {

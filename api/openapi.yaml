@@ -6829,6 +6829,19 @@ paths:
         default: { $ref: "#/components/responses/AgentAPIError" }
       x-litmus-resource: envs
       x-litmus-scope: write
+  /api/v1/workers/{id}/rotate-token:
+    post:
+      summary: 轮换 Worker 注册 Token，旧 Token 立即失效
+      operationId: RotateWorkerToken
+      parameters: [{ $ref: "#/components/parameters/IdPathParam" }]
+      responses:
+        "200":
+          description: 新 Token 仅此响应返回一次，数据库仅保存 SHA-256
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/WorkerView" } }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+      x-litmus-resource: envs
+      x-litmus-scope: write
   /api/v1/projects/{projectId}/security-audits:
     get:
       summary: 项目安全审计

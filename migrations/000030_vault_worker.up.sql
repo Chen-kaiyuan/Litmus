@@ -62,8 +62,9 @@ CREATE TABLE security_audit_logs (
     action TEXT NOT NULL,
     resource_type TEXT NOT NULL,
     resource_id BIGINT,
-    target_host TEXT NOT NULL DEFAULT '',
-    details_json TEXT NOT NULL DEFAULT '{}',
+  target_host TEXT NOT NULL DEFAULT '',
+  request_id TEXT NOT NULL DEFAULT '',
+  details_json TEXT NOT NULL DEFAULT '{}',
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX idx_security_audit_project_created ON security_audit_logs(project_id, created_at);

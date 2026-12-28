@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"time"
 
 	"gorm.io/gorm"
@@ -80,20 +81,32 @@ func (w *Worker) BeforeCreate(_ *gorm.DB) error {
 }
 
 type SecurityAuditLog struct {
-	ID           int64     `gorm:"primaryKey" json:"id"`
-	ProjectID    int64     `json:"project_id"`
-	ActorUserID  *int64    `json:"actor_user_id"`
-	Action       string    `json:"action"`
-	ResourceType string    `json:"resource_type"`
-	ResourceID   *int64    `json:"resource_id"`
-	TargetHost   string    `json:"target_host"`
-	DetailsJSON  string    `json:"details_json"`
-	CreatedAt    time.Time `json:"created_at"`
+	ID           int64          `gorm:"primaryKey" json:"id"`
+	ProjectID    int64          `json:"project_id"`
+	ActorUserID  *int64         `json:"actor_user_id"`
+	Action       string         `json:"action"`
+	ResourceType string         `json:"resource_type"`
+	ResourceID   *int64         `json:"resource_id"`
+	TargetHost   string         `json:"target_host"`
+	RequestID    string         `json:"request_id"`
+	DetailsJSON  string         `json:"-"`
+	Details      map[string]any `gorm:"-" json:"details"`
+	CreatedAt    time.Time      `json:"created_at"`
 }
 
 func (a *SecurityAuditLog) BeforeCreate(_ *gorm.DB) error {
 	if a.ID == 0 {
 		a.ID = NewID()
+	}
+	return nil
+}
+
+func (a *SecurityAuditLog) AfterFind(_ *gorm.DB) error {
+	a.Details = map[string]any{}
+	if a.DetailsJSON != "" {
+		if err := json.Unmarshal([]byte(a.DetailsJSON), &a.Details); err != nil {
+			return err
+		}
 	}
 	return nil
 }

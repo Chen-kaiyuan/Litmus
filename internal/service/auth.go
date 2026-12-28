@@ -40,6 +40,7 @@ var (
 	ErrUnprocessable       = errors.New("资源内容超限")
 	ErrInvalidScope        = errors.New("scope 非法")
 	ErrNotFound            = errors.New("资源不存在或无权访问")
+	ErrUnavailable         = errors.New("服务暂不可用")
 	ErrOldPasswordMismatch = errors.New("旧密码不正确")
 )
 
