@@ -1,5 +1,6 @@
 import type { components } from './schema'
 import { request } from './http'
+import { unwrapItems, type ListEnvelope } from './list'
 
 export type AgentKind = 'requirement_analyst' | 'test_designer' | 'data_builder' | 'code_reviewer' | 'custom'
 export type ToolPolicy = 'allow' | 'deny' | 'ask'
@@ -70,10 +71,11 @@ export interface AgentConfigInput {
 export type AgentDiff = components['schemas']['AgentV21DiffResponse']
 export type AgentTrialResult = components['schemas']['AgentV21TrialResponse']
 
-export function listAgentCatalog(projectId: string, q = '', includeDisabled = true): Promise<AgentCatalogItem[]> {
+export async function listAgentCatalog(projectId: string, q = '', includeDisabled = true): Promise<AgentCatalogItem[]> {
   const params = new URLSearchParams({ include_disabled: String(includeDisabled) })
   if (q) params.set('q', q)
-  return request('GET', `/projects/${projectId}/agent-catalog?${params.toString()}`)
+  const response = await request<ListEnvelope<AgentCatalogItem>>('GET', `/projects/${projectId}/agent-catalog?${params.toString()}`)
+  return unwrapItems(response)
 }
 
 export function createAgent(projectId: string, body: AgentConfigInput): Promise<AgentDetail> {
@@ -89,8 +91,9 @@ export function getAgentCatalog(agentId: string, version?: number): Promise<Agen
   return request('GET', `/agent-catalog/${agentId}${suffix}`)
 }
 
-export function listAgentCatalogVersions(agentId: string): Promise<AgentVersionInfo[]> {
-  return request('GET', `/agent-catalog/${agentId}/versions`)
+export async function listAgentCatalogVersions(agentId: string): Promise<AgentVersionInfo[]> {
+  const response = await request<ListEnvelope<AgentVersionInfo>>('GET', `/agent-catalog/${agentId}/versions`)
+  return unwrapItems(response)
 }
 
 export function publishAgentVersion(agentId: string, body: AgentConfigInput): Promise<AgentDetail> {

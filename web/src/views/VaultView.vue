@@ -82,10 +82,13 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { useRoute } from 'vue-router'
+import { useProjectsStore } from '@/stores/projects'
 import { listAgentCatalog, type AgentCatalogItem } from '@/api/agents'
 import { createVaultSecret, createWorker, deleteVaultSecret, injectVaultSecret, listSecurityAudits, listVaultSecrets, listWorkers, rotateVaultSecret, rotateWorkerToken, setVaultGrant, setWorkerEnabled, updateVaultSecret, upgradeWorker, type SecurityAudit, type VaultInjectionResult, type VaultSecret, type VaultSecretInput, type Worker } from '@/api/vault'
 
-const projectId = ref(localStorage.getItem('litmus_current_project_id') || '')
+const route = useRoute(), projects = useProjectsStore()
+const projectId = computed(() => String(route.params.projectId ?? projects.current?.id ?? ''))
 const tab = ref('vault')
 const loading = ref(false)
 const saving = ref(false)

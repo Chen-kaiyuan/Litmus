@@ -1,4 +1,5 @@
 import { request } from './http'
+import { unwrapItems, type ListEnvelope } from './list'
 
 export interface ExecutionEnv {
   id: string
@@ -36,8 +37,9 @@ export interface ExecutionEnvUsage {
   can_archive: boolean
 }
 
-export function listTestEnvs(projectId: string, includeArchived = true): Promise<ExecutionEnv[]> {
-  return request('GET', `/projects/${projectId}/test-envs?include_archived=${includeArchived}`)
+export async function listTestEnvs(projectId: string, includeArchived = true): Promise<ExecutionEnv[]> {
+  const response = await request<ListEnvelope<ExecutionEnv>>('GET', `/projects/${projectId}/test-envs?include_archived=${includeArchived}`)
+  return unwrapItems(response)
 }
 
 export function createTestEnv(projectId: string, body: ExecutionEnvInput): Promise<ExecutionEnv> {

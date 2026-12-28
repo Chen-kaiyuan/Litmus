@@ -1,5 +1,6 @@
 import { request } from './http'
 import type { components } from './schema'
+import { unwrapItems, type ListEnvelope } from './list'
 
 export type IterationTask = components['schemas']['IterationTask']
 export type IterationRound = components['schemas']['IterationRound']
@@ -9,12 +10,13 @@ export type IterationRoundView = components['schemas']['IterationRoundView']
 export type CreateIterationTaskInput = components['schemas']['CreateIterationTaskInput']
 export type RunIterationRoundInput = components['schemas']['RunIterationRoundInput']
 
-export function listIterationTasks(projectId: string, agentId = '', status = ''): Promise<IterationTask[]> {
+export async function listIterationTasks(projectId: string, agentId = '', status = ''): Promise<IterationTask[]> {
   const params = new URLSearchParams()
   if (agentId) params.set('agent_id', agentId)
   if (status) params.set('status', status)
   const suffix = params.size ? `?${params}` : ''
-  return request('GET', `/projects/${projectId}/iteration-tasks${suffix}`)
+  const response = await request<ListEnvelope<IterationTask>>('GET', `/projects/${projectId}/iteration-tasks${suffix}`)
+  return unwrapItems(response)
 }
 
 export function createIterationTask(projectId: string, body: CreateIterationTaskInput): Promise<IterationTask> {

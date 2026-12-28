@@ -1,7 +1,10 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import ElementPlus from 'element-plus'
+import { createPinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import VaultView from './VaultView.vue'
+
+vi.mock('vue-router', () => ({ useRoute: () => ({ params: { projectId: '1' } }) }))
 
 const mocks = vi.hoisted(() => ({
   listVaultSecrets: vi.fn(),
@@ -34,7 +37,6 @@ const worker = { id: '2', project_id: '1', name: 'worker-a', enabled: true, stat
 describe('VaultView', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    localStorage.setItem('litmus_current_project_id', '1')
     mocks.listVaultSecrets.mockResolvedValue([secret])
     mocks.listWorkers.mockResolvedValue([worker])
     mocks.listSecurityAudits.mockResolvedValue([{ id: '3', project_id: '1', actor_user_id: '1', action: 'vault.created', resource_type: 'vault_secret', resource_id: '1', request_id: 'r1', details: { version: 1 }, created_at: '2026-12-28T00:00:00Z' }])
@@ -44,7 +46,7 @@ describe('VaultView', () => {
   })
 
   it('renders the four workbenches and performs a real injection request', async () => {
-    const wrapper = mount(VaultView, { global: { plugins: [ElementPlus] } })
+    const wrapper = mount(VaultView, { global: { plugins: [ElementPlus, createPinia()] } })
     await flushPromises()
     expect(wrapper.text()).toContain('GitLab Token')
     expect(wrapper.text()).not.toContain('vault-test-secret')
@@ -70,7 +72,7 @@ describe('VaultView', () => {
   })
 
   it('rotates a worker token and shows the new value once', async () => {
-    const wrapper = mount(VaultView, { global: { plugins: [ElementPlus] } })
+    const wrapper = mount(VaultView, { global: { plugins: [ElementPlus, createPinia()] } })
     await flushPromises()
     await wrapper.find('[role="tab"][aria-controls="pane-workers"]').trigger('click')
     await flushPromises()
