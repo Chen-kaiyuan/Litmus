@@ -12,6 +12,12 @@ describe('resolveRouteModule 路由归属模块判定', () => {
     ).toBe('knowledge')
   })
 
+  it('项目内 Skills 深链归知识库模块', () => {
+    expect(
+      resolveRouteModule({ inProject: true, section: 'skills', projectId: 'p1', path: '/projects/p1/skills' }),
+    ).toBe('knowledge')
+  })
+
   it('项目内 AI 分析三个子路由均归 code 模块（先于 testing 判定）', () => {
     expect(
       resolveRouteModule({ inProject: true, section: 'code', projectId: 'p1', path: '/projects/p1/code/analyses' }),
@@ -70,6 +76,10 @@ describe('switchTargetSection 切换项目目标 section', () => {
   it('知识库模块内切项目固定落知识库页（模块锚定）', () => {
     expect(switchTargetSection('knowledge', 'cases', KEEPABLE)).toBe('knowledge')
     expect(switchTargetSection('knowledge', '', KEEPABLE)).toBe('knowledge')
+  })
+
+  it('知识库模块切项目保持 Skills 页面', () => {
+    expect(switchTargetSection('knowledge', 'skills', KEEPABLE)).toBe('skills')
   })
 
   it('AI 分析模块内切项目固定落代码分析页（模块锚定，含子路径）', () => {

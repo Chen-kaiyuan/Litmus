@@ -203,6 +203,7 @@ func main() {
 		Auth: authSvc, Users: userSvc, Projects: projectSvc, Modules: moduleSvc, Cases: caseSvc,
 		Plans: planSvc, Generations: genSvc, Attachments: attachmentSvc, DefectDrafts: defectDraftSvc,
 		Defects: defectSvc, GitlabSync: gitlabSync, Envs: envSvc, Knowledge: knowledgeSvc,
+		Skills:     service.NewSkillsService(db),
 		Dashboards: dashboardSvc, JobRoles: jobRoleSvc, Settings: settingsSvc,
 		CodeAnalyses: codeAnalysisSvc, CodeDims: codeDimSvc, LarkAuth: larkAuthSvc,
 		Agents: agentSvc, Sessions: agentSessionSvc, Runs: agentRunSvc, Actions: pendingActionSvc,

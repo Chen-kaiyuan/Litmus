@@ -14,6 +14,7 @@ function session(overrides: Partial<AgentSession> = {}): AgentSession {
     agent_id: 'agent-1',
     agent_version_id: 'version-1',
     agent_version: 1,
+    skill_snapshot: [],
     env_id: null,
     env_snapshot: [],
     env_snapshot_sha256: null,

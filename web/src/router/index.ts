@@ -52,6 +52,12 @@ const router = createRouter({
       meta: { requiresAuth: true },
     },
     {
+      path: '/projects/:projectId/skills',
+      name: 'project-skills',
+      component: () => import('@/views/SkillsView.vue'),
+      meta: { requiresAuth: true },
+    },
+    {
       path: '/projects/:projectId/code/analyses',
       name: 'project-code-analyses',
       component: () => import('@/views/CodeAnalysisView.vue'),

@@ -11,6 +11,7 @@ import {
   restoreKnowledgeDocVersion,
 } from '@/api/litmus'
 import type { KnowledgeDocInfo, KnowledgeDocVersionDetail, KnowledgeDocVersionInfo } from '@/api/types'
+import { diffKnowledgeVersions, type ContentDiff } from '@/api/skills'
 import { useProjectsStore } from '@/stores/projects'
 import { formatDateTime } from '@/utils/format'
 import { renderMarkdown } from '@/utils/markdown'
@@ -37,10 +38,15 @@ const memberNames = ref<Record<string, string>>({})
 const snapshot = ref<KnowledgeDocVersionDetail | null>(null)
 const snapshotLoading = ref(false)
 const restoring = ref(false)
+const diffFrom = ref(1)
+const diffTo = ref(1)
+const diffResult = ref<ContentDiff | null>(null)
+const diffLoading = ref(false)
 
 watch(visible, (open) => {
   if (open && props.docId) {
     snapshot.value = null
+    diffResult.value = null
     void fetchVersions()
     void fetchMembers()
   }
@@ -51,12 +57,28 @@ async function fetchVersions(): Promise<void> {
   loading.value = true
   try {
     versions.value = await listKnowledgeDocVersions(props.docId)
+    diffTo.value = versions.value[0]?.version ?? 1
+    diffFrom.value = versions.value[1]?.version ?? diffTo.value
   } catch (err) {
     ElMessage.error(errorMessage(err))
   } finally {
     loading.value = false
   }
 }
+
+async function compareVersions(): Promise<void> {
+  if (!props.docId || diffLoading.value) return
+  diffLoading.value = true
+  try {
+    diffResult.value = await diffKnowledgeVersions(props.docId, diffFrom.value, diffTo.value)
+  } catch (err) {
+    ElMessage.error(errorMessage(err))
+  } finally {
+    diffLoading.value = false
+  }
+}
+
+defineExpose({ compareVersions })
 
 /** 保存人展示：全量用户简表映射（仅用于展示，失败回退显示用户 ID——同用例版本面板） */
 async function fetchMembers(): Promise<void> {
@@ -136,6 +158,17 @@ function restore(detail: KnowledgeDocVersionDetail): void {
       </el-table>
       <p class="hint">{{ t('knowledge.versions.listHint') }}</p>
 
+      <div class="diff-controls">
+        <el-select v-model="diffFrom" aria-label="对比起始版本">
+          <el-option v-for="item in versions" :key="`from-${item.version}`" :label="`从 v${item.version}`" :value="item.version" />
+        </el-select>
+        <el-select v-model="diffTo" aria-label="对比目标版本">
+          <el-option v-for="item in versions" :key="`to-${item.version}`" :label="`到 v${item.version}`" :value="item.version" />
+        </el-select>
+        <el-button size="small" :loading="diffLoading" @click="compareVersions">对比版本</el-button>
+      </div>
+      <pre v-if="diffResult" class="diff-result">{{ diffResult.unified_diff || '两个版本内容一致' }}</pre>
+
       <!-- 版本快照：MD 渲染（同文档查看态） -->
       <div v-if="snapshot" v-loading="snapshotLoading" class="snapshot">
         <div class="snapshot-head">
@@ -191,6 +224,21 @@ function restore(detail: KnowledgeDocVersionDetail): void {
 .snapshot-head h3 {
   margin: 0;
   font-size: 15px;
+}
+
+.diff-controls { display: flex; align-items: center; gap: 8px; }
+.diff-controls .el-select { width: 140px; }
+.diff-result {
+  max-height: 300px;
+  margin: 0;
+  padding: 12px;
+  overflow: auto;
+  color: #d8dee9;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  background: #1f2329;
+  border-radius: 4px;
 }
 
 .snapshot-meta {

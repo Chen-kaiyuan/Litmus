@@ -5429,6 +5429,513 @@ paths:
                 format: binary
         default:
           $ref: "#/components/responses/AgentAPIError"
+  /api/v1/projects/{projectId}/skills:
+    parameters:
+      - name: projectId
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/Id"
+    get:
+      operationId: ListSkills
+      summary: Skills 技能包列表
+      description: 按名称、简述、来源过滤；只返回当前项目技能包
+      tags: ["Skills 技能包"]
+      parameters:
+        - name: q
+          in: query
+          schema:
+            type: string
+        - name: origin
+          in: query
+          schema:
+            type: string
+            enum: [manual, knowledge, backtest, market]
+      responses:
+        "200":
+          description: 技能包列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SkillInfo"
+        default:
+          $ref: "#/components/responses/AgentAPIError"
+    post:
+      operationId: CreateSkill
+      summary: 人工创建技能包 v1
+      description: 生成稳定 ID 与不可变 v1；写权限 cases:write
+      tags: ["Skills 技能包"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateSkillRequest"
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillInfo"
+        default:
+          $ref: "#/components/responses/AgentAPIError"
+  /api/v1/skills/{skillId}:
+    parameters:
+      - name: skillId
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/Id"
+    get:
+      operationId: GetSkill
+      summary: Skill 当前版本详情
+      tags: ["Skills 技能包"]
+      parameters:
+        - name: project_id
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/Id"
+      responses:
+        "200":
+          description: 当前版本正文与来源
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillVersionInfo"
+        default:
+          $ref: "#/components/responses/AgentAPIError"
+  /api/v1/skills/{skillId}/versions:
+    parameters:
+      - name: skillId
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/Id"
+    get:
+      operationId: ListSkillVersions
+      summary: 不可变版本历史
+      tags: ["Skills 技能包"]
+      parameters:
+        - name: project_id
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/Id"
+      responses:
+        "200":
+          description: 按版本号升序返回完整快照
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SkillVersionInfo"
+        default:
+          $ref: "#/components/responses/AgentAPIError"
+    post:
+      operationId: CreateSkillVersion
+      summary: 编辑并保存 Skill 新版本
+      description: 始终插入 current_version+1，不覆盖旧版本
+      tags: ["Skills 技能包"]
+      parameters:
+        - name: project_id
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/Id"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateSkillVersionRequest"
+      responses:
+        "201":
+          description: 新版本已保存
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillVersionInfo"
+        default:
+          $ref: "#/components/responses/AgentAPIError"
+  /api/v1/skills/{skillId}/versions/{version}:
+    parameters:
+      - name: skillId
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/Id"
+      - name: version
+        in: path
+        required: true
+        schema:
+          type: integer
+          minimum: 1
+    get:
+      operationId: GetSkillVersion
+      summary: 查看 Skill 历史版本
+      tags: ["Skills 技能包"]
+      parameters:
+        - name: project_id
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/Id"
+      responses:
+        "200":
+          description: 历史版本完整快照
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillVersionInfo"
+        default:
+          $ref: "#/components/responses/AgentAPIError"
+  /api/v1/skills/{skillId}/diff:
+    parameters:
+      - name: skillId
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/Id"
+    get:
+      operationId: DiffSkillVersions
+      summary: 对比 Skill 两个不可变版本
+      tags: ["Skills 技能包"]
+      parameters:
+        - name: project_id
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/Id"
+        - name: from_version
+          in: query
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+        - name: to_version
+          in: query
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        "200":
+          description: unified diff
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ContentDiffInfo"
+        default:
+          $ref: "#/components/responses/AgentAPIError"
+  /api/v1/skills/{skillId}/download:
+    parameters:
+      - name: skillId
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/Id"
+    get:
+      operationId: DownloadSkillVersion
+      summary: 下载 Skill Markdown 或 ZIP
+      description: 纯 SKILL.md 返回 text/markdown；含附件返回真实 ZIP
+      tags: ["Skills 技能包"]
+      parameters:
+        - name: project_id
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/Id"
+        - name: version
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        "200":
+          description: 文件内容
+          headers:
+            Content-Disposition:
+              schema:
+                type: string
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        default:
+          $ref: "#/components/responses/AgentAPIError"
+  /api/v1/projects/{projectId}/skill-mounts:
+    parameters:
+      - name: projectId
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/Id"
+    get:
+      operationId: ListSkillMounts
+      summary: Agent Skill 挂载映射
+      tags: ["Skills 技能包"]
+      responses:
+        "200":
+          description: 当前项目稳定 ID 挂载映射
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SkillMountInfo"
+        default:
+          $ref: "#/components/responses/AgentAPIError"
+    post:
+      operationId: MountSkill
+      summary: 挂载 Skill 到 Agent
+      description: 新会话钉住当前不可变版本；既有会话不受影响
+      tags: ["Skills 技能包"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MountSkillRequest"
+      responses:
+        "201":
+          description: 已挂载
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillMountInfo"
+        default:
+          $ref: "#/components/responses/AgentAPIError"
+  /api/v1/projects/{projectId}/skill-mounts/{agentId}/{skillId}:
+    parameters:
+      - name: projectId
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/Id"
+      - name: agentId
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/Id"
+      - name: skillId
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/Id"
+    delete:
+      operationId: UnmountSkill
+      summary: 卸下 Agent Skill
+      tags: ["Skills 技能包"]
+      responses:
+        "204":
+          description: 已卸下；既有会话继续沿用快照
+        default:
+          $ref: "#/components/responses/AgentAPIError"
+  /api/v1/projects/{projectId}/skill-market:
+    parameters:
+      - name: projectId
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/Id"
+    get:
+      operationId: ListSkillMarket
+      summary: Skills 市场条目
+      tags: ["Skills 技能包"]
+      parameters:
+        - name: q
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 全局市场目录，经项目权限过滤访问
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SkillMarketEntryInfo"
+        default:
+          $ref: "#/components/responses/AgentAPIError"
+  /api/v1/skill-market/{entryId}:
+    parameters:
+      - name: entryId
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/Id"
+    get:
+      operationId: GetSkillMarketEntry
+      summary: 市场条目与全部版本
+      tags: ["Skills 技能包"]
+      parameters:
+        - name: project_id
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/Id"
+      responses:
+        "200":
+          description: 条目、发布者、权限要求及版本
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillMarketEntryInfo"
+        default:
+          $ref: "#/components/responses/AgentAPIError"
+  /api/v1/skill-market/{entryId}/versions/{version}:
+    parameters:
+      - name: entryId
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/Id"
+      - name: version
+        in: path
+        required: true
+        schema:
+          type: integer
+          minimum: 1
+    get:
+      operationId: GetSkillMarketVersion
+      summary: 市场版本正文
+      tags: ["Skills 技能包"]
+      parameters:
+        - name: project_id
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/Id"
+      responses:
+        "200":
+          description: 市场版本完整内容
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillMarketVersionInfo"
+        default:
+          $ref: "#/components/responses/AgentAPIError"
+  /api/v1/skill-market/{entryId}/install:
+    parameters:
+      - name: entryId
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/Id"
+    post:
+      operationId: InstallSkillMarket
+      summary: 安装或升级为本地 Skill
+      description: 升级追加本地不可变版本，不修改历史或既有会话
+      tags: ["Skills 技能包"]
+      parameters:
+        - name: project_id
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/Id"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InstallSkillMarketRequest"
+      responses:
+        "201":
+          description: 已安装或升级
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillInfo"
+        default:
+          $ref: "#/components/responses/AgentAPIError"
+  /api/v1/knowledge/docs/{docId}/diff:
+    parameters:
+      - name: docId
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: DiffKnowledgeDocVersions
+      summary: 对比知识文档两个版本
+      tags: ["知识库"]
+      parameters:
+        - name: from_version
+          in: query
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+        - name: to_version
+          in: query
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        "200":
+          description: unified diff
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ContentDiffInfo"
+        default:
+          $ref: "#/components/responses/AgentAPIError"
+  /api/v1/knowledge/docs/{docId}/distill-skill-preview:
+    parameters:
+      - name: docId
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      operationId: DistillKnowledgeSkillPreview
+      summary: 提炼知识文档为 Skill 骨架
+      description: 最多 8 条清单；预览可编辑，不落库
+      tags: ["知识库", "Skills 技能包"]
+      responses:
+        "200":
+          description: 可编辑 Skill 骨架
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillDistillationPreview"
+        default:
+          $ref: "#/components/responses/AgentAPIError"
+  /api/v1/knowledge/docs/{docId}/skills:
+    parameters:
+      - name: docId
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      operationId: CreateSkillFromKnowledge
+      summary: 保存知识提炼结果为 Skill v1
+      description: 记录来源文档 ID；写权限 knowledge:write
+      tags: ["知识库", "Skills 技能包"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateSkillFromKnowledgeRequest"
+      responses:
+        "201":
+          description: Skill v1 已保存
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillInfo"
+        default:
+          $ref: "#/components/responses/AgentAPIError"
 components:
   responses:
     AgentAPIError:
@@ -6041,7 +6548,7 @@ components:
     AgentSessionInfo:
       type: object
       description: 钉版 Session 安全视图；source=agent 可用于列表联合判别，只含 PRD/Design 引用、上下文与环境快照摘要及非敏感元数据
-      required: [id, source, project_id, agent_id, agent_version_id, agent_version, env_id, env_snapshot, env_snapshot_sha256, prd_source, prd_ref, design_ref, context_snapshotted, context_snapshot_sha256, status, active_run_id, last_run_id, last_seq, created_by, created_at, updated_at]
+      required: [id, source, project_id, agent_id, agent_version_id, agent_version, skill_snapshot, env_id, env_snapshot, env_snapshot_sha256, prd_source, prd_ref, design_ref, context_snapshotted, context_snapshot_sha256, status, active_run_id, last_run_id, last_seq, created_by, created_at, updated_at]
       properties:
         id:
           $ref: "#/components/schemas/Id"
@@ -6058,6 +6565,11 @@ components:
         agent_version:
           type: integer
           minimum: 1
+        skill_snapshot:
+          type: array
+          description: 创建时固定的 Skill ID 与不可变版本引用；不含正文或秘密
+          items:
+            $ref: "#/components/schemas/SkillSnapshotEntry"
         env_id:
           allOf:
             - $ref: "#/components/schemas/Id"
@@ -8248,6 +8760,291 @@ components:
           type: string
           format: date-time
           description: 关联时间
+    SkillOrigin:
+      type: string
+      enum: [manual, knowledge, backtest, market]
+      description: 人工创建 / 知识库提炼 / 回测沉淀 / 市场安装
+    SkillFile:
+      type: object
+      required: [path, content]
+      properties:
+        path:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: 安全相对路径；不得为 SKILL.md、绝对路径或包含 ..
+        content:
+          type: string
+          description: 文本内容；与 SKILL.md 合计不超过 20MiB
+    SkillInfo:
+      type: object
+      required: [id, project_id, name, description, origin, from, source_document_id, current_version, market_entry_id, market_version, created_by, created_at, updated_at]
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        project_id:
+          $ref: "#/components/schemas/Id"
+        name:
+          type: string
+          maxLength: 128
+        description:
+          type: string
+          maxLength: 2048
+        origin:
+          $ref: "#/components/schemas/SkillOrigin"
+        from:
+          type: string
+          maxLength: 2048
+          description: 来源文档或市场条目说明
+        source_document_id:
+          allOf:
+            - $ref: "#/components/schemas/Id"
+          nullable: true
+        current_version:
+          type: integer
+          minimum: 1
+        market_entry_id:
+          allOf:
+            - $ref: "#/components/schemas/Id"
+          nullable: true
+        market_version:
+          type: integer
+          minimum: 0
+        created_by:
+          $ref: "#/components/schemas/Id"
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    SkillVersionInfo:
+      type: object
+      required: [id, skill_id, project_id, name, description, origin, from, source_document_id, current_version, version, content_md, files, created_by, created_at]
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        skill_id:
+          $ref: "#/components/schemas/Id"
+        project_id:
+          $ref: "#/components/schemas/Id"
+        name:
+          type: string
+        description:
+          type: string
+        origin:
+          $ref: "#/components/schemas/SkillOrigin"
+        from:
+          type: string
+        source_document_id:
+          allOf:
+            - $ref: "#/components/schemas/Id"
+          nullable: true
+        current_version:
+          type: integer
+          minimum: 1
+        version:
+          type: integer
+          minimum: 1
+        content_md:
+          type: string
+          description: SKILL.md 正文
+        files:
+          type: array
+          items:
+            $ref: "#/components/schemas/SkillFile"
+        created_by:
+          $ref: "#/components/schemas/Id"
+        created_at:
+          type: string
+          format: date-time
+    CreateSkillRequest:
+      type: object
+      required: [name, content_md]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        description:
+          type: string
+          maxLength: 2048
+        content_md:
+          type: string
+        files:
+          type: array
+          maxItems: 199
+          items:
+            $ref: "#/components/schemas/SkillFile"
+    CreateSkillVersionRequest:
+      type: object
+      required: [content_md]
+      properties:
+        content_md:
+          type: string
+        files:
+          type: array
+          maxItems: 199
+          items:
+            $ref: "#/components/schemas/SkillFile"
+    ContentDiffInfo:
+      type: object
+      required: [from_version, to_version, unified_diff]
+      properties:
+        from_version:
+          type: integer
+          minimum: 1
+        to_version:
+          type: integer
+          minimum: 1
+        unified_diff:
+          type: string
+          description: unified diff；相同版本为空串
+    SkillSnapshotEntry:
+      type: object
+      required: [skill_id, skill_version_id, name, version]
+      properties:
+        skill_id:
+          $ref: "#/components/schemas/Id"
+        skill_version_id:
+          $ref: "#/components/schemas/Id"
+        name:
+          type: string
+        version:
+          type: integer
+          minimum: 1
+    MountSkillRequest:
+      type: object
+      required: [agent_id, skill_id]
+      properties:
+        agent_id:
+          $ref: "#/components/schemas/Id"
+        skill_id:
+          $ref: "#/components/schemas/Id"
+    SkillMountInfo:
+      type: object
+      required: [id, project_id, agent_id, agent_name, skill_id, skill_name, skill_version, created_by, created_at]
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        project_id:
+          $ref: "#/components/schemas/Id"
+        agent_id:
+          $ref: "#/components/schemas/Id"
+        agent_name:
+          type: string
+        skill_id:
+          $ref: "#/components/schemas/Id"
+        skill_name:
+          type: string
+        skill_version:
+          type: integer
+          minimum: 1
+        created_by:
+          $ref: "#/components/schemas/Id"
+        created_at:
+          type: string
+          format: date-time
+    SkillMarketEntryInfo:
+      type: object
+      required: [id, slug, name, publisher, description, permissions, latest_version, created_at, updated_at]
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        slug:
+          type: string
+        name:
+          type: string
+        publisher:
+          type: string
+        description:
+          type: string
+        permissions:
+          type: array
+          items:
+            type: string
+          description: 权限要求说明，不代表已自动授权
+        latest_version:
+          type: integer
+          minimum: 1
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        versions:
+          type: array
+          items:
+            $ref: "#/components/schemas/SkillMarketVersionInfo"
+    SkillMarketVersionInfo:
+      type: object
+      required: [id, entry_id, version, changelog, content_md, files, permissions, created_at]
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        entry_id:
+          $ref: "#/components/schemas/Id"
+        version:
+          type: integer
+          minimum: 1
+        changelog:
+          type: string
+        content_md:
+          type: string
+        files:
+          type: array
+          items:
+            $ref: "#/components/schemas/SkillFile"
+        permissions:
+          type: array
+          items:
+            type: string
+        created_at:
+          type: string
+          format: date-time
+    InstallSkillMarketRequest:
+      type: object
+      properties:
+        version:
+          type: integer
+          minimum: 1
+          description: 缺省安装条目最新版本
+    SkillDistillationPreview:
+      type: object
+      required: [source_document_id, source_title, name, content_md, checklist_count]
+      properties:
+        source_document_id:
+          $ref: "#/components/schemas/Id"
+        source_title:
+          type: string
+        name:
+          type: string
+        content_md:
+          type: string
+          description: 最多 8 条清单的可编辑 SKILL.md 骨架
+        checklist_count:
+          type: integer
+          minimum: 0
+          maximum: 8
+    CreateSkillFromKnowledgeRequest:
+      type: object
+      required: [name, content_md]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        description:
+          type: string
+          maxLength: 2048
+        content_md:
+          type: string
+        files:
+          type: array
+          maxItems: 199
+          items:
+            $ref: "#/components/schemas/SkillFile"
     CreateKnowledgeNodeRequest:
       type: object
       required:
@@ -8374,6 +9171,7 @@ components:
         - node_id
         - title
         - content_md
+        - current_version
         - created_by
         - created_at
         - updated_at
@@ -8394,6 +9192,10 @@ components:
         content_md:
           type: string
           description: MD 全文
+        current_version:
+          type: integer
+          minimum: 1
+          description: 当前不可变内容版本
         created_by:
           $ref: "#/components/schemas/Id"
         created_at:
@@ -8412,6 +9214,7 @@ components:
         - project_id
         - node_id
         - title
+        - current_version
         - created_by
         - created_at
         - updated_at
@@ -8429,6 +9232,9 @@ components:
           type: string
           description: 标题
           example: 登录模块设计
+        current_version:
+          type: integer
+          minimum: 1
         created_by:
           $ref: "#/components/schemas/Id"
         created_at:

@@ -113,6 +113,7 @@ function session(overrides: Partial<AgentSession> = {}): AgentSession {
     agent_id: 'agent-1',
     agent_version_id: 'version-1',
     agent_version: 3,
+    skill_snapshot: [],
     env_id: 'env-1',
     env_snapshot: [{ key: 'API_TOKEN', is_sensitive: true, remark: '服务令牌' }],
     env_snapshot_sha256: 'environment-sha256',
