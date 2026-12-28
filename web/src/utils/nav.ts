@@ -17,7 +17,7 @@ export function caseDesignerEnabledForProject(
 }
 
 /** 路由归属的一级模块（纯函数，App.vue 与单测共用）。判定次序：
- *  1. 项目内且 path 第 4 段为 knowledge / code → 知识库 / AI 分析模块（先于 testing，保证深链高亮）
+ *  1. 项目内且 path 第 4 段为 knowledge / skills / code → 知识库 / AI 分析模块（先于 testing，保证深链高亮）
  *  2. 其余带 projectId 的路由 → 测试管理（避免 /projects 列表页误入测试管理）
  *  3. 全局路径按 switch 归类 */
 export function resolveRouteModule(params: {
@@ -26,7 +26,7 @@ export function resolveRouteModule(params: {
   projectId?: string
   path: string
 }): Module {
-  if (params.inProject && params.section === 'knowledge') return 'knowledge'
+  if (params.inProject && (params.section === 'knowledge' || params.section === 'skills')) return 'knowledge'
   if (params.inProject && params.section === 'code') return 'code'
   if (params.projectId) return 'testing'
   switch (params.path) {
@@ -56,7 +56,7 @@ export function switchTargetSection(
   currentSection: string,
   keepable: Set<string>,
 ): string {
-  if (selectedModule === 'knowledge') return 'knowledge'
+  if (selectedModule === 'knowledge') return currentSection === 'skills' ? 'skills' : 'knowledge'
   if (selectedModule === 'code') return 'code/analyses'
   return keepable.has(currentSection) ? currentSection : 'cases'
 }

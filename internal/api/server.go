@@ -39,6 +39,7 @@ type Server struct {
 	// Knowledge 知识库服务（M5-1：目录树/文档 CRUD/三源检索；GenerationService 的
 	// RAG 注入持有独立实例，本字段服务 HTTP 接口）
 	Knowledge *service.KnowledgeService
+	Skills    *service.SkillsService
 	// Dashboards 度量看板服务（M5-2：三 section 纯读聚合）
 	Dashboards *service.DashboardService
 	// Settings 系统集成配置服务（M6：settings KV 读写 + 保存后 AI/飞书/GitLab 客户端热重建；

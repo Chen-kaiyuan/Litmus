@@ -99,6 +99,52 @@ func TestLoopContextSnapshotToolResultAndSemanticEventsAcrossRuns(t *testing.T) 
 	}
 }
 
+func TestLoopUsesPinnedSkillVersionContent(t *testing.T) {
+	f := newHarnessFixture(t, []modelgateway.Script{harnessTextScript("done")})
+	skill := store.Skill{ID: store.NewID(), ProjectID: f.session.ProjectID, Name: "Review Skill", Origin: "manual", CurrentVersion: 2, CreatedBy: f.session.CreatedBy}
+	if err := f.db.Create(&skill).Error; err != nil {
+		t.Fatal(err)
+	}
+	v1 := store.SkillVersion{ID: store.NewID(), SkillID: skill.ID, Version: 1, ContentMD: "# Mounted skill v1", FilesJSON: "[]", CreatedBy: f.session.CreatedBy}
+	v2 := store.SkillVersion{ID: store.NewID(), SkillID: skill.ID, Version: 2, ContentMD: "# Mounted skill v2", FilesJSON: "[]", CreatedBy: f.session.CreatedBy}
+	if err := f.db.Create(&v1).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Create(&v2).Error; err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := json.Marshal([]service.AgentSessionSkillEntry{{SkillID: skill.ID, SkillVersionID: v1.ID, Name: skill.Name, Version: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Model(&store.AgentSession{}).Where("id = ?", f.session.ID).Update("skill_snapshot_json", string(snapshot)).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	run := f.newRun(t, "use mounted skill", false)
+	if err := f.runner.Run(context.Background(), run.ID); err != nil {
+		t.Fatalf("Run with pinned Skill: %v", err)
+	}
+	requests := f.mock.Requests()
+	if len(requests) != 1 {
+		t.Fatalf("模型请求数=%d, want 1", len(requests))
+	}
+	foundV1 := false
+	for _, message := range requests[0].Messages {
+		for _, part := range message.Content {
+			if strings.Contains(part.Text, "# Mounted skill v2") {
+				t.Fatalf("会话漂移到了未钉住的 v2: %+v", requests[0].Messages)
+			}
+			if message.Role == modelgateway.RoleSystem && strings.Contains(part.Text, "# Mounted skill v1") {
+				foundV1 = true
+			}
+		}
+	}
+	if !foundV1 {
+		t.Fatalf("未把启动快照中的 SKILL.md 注入 system prompt: %+v", requests[0].Messages)
+	}
+}
+
 func TestLoopRejectsCreateCaseWithoutPlan(t *testing.T) {
 	f := newHarnessFixture(t, []modelgateway.Script{
 		harnessToolScript(modelgateway.ToolCall{ID: "unplanned-create", Name: "create_case", Arguments: json.RawMessage(`{"title":"无计划","project_id":"1"}`)}),

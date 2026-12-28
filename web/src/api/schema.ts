@@ -2057,6 +2057,322 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{projectId}/skills": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Skills 技能包列表
+         * @description 按名称、简述、来源过滤；只返回当前项目技能包
+         */
+        get: operations["ListSkills"];
+        put?: never;
+        /**
+         * 人工创建技能包 v1
+         * @description 生成稳定 ID 与不可变 v1；写权限 cases:write
+         */
+        post: operations["CreateSkill"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/skills/{skillId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                skillId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        /** Skill 当前版本详情 */
+        get: operations["GetSkill"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/skills/{skillId}/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                skillId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        /** 不可变版本历史 */
+        get: operations["ListSkillVersions"];
+        put?: never;
+        /**
+         * 编辑并保存 Skill 新版本
+         * @description 始终插入 current_version+1，不覆盖旧版本
+         */
+        post: operations["CreateSkillVersion"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/skills/{skillId}/versions/{version}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                skillId: components["schemas"]["Id"];
+                version: number;
+            };
+            cookie?: never;
+        };
+        /** 查看 Skill 历史版本 */
+        get: operations["GetSkillVersion"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/skills/{skillId}/diff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                skillId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        /** 对比 Skill 两个不可变版本 */
+        get: operations["DiffSkillVersions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/skills/{skillId}/download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                skillId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        /**
+         * 下载 Skill Markdown 或 ZIP
+         * @description 纯 SKILL.md 返回 text/markdown；含附件返回真实 ZIP
+         */
+        get: operations["DownloadSkillVersion"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{projectId}/skill-mounts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        /** Agent Skill 挂载映射 */
+        get: operations["ListSkillMounts"];
+        put?: never;
+        /**
+         * 挂载 Skill 到 Agent
+         * @description 新会话钉住当前不可变版本；既有会话不受影响
+         */
+        post: operations["MountSkill"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{projectId}/skill-mounts/{agentId}/{skillId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: components["schemas"]["Id"];
+                agentId: components["schemas"]["Id"];
+                skillId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** 卸下 Agent Skill */
+        delete: operations["UnmountSkill"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{projectId}/skill-market": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        /** Skills 市场条目 */
+        get: operations["ListSkillMarket"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/skill-market/{entryId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                entryId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        /** 市场条目与全部版本 */
+        get: operations["GetSkillMarketEntry"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/skill-market/{entryId}/versions/{version}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                entryId: components["schemas"]["Id"];
+                version: number;
+            };
+            cookie?: never;
+        };
+        /** 市场版本正文 */
+        get: operations["GetSkillMarketVersion"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/skill-market/{entryId}/install": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                entryId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 安装或升级为本地 Skill
+         * @description 升级追加本地不可变版本，不修改历史或既有会话
+         */
+        post: operations["InstallSkillMarket"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/knowledge/docs/{docId}/diff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                docId: string;
+            };
+            cookie?: never;
+        };
+        /** 对比知识文档两个版本 */
+        get: operations["DiffKnowledgeDocVersions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/knowledge/docs/{docId}/distill-skill-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                docId: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 提炼知识文档为 Skill 骨架
+         * @description 最多 8 条清单；预览可编辑，不落库
+         */
+        post: operations["DistillKnowledgeSkillPreview"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/knowledge/docs/{docId}/skills": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                docId: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 保存知识提炼结果为 Skill v1
+         * @description 记录来源文档 ID；写权限 knowledge:write
+         */
+        post: operations["CreateSkillFromKnowledge"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -2447,6 +2763,8 @@ export interface components {
             agent_id: components["schemas"]["Id"];
             agent_version_id: components["schemas"]["Id"];
             agent_version: number;
+            /** @description 创建时固定的 Skill ID 与不可变版本引用；不含正文或秘密 */
+            skill_snapshot: components["schemas"]["SkillSnapshotEntry"][];
             /** @description 创建时选择的环境 ID（未选择为 null） */
             env_id: components["schemas"]["Id"] | null;
             /** @description 环境变量安全元数据快照；任何情况下都不包含 value 或密文 */
@@ -3840,6 +4158,135 @@ export interface components {
              */
             created_at: string;
         };
+        /**
+         * @description 人工创建 / 知识库提炼 / 回测沉淀 / 市场安装
+         * @enum {string}
+         */
+        SkillOrigin: "manual" | "knowledge" | "backtest" | "market";
+        SkillFile: {
+            /** @description 安全相对路径；不得为 SKILL.md、绝对路径或包含 .. */
+            path: string;
+            /** @description 文本内容；与 SKILL.md 合计不超过 20MiB */
+            content: string;
+        };
+        SkillInfo: {
+            id: components["schemas"]["Id"];
+            project_id: components["schemas"]["Id"];
+            name: string;
+            description: string;
+            origin: components["schemas"]["SkillOrigin"];
+            /** @description 来源文档或市场条目说明 */
+            from: string;
+            source_document_id: components["schemas"]["Id"] | null;
+            current_version: number;
+            market_entry_id: components["schemas"]["Id"] | null;
+            market_version: number;
+            created_by: components["schemas"]["Id"];
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        SkillVersionInfo: {
+            id: components["schemas"]["Id"];
+            skill_id: components["schemas"]["Id"];
+            project_id: components["schemas"]["Id"];
+            name: string;
+            description: string;
+            origin: components["schemas"]["SkillOrigin"];
+            from: string;
+            source_document_id: components["schemas"]["Id"] | null;
+            current_version: number;
+            version: number;
+            /** @description SKILL.md 正文 */
+            content_md: string;
+            files: components["schemas"]["SkillFile"][];
+            created_by: components["schemas"]["Id"];
+            /** Format: date-time */
+            created_at: string;
+        };
+        CreateSkillRequest: {
+            name: string;
+            description?: string;
+            content_md: string;
+            files?: components["schemas"]["SkillFile"][];
+        };
+        CreateSkillVersionRequest: {
+            content_md: string;
+            files?: components["schemas"]["SkillFile"][];
+        };
+        ContentDiffInfo: {
+            from_version: number;
+            to_version: number;
+            /** @description unified diff；相同版本为空串 */
+            unified_diff: string;
+        };
+        SkillSnapshotEntry: {
+            skill_id: components["schemas"]["Id"];
+            skill_version_id: components["schemas"]["Id"];
+            name: string;
+            version: number;
+        };
+        MountSkillRequest: {
+            agent_id: components["schemas"]["Id"];
+            skill_id: components["schemas"]["Id"];
+        };
+        SkillMountInfo: {
+            id: components["schemas"]["Id"];
+            project_id: components["schemas"]["Id"];
+            agent_id: components["schemas"]["Id"];
+            agent_name: string;
+            skill_id: components["schemas"]["Id"];
+            skill_name: string;
+            skill_version: number;
+            created_by: components["schemas"]["Id"];
+            /** Format: date-time */
+            created_at: string;
+        };
+        SkillMarketEntryInfo: {
+            id: components["schemas"]["Id"];
+            slug: string;
+            name: string;
+            publisher: string;
+            description: string;
+            /** @description 权限要求说明，不代表已自动授权 */
+            permissions: string[];
+            latest_version: number;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+            versions?: components["schemas"]["SkillMarketVersionInfo"][];
+        };
+        SkillMarketVersionInfo: {
+            id: components["schemas"]["Id"];
+            entry_id: components["schemas"]["Id"];
+            version: number;
+            changelog: string;
+            content_md: string;
+            files: components["schemas"]["SkillFile"][];
+            permissions: string[];
+            /** Format: date-time */
+            created_at: string;
+        };
+        InstallSkillMarketRequest: {
+            /** @description 缺省安装条目最新版本 */
+            version?: number;
+        };
+        SkillDistillationPreview: {
+            source_document_id: components["schemas"]["Id"];
+            source_title: string;
+            name: string;
+            /** @description 最多 8 条清单的可编辑 SKILL.md 骨架 */
+            content_md: string;
+            checklist_count: number;
+        };
+        CreateSkillFromKnowledgeRequest: {
+            name: string;
+            description?: string;
+            content_md: string;
+            files?: components["schemas"]["SkillFile"][];
+        };
         CreateKnowledgeNodeRequest: {
             /**
              * @description 目录名（同父下唯一，应用层校验；规则与模块名一致）
@@ -3925,6 +4372,8 @@ export interface components {
             title: string;
             /** @description MD 全文 */
             content_md: string;
+            /** @description 当前不可变内容版本 */
+            current_version: number;
             created_by: components["schemas"]["Id"];
             /**
              * Format: date-time
@@ -3948,6 +4397,7 @@ export interface components {
              * @example 登录模块设计
              */
             title: string;
+            current_version: number;
             created_by: components["schemas"]["Id"];
             /**
              * Format: date-time
@@ -11572,6 +12022,474 @@ export interface operations {
                 };
                 content: {
                     "application/octet-stream": string;
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    ListSkills: {
+        parameters: {
+            query?: {
+                q?: string;
+                origin?: "manual" | "knowledge" | "backtest" | "market";
+            };
+            header?: never;
+            path: {
+                projectId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 技能包列表 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillInfo"][];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    CreateSkill: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateSkillRequest"];
+            };
+        };
+        responses: {
+            /** @description 已创建 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillInfo"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    GetSkill: {
+        parameters: {
+            query: {
+                project_id: components["schemas"]["Id"];
+            };
+            header?: never;
+            path: {
+                skillId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 当前版本正文与来源 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillVersionInfo"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    ListSkillVersions: {
+        parameters: {
+            query: {
+                project_id: components["schemas"]["Id"];
+            };
+            header?: never;
+            path: {
+                skillId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 按版本号升序返回完整快照 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillVersionInfo"][];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    CreateSkillVersion: {
+        parameters: {
+            query: {
+                project_id: components["schemas"]["Id"];
+            };
+            header?: never;
+            path: {
+                skillId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateSkillVersionRequest"];
+            };
+        };
+        responses: {
+            /** @description 新版本已保存 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillVersionInfo"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    GetSkillVersion: {
+        parameters: {
+            query: {
+                project_id: components["schemas"]["Id"];
+            };
+            header?: never;
+            path: {
+                skillId: components["schemas"]["Id"];
+                version: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 历史版本完整快照 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillVersionInfo"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    DiffSkillVersions: {
+        parameters: {
+            query: {
+                project_id: components["schemas"]["Id"];
+                from_version: number;
+                to_version: number;
+            };
+            header?: never;
+            path: {
+                skillId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description unified diff */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ContentDiffInfo"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    DownloadSkillVersion: {
+        parameters: {
+            query: {
+                project_id: components["schemas"]["Id"];
+                version?: number;
+            };
+            header?: never;
+            path: {
+                skillId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 文件内容 */
+            200: {
+                headers: {
+                    "Content-Disposition"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                    "text/markdown": string;
+                    "application/zip": string;
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    ListSkillMounts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 当前项目稳定 ID 挂载映射 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillMountInfo"][];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    MountSkill: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MountSkillRequest"];
+            };
+        };
+        responses: {
+            /** @description 已挂载 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillMountInfo"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    UnmountSkill: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: components["schemas"]["Id"];
+                agentId: components["schemas"]["Id"];
+                skillId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 已卸下；既有会话继续沿用快照 */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    ListSkillMarket: {
+        parameters: {
+            query?: {
+                q?: string;
+            };
+            header?: never;
+            path: {
+                projectId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 全局市场目录，经项目权限过滤访问 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillMarketEntryInfo"][];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    GetSkillMarketEntry: {
+        parameters: {
+            query: {
+                project_id: components["schemas"]["Id"];
+            };
+            header?: never;
+            path: {
+                entryId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 条目、发布者、权限要求及版本 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillMarketEntryInfo"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    GetSkillMarketVersion: {
+        parameters: {
+            query: {
+                project_id: components["schemas"]["Id"];
+            };
+            header?: never;
+            path: {
+                entryId: components["schemas"]["Id"];
+                version: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 市场版本完整内容 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillMarketVersionInfo"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    InstallSkillMarket: {
+        parameters: {
+            query: {
+                project_id: components["schemas"]["Id"];
+            };
+            header?: never;
+            path: {
+                entryId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["InstallSkillMarketRequest"];
+            };
+        };
+        responses: {
+            /** @description 已安装或升级 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillInfo"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    DiffKnowledgeDocVersions: {
+        parameters: {
+            query: {
+                from_version: number;
+                to_version: number;
+            };
+            header?: never;
+            path: {
+                docId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description unified diff */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ContentDiffInfo"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    DistillKnowledgeSkillPreview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                docId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 可编辑 Skill 骨架 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillDistillationPreview"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    CreateSkillFromKnowledge: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                docId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateSkillFromKnowledgeRequest"];
+            };
+        };
+        responses: {
+            /** @description Skill v1 已保存 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillInfo"];
                 };
             };
             default: components["responses"]["AgentAPIError"];

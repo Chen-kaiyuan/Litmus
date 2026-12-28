@@ -203,6 +203,7 @@ function session(overrides: Partial<AgentSession> = {}): AgentSession {
     agent_id: 'agent-1',
     agent_version_id: 'version-1',
     agent_version: 1,
+    skill_snapshot: [],
     env_id: 'env-1',
     env_snapshot: [
       { key: 'API_TOKEN', is_sensitive: true, remark: '服务令牌' },
@@ -378,6 +379,7 @@ describe('Agent Session 合并列表与钉版创建', () => {
       id: 'session-new',
       agent_version_id: 'version-2',
       agent_version: 2,
+      skill_snapshot: [],
     }))
   })
 
@@ -493,6 +495,7 @@ describe('Agent Session 合并列表与钉版创建', () => {
       agent_id: 'agent-vision',
       agent_version_id: 'version-3',
       agent_version: 3,
+      skill_snapshot: [],
     }))
     const container = await mountView()
     await clickButton(container, '新建 Session')

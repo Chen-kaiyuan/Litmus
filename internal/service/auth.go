@@ -37,6 +37,7 @@ const (
 var (
 	ErrInvalidCredentials  = errors.New("用户名或密码错误")
 	ErrInvalidArgument     = errors.New("请求参数非法")
+	ErrUnprocessable       = errors.New("资源内容超限")
 	ErrInvalidScope        = errors.New("scope 非法")
 	ErrNotFound            = errors.New("资源不存在或无权访问")
 	ErrOldPasswordMismatch = errors.New("旧密码不正确")

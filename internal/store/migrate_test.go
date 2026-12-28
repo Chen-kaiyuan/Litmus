@@ -58,7 +58,7 @@ func TestMigrateSQLite(t *testing.T) {
 	if err := db.Raw("SELECT count(*) FROM users").Scan(&count).Error; err != nil {
 		t.Fatalf("users 表应存在: %v", err)
 	}
-	for _, table := range []string{"sessions", "personal_access_tokens", "audit_logs", "projects", "modules", "test_cases", "test_case_versions", "ai_generation_sessions", "ai_generation_designs", "ai_plan_items", "ai_case_drafts", "test_plans", "test_plan_items", "test_plan_step_results", "attachments", "defect_drafts", "envs", "env_projects", "env_vars", "defects", "defect_case_links", "defect_comments", "defect_ai_analyses", "knowledge_nodes", "knowledge_docs", "knowledge_doc_versions", "job_roles", "settings", "code_analyses", "analysis_dimensions"} {
+	for _, table := range []string{"sessions", "personal_access_tokens", "audit_logs", "projects", "modules", "test_cases", "test_case_versions", "ai_generation_sessions", "ai_generation_designs", "ai_plan_items", "ai_case_drafts", "test_plans", "test_plan_items", "test_plan_step_results", "attachments", "defect_drafts", "envs", "env_projects", "env_vars", "defects", "defect_case_links", "defect_comments", "defect_ai_analyses", "knowledge_nodes", "knowledge_docs", "knowledge_doc_versions", "job_roles", "settings", "code_analyses", "analysis_dimensions", "skills", "skill_versions", "agent_skill_mounts", "skill_market_entries", "skill_market_versions"} {
 		if err := db.Raw("SELECT count(*) FROM " + table).Scan(&count).Error; err != nil {
 			t.Fatalf("%s 表应存在: %v", table, err)
 		}
@@ -85,8 +85,8 @@ func TestMigrateSQLite(t *testing.T) {
 	if err := db.Raw("SELECT version FROM schema_migrations").Scan(&version).Error; err != nil {
 		t.Fatalf("读取迁移版本失败: %v", err)
 	}
-	if version != 25 {
-		t.Errorf("迁移版本 = %d, 期望 25", version)
+	if version != 26 {
+		t.Errorf("迁移版本 = %d, 期望 26", version)
 	}
 
 	var mode string
@@ -112,8 +112,8 @@ func TestAgentControlPlaneMigration(t *testing.T) {
 		if err := db.Raw("SELECT version FROM schema_migrations").Scan(&version).Error; err != nil {
 			t.Fatal(err)
 		}
-		if version != 25 {
-			t.Fatalf("迁移版本 = %d, 期望 25", version)
+		if version != 26 {
+			t.Fatalf("迁移版本 = %d, 期望 26", version)
 		}
 		for _, table := range []string{"agents", "agent_versions", "agent_sessions", "agent_runs", "agent_events", "pending_actions", "agent_session_files"} {
 			if !db.Migrator().HasTable(table) {
@@ -122,6 +122,9 @@ func TestAgentControlPlaneMigration(t *testing.T) {
 		}
 		if !hasTableColumn(t, db, "projects", "case_designer_enabled") {
 			t.Fatal("000025 后 projects.case_designer_enabled 列应存在")
+		}
+		if !hasTableColumn(t, db, "agent_sessions", "skill_snapshot_json") {
+			t.Fatal("000026 后 agent_sessions.skill_snapshot_json 列应存在")
 		}
 		for _, column := range []string{"source", "agent_session_id", "agent_run_id", "origin_pending_action_id"} {
 			requireNullableColumn(t, db, "test_cases", column)
@@ -168,10 +171,13 @@ func TestAgentControlPlaneMigration(t *testing.T) {
 		if err := db.Create(&user).Error; err != nil {
 			t.Fatal(err)
 		}
-		project := Project{Name: "旧项目", Code: "LEGACY", CreatedBy: user.ID}
-		if err := db.Create(&project).Error; err != nil {
+		// 夹具必须先匹配 v24 的真实列集合；当前 GORM Project 含 v25 字段，
+		// 直接 Create 会向旧 schema 写入不存在的 case_designer_enabled。
+		projectID := NewID()
+		if err := db.Exec("INSERT INTO projects (id, name, description, code, impact_ends, created_by) VALUES (?, ?, '', ?, '[]', ?)", projectID, "旧项目", "LEGACY", user.ID).Error; err != nil {
 			t.Fatal(err)
 		}
+		project := Project{ID: projectID, Name: "旧项目", Code: "LEGACY", CreatedBy: user.ID}
 		module := Module{ProjectID: project.ID, Name: "旧模块", Path: "旧模块", CreatedBy: user.ID}
 		if err := db.Create(&module).Error; err != nil {
 			t.Fatal(err)
@@ -224,21 +230,21 @@ func TestAgentControlPlaneMigration(t *testing.T) {
 		if err := db.Raw("SELECT version FROM schema_migrations").Scan(&version).Error; err != nil {
 			t.Fatal(err)
 		}
-		if version != 24 {
-			t.Fatalf("回滚版本 = %d, 期望 24", version)
+		if version != 25 {
+			t.Fatalf("回滚版本 = %d, 期望 25", version)
+		}
+		for _, table := range []string{"skills", "skill_versions", "agent_skill_mounts", "skill_market_entries", "skill_market_versions"} {
+			if db.Migrator().HasTable(table) {
+				t.Errorf("回滚 000026 后 %s 表应删除", table)
+			}
+		}
+		if hasTableColumn(t, db, "agent_sessions", "skill_snapshot_json") {
+			t.Fatal("回滚 000026 后 agent_sessions.skill_snapshot_json 列应删除")
 		}
 		for _, table := range []string{"agents", "agent_versions", "agent_sessions", "agent_runs", "agent_events", "pending_actions", "agent_session_files"} {
-			if db.Migrator().HasTable(table) {
-				t.Errorf("回滚 000025 后 %s 表应删除", table)
+			if !db.Migrator().HasTable(table) {
+				t.Errorf("回滚 000026 不应删除 000025 表 %s", table)
 			}
-		}
-		for _, column := range []string{"source", "agent_session_id", "agent_run_id", "origin_pending_action_id"} {
-			if hasTableColumn(t, db, "test_cases", column) {
-				t.Errorf("回滚 000025 后 test_cases.%s 列应删除", column)
-			}
-		}
-		if hasTableColumn(t, db, "projects", "case_designer_enabled") {
-			t.Fatal("回滚 000025 后 projects.case_designer_enabled 列应删除")
 		}
 	})
 }
@@ -612,7 +618,15 @@ func TestMigrateBackfillsProjectCode(t *testing.T) {
 		t.Fatal("code 唯一索引未生效：重复 P01 更新成功")
 	}
 
-	// 回滚 000025：控制面七表删除，再进入既有 000024 回滚验证。
+	// 先回滚 000026，再回滚 000025：控制面七表删除，进入既有 000024 回滚验证。
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("回滚 000026 失败: %v", err)
+	}
+	for _, table := range []string{"skills", "skill_versions", "agent_skill_mounts", "skill_market_entries", "skill_market_versions"} {
+		if db.Migrator().HasTable(table) {
+			t.Fatalf("回滚 000026 后 %s 表应已删除", table)
+		}
+	}
 	if err := m.Steps(-1); err != nil {
 		t.Fatalf("回滚 000025 失败: %v", err)
 	}

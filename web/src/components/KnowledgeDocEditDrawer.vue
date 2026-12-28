@@ -8,6 +8,7 @@ import type { KnowledgeDocInfo } from '@/api/types'
 import { useProjectsStore } from '@/stores/projects'
 import { renderMarkdown } from '@/utils/markdown'
 import KnowledgeDocVersionPanel from './KnowledgeDocVersionPanel.vue'
+import KnowledgeSkillDistillDialog from './KnowledgeSkillDistillDialog.vue'
 
 // 知识库文档编辑抽屉：标题 + MD 源文本（编辑=textarea 纯文本 / 预览=marked 渲染 + DOMPurify
 // 消毒，防 XSS）。新建走 POST（归属目录取打开抽屉时的选中目录）；编辑走 PATCH 覆盖
@@ -30,6 +31,7 @@ const loading = ref(false)
 const saving = ref(false)
 const editingDocId = ref<string | null>(null)
 const versionPanelVisible = ref(false)
+const distillVisible = ref(false)
 
 const form = reactive({
   title: '',
@@ -52,6 +54,7 @@ watch(visible, (open) => {
 async function load(): Promise<void> {
   editingDocId.value = props.docId
   versionPanelVisible.value = false
+  distillVisible.value = false
   mode.value = canWrite.value ? 'edit' : 'preview'
   if (props.docId) {
     loading.value = true
@@ -135,6 +138,9 @@ function onVersionRestored(doc: KnowledgeDocInfo): void {
               <el-button v-if="isEdit" size="small" plain @click="versionPanelVisible = true">
                 {{ t('knowledge.versions.button') }}
               </el-button>
+              <el-button v-if="isEdit && canWrite" size="small" type="primary" plain @click="distillVisible = true">
+                提炼为 Skill
+              </el-button>
             </div>
             <el-input
               v-if="mode === 'edit'"
@@ -169,6 +175,7 @@ function onVersionRestored(doc: KnowledgeDocInfo): void {
       :doc-id="editingDocId"
       @restored="onVersionRestored"
     />
+    <KnowledgeSkillDistillDialog v-model="distillVisible" :doc-id="editingDocId" />
   </el-drawer>
 </template>
 

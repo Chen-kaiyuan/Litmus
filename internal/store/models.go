@@ -780,9 +780,11 @@ type KnowledgeDoc struct {
 	NodeID    *int64 `gorm:"index"`
 	Title     string
 	ContentMd string `gorm:"column:content_md"`
-	CreatedBy int64  `gorm:"index"`
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	// CurrentVersion 由 knowledge_doc_versions 的最新版本派生；禁止迁移成第二份可写状态。
+	CurrentVersion int   `gorm:"-"`
+	CreatedBy      int64 `gorm:"index"`
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
 }
 
 // BeforeCreate 应用层生成主键（同 Module）。

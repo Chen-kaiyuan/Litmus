@@ -26,6 +26,10 @@ var postgresControlTables = []string{
 	"agent_sessions", "agent_versions", "agents",
 }
 
+var postgresSkillTables = []string{
+	"agent_skill_mounts", "skill_versions", "skills", "skill_market_versions", "skill_market_entries",
+}
+
 func TestPostgresRejectsNonUTCProcessTimezone(t *testing.T) {
 	previousLocal := time.Local
 	time.Local = time.FixedZone("UTC+8", 8*60*60)
@@ -173,14 +177,15 @@ func TestAgentPostgresReleaseGate(t *testing.T) {
 	})
 
 	if err := store.Migrate(db); err != nil {
-		t.Fatalf("initial production migration to 25: %v", err)
+		t.Fatalf("initial production migration to 26: %v", err)
 	}
+	runPostgres26Down(t, db)
 	runPostgres25Down(t, db)
 	legacy := seedPostgresLegacyFixture(t, db)
 	if err := store.Migrate(db); err != nil {
-		t.Fatalf("execute production migration path through 000025: %v", err)
+		t.Fatalf("execute production migration path through 000026: %v", err)
 	}
-	assertPostgresVersion(t, db, 25)
+	assertPostgresVersion(t, db, 26)
 	assertPostgresLegacyRow(t, db, legacy)
 	var enabled int64
 	if err := db.Raw("SELECT count(*) FROM projects WHERE case_designer_enabled = TRUE").Scan(&enabled).Error; err != nil {
@@ -562,6 +567,7 @@ func TestAgentPostgresReleaseGate(t *testing.T) {
 		}
 	}
 	beforeDown := snapshotPostgresV1Counts(t, db)
+	runPostgres26Down(t, db)
 	runPostgres25Down(t, db)
 	assertPostgresVersion(t, db, 24)
 	for _, table := range postgresControlTables {
@@ -578,11 +584,43 @@ func TestAgentPostgresReleaseGate(t *testing.T) {
 	}
 	assertPostgresCountsEqual(t, beforeDown, snapshotPostgresV1Counts(t, db))
 	if err := store.Migrate(db); err != nil {
-		t.Fatalf("reapply 000025 after down rehearsal: %v", err)
+		t.Fatalf("reapply 000026 after down rehearsal: %v", err)
 	}
-	assertPostgresVersion(t, db, 25)
+	assertPostgresVersion(t, db, 26)
 	assertPostgresCountsEqual(t, beforeDown, snapshotPostgresV1Counts(t, db))
 	assertPostgresLegacyRow(t, db, legacy)
+}
+
+func runPostgres26Down(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	for _, table := range []string{"agent_skill_mounts", "skill_versions", "skills"} {
+		var count int64
+		if err := db.Raw("SELECT count(*) FROM " + quotePostgresIdentifier(table)).Scan(&count).Error; err != nil {
+			t.Fatalf("verify empty Skill table before down: %s: %v", table, err)
+		}
+		if count != 0 {
+			t.Fatalf("refusing destructive 000026 down with %d rows in %s", count, table)
+		}
+	}
+	statement, err := migrations.FS.ReadFile("000026_skills.down.sql")
+	if err != nil {
+		t.Fatalf("read embedded 000026 down migration: %v", err)
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec(string(statement)).Error; err != nil {
+			return fmt.Errorf("execute 000026 down on empty Skill rehearsal data: %w", err)
+		}
+		if err := tx.Exec("DELETE FROM schema_migrations").Error; err != nil {
+			return err
+		}
+		if err := tx.Exec("INSERT INTO schema_migrations (version, dirty) VALUES (25, FALSE)").Error; err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("transactional 000026 down and version update: %v", err)
+	}
+	assertPostgresVersion(t, db, 25)
 }
 
 func runPostgres25Down(t *testing.T, db *gorm.DB) {
@@ -876,8 +914,9 @@ func seedPostgresLegacyFixture(t *testing.T, db *gorm.DB) postgresLegacyFixture 
 	if err := db.Create(&user).Error; err != nil {
 		t.Fatal(err)
 	}
-	project := store.Project{Name: "Legacy V1", Code: "LEGACYPG", CreatedBy: user.ID}
-	if err := db.Create(&project).Error; err != nil {
+	project := store.Project{ID: store.NewID(), Name: "Legacy V1", Code: "LEGACYPG", CreatedBy: user.ID}
+	if err := db.Exec(`INSERT INTO projects (id, name, description, code, impact_ends, created_by)
+		VALUES (?, 'Legacy V1', '', 'LEGACYPG', '[]', ?)`, project.ID, user.ID).Error; err != nil {
 		t.Fatal(err)
 	}
 	module := store.Module{ProjectID: project.ID, Name: "Legacy Module", Path: "Legacy Module", CreatedBy: user.ID}
@@ -905,7 +944,7 @@ func assertPostgresLegacyRow(t *testing.T, db *gorm.DB, fixture postgresLegacyFi
 	if err := db.Raw("SELECT version FROM schema_migrations").Scan(&version).Error; err != nil {
 		t.Fatal(err)
 	}
-	if version == 25 {
+	if version >= 25 {
 		var nulls struct{ Source, AgentSessionID, AgentRunID, OriginPendingActionID *string }
 		if err := db.Raw(`SELECT source::text, agent_session_id::text, agent_run_id::text, origin_pending_action_id::text
 			FROM test_cases WHERE id = ?`, fixture.caseID).Scan(&nulls).Error; err != nil {
@@ -937,7 +976,8 @@ func snapshotPostgresV1Counts(t *testing.T, db *gorm.DB) map[string]int64 {
 	if err := db.Raw(`SELECT relations.relname FROM pg_catalog.pg_class AS relations
 		JOIN pg_catalog.pg_namespace AS namespaces ON namespaces.oid = relations.relnamespace
 		WHERE namespaces.nspname = current_schema() AND relations.relkind IN ('r', 'p')
-		AND relations.relname <> 'schema_migrations' AND relations.relname NOT IN ? ORDER BY relations.relname`, postgresControlTables).Scan(&tables).Error; err != nil {
+		AND relations.relname <> 'schema_migrations' AND relations.relname NOT IN ? AND relations.relname NOT IN ?
+		ORDER BY relations.relname`, postgresControlTables, postgresSkillTables).Scan(&tables).Error; err != nil {
 		t.Fatal(err)
 	}
 	counts := make(map[string]int64, len(tables))

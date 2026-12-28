@@ -160,7 +160,10 @@ async function onRailClick(m: Module): Promise<void> {
  *  knowledge = 仅知识库；code = 代码分析/分析报告/页面设置（页面设置仅全局管理员） */
 const projectMenu = computed(() => {
   if (selectedModule.value === 'knowledge') {
-    return [{ section: 'knowledge', label: t('nav.projectKnowledge'), icon: Reading }]
+    return [
+      { section: 'knowledge', label: t('nav.projectKnowledge'), icon: Reading },
+      { section: 'skills', label: 'Skills 技能包', icon: MagicStick },
+    ]
   }
   if (selectedModule.value === 'code') {
     // section 直接带子路径（code/analyses 等），模板 index 拼路由即得三级路径
@@ -227,6 +230,7 @@ const SECTION_MAP: Record<string, string> = {
   defects: 'defects',
   'defect-drafts': 'defects',
   knowledge: 'knowledge',
+  skills: 'skills',
   code: 'code',
   dashboard: 'dashboard',
   settings: 'settings',
@@ -301,6 +305,7 @@ const pageTitle = computed(() => {
     plans: t('nav.projectPlans'),
     defects: t('nav.projectDefects'),
     knowledge: t('nav.projectKnowledge'),
+    skills: 'Skills 技能包',
     dashboard: t('nav.projectDashboard'),
     settings: t('nav.projectSettings'),
   }

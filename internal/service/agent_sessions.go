@@ -34,6 +34,14 @@ type AgentSessionEnvironmentEntry struct {
 	Remark      string `json:"remark"`
 }
 
+// AgentSessionSkillEntry 固定创建时的 Skill 与不可变版本 ID；不复制正文或秘密。
+type AgentSessionSkillEntry struct {
+	SkillID        int64  `json:"skill_id"`
+	SkillVersionID int64  `json:"skill_version_id"`
+	Name           string `json:"name"`
+	Version        int    `json:"version"`
+}
+
 // AgentSessionView 是真实 Session 或只读 Legacy 列表项的安全公开视图。
 type AgentSessionView struct {
 	ID                 int64                          `json:"id"`
@@ -42,6 +50,7 @@ type AgentSessionView struct {
 	AgentID            int64                          `json:"agent_id"`
 	AgentVersionID     int64                          `json:"agent_version_id"`
 	AgentVersion       int                            `json:"agent_version"`
+	SkillSnapshot      []AgentSessionSkillEntry       `json:"skill_snapshot"`
 	EnvID              *int64                         `json:"env_id"`
 	EnvName            string                         `json:"env_name"`
 	EnvSnapshot        []AgentSessionEnvironmentEntry `json:"env_snapshot"`
@@ -219,6 +228,24 @@ func buildAgentSessionEnvironment(tx *gorm.DB, projectID int64, envID *int64) (s
 	return string(canonical), hex.EncodeToString(digest[:]), nil
 }
 
+func buildAgentSessionSkillSnapshot(tx *gorm.DB, projectID, agentID int64) (string, error) {
+	entries := make([]AgentSessionSkillEntry, 0)
+	err := tx.Table("agent_skill_mounts").
+		Select("agent_skill_mounts.skill_id, skill_versions.id AS skill_version_id, skills.name, skill_versions.version").
+		Joins("JOIN skills ON skills.id = agent_skill_mounts.skill_id AND skills.project_id = agent_skill_mounts.project_id").
+		Joins("JOIN skill_versions ON skill_versions.skill_id = skills.id AND skill_versions.version = skills.current_version").
+		Where("agent_skill_mounts.project_id = ? AND agent_skill_mounts.agent_id = ?", projectID, agentID).
+		Order("agent_skill_mounts.skill_id ASC").Scan(&entries).Error
+	if err != nil {
+		return "", fmt.Errorf("读取 Agent Skill 挂载快照: %w", err)
+	}
+	canonical, err := json.Marshal(entries)
+	if err != nil {
+		return "", fmt.Errorf("规范化 Skill 快照: %w", err)
+	}
+	return string(canonical), nil
+}
+
 func buildAgentSessionView(tx *gorm.DB, row *store.AgentSession) (*AgentSessionView, error) {
 	var version store.AgentVersion
 	if err := tx.Select("id", "version").Where("id = ? AND agent_id = ?", row.AgentVersionID, row.AgentID).Take(&version).Error; err != nil {
@@ -231,6 +258,7 @@ func buildAgentSessionView(tx *gorm.DB, row *store.AgentSession) (*AgentSessionV
 		ID: row.ID, Source: "agent", ProjectID: row.ProjectID, AgentID: row.AgentID,
 		AgentVersionID: row.AgentVersionID, AgentVersion: version.Version, EnvID: row.EnvID,
 		EnvSnapshot: make([]AgentSessionEnvironmentEntry, 0), EnvironmentSHA256: row.EnvironmentSHA256,
+		SkillSnapshot:      make([]AgentSessionSkillEntry, 0),
 		ContextSnapshotted: row.ContextSHA256 != "", ContextSHA256: row.ContextSHA256,
 		Status: row.Status, LastRunID: row.LatestRunID, LastSeq: row.LastSeq,
 		CreatedBy: row.CreatedBy, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
@@ -243,6 +271,11 @@ func buildAgentSessionView(tx *gorm.DB, row *store.AgentSession) (*AgentSessionV
 		}
 		if err == nil && containsAgentRunStatus(agentRunActiveStatuses, run.Status) {
 			view.ActiveRunID = row.LatestRunID
+		}
+	}
+	if row.SkillSnapshotJSON != "" {
+		if err := json.Unmarshal([]byte(row.SkillSnapshotJSON), &view.SkillSnapshot); err != nil {
+			return nil, fmt.Errorf("解析 Session Skill 快照: %w", err)
 		}
 	}
 	if row.EnvID != nil {
@@ -342,12 +375,17 @@ func (s *AgentSessionService) Create(actor *Identity, in CreateAgentSessionInput
 		if err != nil {
 			return err
 		}
+		skillSnapshot, err := buildAgentSessionSkillSnapshot(tx, agent.ProjectID, agent.ID)
+		if err != nil {
+			return err
+		}
 		now := s.timestamp()
 		row := store.AgentSession{
 			ID: store.NewID(), ProjectID: agent.ProjectID, AgentID: agent.ID, AgentVersionID: version.ID,
 			EnvID: in.EnvID, EnvironmentSnapshot: environmentSnapshot, EnvironmentSHA256: environmentSHA,
 			InputJSON: string(inputJSON), ContextSnapshotJSON: "{}", Status: "idle",
-			ClientRequestID: in.ClientRequestID, CreatedBy: actor.UserID, CreatedAt: now, UpdatedAt: now,
+			SkillSnapshotJSON: skillSnapshot,
+			ClientRequestID:   in.ClientRequestID, CreatedBy: actor.UserID, CreatedAt: now, UpdatedAt: now,
 		}
 		res := tx.Clauses(clause.OnConflict{
 			Columns:   []clause.Column{{Name: "project_id"}, {Name: "created_by"}, {Name: "client_request_id"}},
@@ -431,7 +469,8 @@ func legacyAgentSessionView(id, projectID, createdBy int64, createdAt, updatedAt
 	legacyID := id
 	return AgentSessionView{
 		ID: id, Source: "legacy", ProjectID: projectID, EnvSnapshot: make([]AgentSessionEnvironmentEntry, 0),
-		Status: status, LegacyID: &legacyID, LegacyKind: kind, ReadOnly: true,
+		SkillSnapshot: make([]AgentSessionSkillEntry, 0),
+		Status:        status, LegacyID: &legacyID, LegacyKind: kind, ReadOnly: true,
 		CreatedBy: createdBy, CreatedAt: createdAt, UpdatedAt: updatedAt,
 	}
 }

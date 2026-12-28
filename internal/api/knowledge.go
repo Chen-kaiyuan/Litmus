@@ -143,7 +143,8 @@ func (s *Server) DeleteKnowledgeNode(c *gin.Context, nodeId string) {
 func knowledgeDocInfoOf(d *store.KnowledgeDoc) KnowledgeDocInfo {
 	info := KnowledgeDocInfo{
 		Id: store.ID(d.ID), ProjectId: store.ID(d.ProjectID), Title: d.Title, ContentMd: d.ContentMd,
-		CreatedBy: store.ID(d.CreatedBy), CreatedAt: d.CreatedAt, UpdatedAt: d.UpdatedAt,
+		CurrentVersion: d.CurrentVersion,
+		CreatedBy:      store.ID(d.CreatedBy), CreatedAt: d.CreatedAt, UpdatedAt: d.UpdatedAt,
 	}
 	if d.NodeID != nil {
 		nid := store.ID(*d.NodeID)
@@ -155,7 +156,8 @@ func knowledgeDocInfoOf(d *store.KnowledgeDoc) KnowledgeDocInfo {
 func knowledgeDocSummaryOf(d *store.KnowledgeDoc) KnowledgeDocSummary {
 	summary := KnowledgeDocSummary{
 		Id: store.ID(d.ID), ProjectId: store.ID(d.ProjectID), Title: d.Title,
-		CreatedBy: store.ID(d.CreatedBy), CreatedAt: d.CreatedAt, UpdatedAt: d.UpdatedAt,
+		CurrentVersion: d.CurrentVersion,
+		CreatedBy:      store.ID(d.CreatedBy), CreatedAt: d.CreatedAt, UpdatedAt: d.UpdatedAt,
 	}
 	if d.NodeID != nil {
 		nid := store.ID(*d.NodeID)
@@ -165,7 +167,7 @@ func knowledgeDocSummaryOf(d *store.KnowledgeDoc) KnowledgeDocSummary {
 }
 
 // CreateKnowledgeDoc POST /api/v1/projects/{projectId}/knowledge/docs：创建文档
-//（node_id 缺省/null = 未归类）。
+// （node_id 缺省/null = 未归类）。
 func (s *Server) CreateKnowledgeDoc(c *gin.Context, projectId string) {
 	if !middleware.RequireIdentity(c) {
 		return
@@ -199,7 +201,7 @@ func (s *Server) CreateKnowledgeDoc(c *gin.Context, projectId string) {
 }
 
 // ListKnowledgeDocs GET /api/v1/projects/{projectId}/knowledge/docs：文档元数据列表
-//（node_id 与 keyword 可选过滤；keyword 匹配标题）。
+// （node_id 与 keyword 可选过滤；keyword 匹配标题）。
 func (s *Server) ListKnowledgeDocs(c *gin.Context, projectId string, params ListKnowledgeDocsParams) {
 	if !middleware.RequireIdentity(c) {
 		return
@@ -316,7 +318,7 @@ func (s *Server) DeleteKnowledgeDoc(c *gin.Context, docId string) {
 }
 
 // ListKnowledgeDocVersions GET /api/v1/knowledge/docs/{docId}/versions：版本概要列表
-//（按版本号降序；读=任意项目成员）。
+// （按版本号降序；读=任意项目成员）。
 func (s *Server) ListKnowledgeDocVersions(c *gin.Context, docId string) {
 	if !middleware.RequireIdentity(c) {
 		return
@@ -388,7 +390,7 @@ func (s *Server) RestoreKnowledgeDocVersion(c *gin.Context, docId string, versio
 }
 
 // SearchKnowledge GET /api/v1/projects/{projectId}/knowledge/search?q=&type=：三源检索
-//（q 必填；type 可选过滤单一源，缺省三源全查）。
+// （q 必填；type 可选过滤单一源，缺省三源全查）。
 func (s *Server) SearchKnowledge(c *gin.Context, projectId string, params SearchKnowledgeParams) {
 	if !middleware.RequireIdentity(c) {
 		return

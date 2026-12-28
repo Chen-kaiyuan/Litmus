@@ -408,6 +408,10 @@ func (s *KnowledgeService) loadDocForAuth(id *Identity, docID int64, action stri
 	if err := s.authorize(id, doc.ProjectID, action); err != nil {
 		return nil, err
 	}
+	if err := s.db.Model(&store.KnowledgeDocVersion{}).Where("doc_id = ?", docID).
+		Select("COALESCE(MAX(version), 0)").Scan(&doc.CurrentVersion).Error; err != nil {
+		return nil, err
+	}
 	return &doc, nil
 }
 
@@ -429,7 +433,7 @@ func (s *KnowledgeService) CreateKnowledgeDoc(id *Identity, projectID int64, in 
 		}
 	}
 	doc := store.KnowledgeDoc{
-		ProjectID: projectID, NodeID: in.NodeID, Title: in.Title, ContentMd: in.ContentMd, CreatedBy: id.UserID,
+		ProjectID: projectID, NodeID: in.NodeID, Title: in.Title, ContentMd: in.ContentMd, CurrentVersion: 1, CreatedBy: id.UserID,
 	}
 	if err := s.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(&doc).Error; err != nil {
@@ -467,6 +471,12 @@ func (s *KnowledgeService) ListKnowledgeDocs(id *Identity, q ListDocsQuery) ([]s
 	if err := base.Order("id").Find(&docs).Error; err != nil {
 		return nil, fmt.Errorf("查询文档列表: %w", err)
 	}
+	for i := range docs {
+		if err := s.db.Model(&store.KnowledgeDocVersion{}).Where("doc_id = ?", docs[i].ID).
+			Select("COALESCE(MAX(version), 0)").Scan(&docs[i].CurrentVersion).Error; err != nil {
+			return nil, err
+		}
+	}
 	return docs, nil
 }
 
@@ -477,7 +487,7 @@ func (s *KnowledgeService) GetKnowledgeDoc(id *Identity, docID int64) (*store.Kn
 
 // UpdateKnowledgeDoc 更新文档（覆盖语义）。至少提供 title / content_md /
 // node_id 之一；node 三态见 DocPatch。保存即快照：同事务写一行新版本
-//（version = 最大 +1，content = 保存后的新内容——与用例保存快照同款）。
+// （version = 最大 +1，content = 保存后的新内容——与用例保存快照同款）。
 func (s *KnowledgeService) UpdateKnowledgeDoc(id *Identity, docID int64, p DocPatch) (*store.KnowledgeDoc, error) {
 	doc, err := s.loadDocForAuth(id, docID, ScopeWrite)
 	if err != nil {
@@ -518,12 +528,13 @@ func (s *KnowledgeService) UpdateKnowledgeDoc(id *Identity, docID int64, p DocPa
 	}
 	now := time.Now()
 	updates["updated_at"] = now
+	version := 0
 	err = s.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&store.KnowledgeDoc{}).Where("id = ?", docID).Updates(updates).Error; err != nil {
 			return fmt.Errorf("更新文档: %w", err)
 		}
 		// 保存即快照：版本号在事务内取最大 +1（并发撞号由 UNIQUE(doc_id, version) 兜底回滚）
-		version, err := nextDocVersion(tx, docID)
+		version, err = nextDocVersion(tx, docID)
 		if err != nil {
 			return err
 		}
@@ -533,6 +544,7 @@ func (s *KnowledgeService) UpdateKnowledgeDoc(id *Identity, docID int64, p DocPa
 		return nil, err
 	}
 	doc.UpdatedAt = now
+	doc.CurrentVersion = version
 	return doc, nil
 }
 
@@ -596,8 +608,30 @@ func (s *KnowledgeService) GetDocVersion(id *Identity, docID int64, version int)
 	return &DocVersionDetail{Version: row.Version, CreatedBy: row.CreatedBy, CreatedAt: row.CreatedAt, ContentMd: row.Content}, nil
 }
 
+// KnowledgeDocDiff 两个知识文档不可变快照的逐行差异。
+type KnowledgeDocDiff struct {
+	FromVersion int
+	ToVersion   int
+	Lines       []SkillDiffLine
+}
+
+func (s *KnowledgeService) DiffKnowledgeDocVersions(id *Identity, docID int64, fromVersion, toVersion int) (*KnowledgeDocDiff, error) {
+	if fromVersion < 1 || toVersion < 1 {
+		return nil, fmt.Errorf("%w: diff versions must be positive", ErrInvalidArgument)
+	}
+	from, err := s.GetDocVersion(id, docID, fromVersion)
+	if err != nil {
+		return nil, err
+	}
+	to, err := s.GetDocVersion(id, docID, toVersion)
+	if err != nil {
+		return nil, err
+	}
+	return &KnowledgeDocDiff{FromVersion: fromVersion, ToVersion: toVersion, Lines: diffSkillLines(from.ContentMd, to.ContentMd)}, nil
+}
+
 // RestoreDocVersion 恢复指定版本：把该版本内容保存为文档当前内容并生成新版本
-//（历史不删不改）；权限同文档编辑（写门）。FTS 索引随触发器同步（sqlite）。
+// （历史不删不改）；权限同文档编辑（写门）。FTS 索引随触发器同步（sqlite）。
 func (s *KnowledgeService) RestoreDocVersion(id *Identity, docID int64, version int) (*store.KnowledgeDoc, error) {
 	doc, err := s.loadDocForAuth(id, docID, ScopeWrite)
 	if err != nil {
@@ -608,12 +642,13 @@ func (s *KnowledgeService) RestoreDocVersion(id *Identity, docID int64, version 
 		return nil, err
 	}
 	now := time.Now()
+	newVersion := 0
 	err = s.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&store.KnowledgeDoc{}).Where("id = ?", docID).
 			Updates(map[string]any{"content_md": row.Content, "updated_at": now}).Error; err != nil {
 			return fmt.Errorf("恢复文档版本: %w", err)
 		}
-		newVersion, err := nextDocVersion(tx, docID)
+		newVersion, err = nextDocVersion(tx, docID)
 		if err != nil {
 			return err
 		}
@@ -624,6 +659,7 @@ func (s *KnowledgeService) RestoreDocVersion(id *Identity, docID int64, version 
 	}
 	doc.ContentMd = row.Content
 	doc.UpdatedAt = now
+	doc.CurrentVersion = newVersion
 	return doc, nil
 }
 
@@ -814,7 +850,7 @@ const ragKeywordScanRunes = 256
 const ragMaxKeywords = 8
 
 // RAGContext 按 PRD 提取关键词并检索项目知识库文档 top 3，组装 RAG 注入上下文段
-//（「标题：snippet」逐行）。命中为空返回空串；检索失败降级为空串（WARN 不阻断生成）。
+// （「标题：snippet」逐行）。命中为空返回空串；检索失败降级为空串（WARN 不阻断生成）。
 // 内部系统行为（AI 生成链路调用），不经权限矩阵。
 func (s *KnowledgeService) RAGContext(projectID int64, prd string) string {
 	return s.ragContext(projectID, extractKeywords(prd))
