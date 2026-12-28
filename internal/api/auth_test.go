@@ -127,6 +127,7 @@ func assembleTestServer(t *testing.T, db *gorm.DB, mock *ai.Mock, feishuFetch se
 		Knowledge:    service.NewKnowledgeService(db),
 		Skills:       service.NewSkillsService(db),
 		Agents:       service.NewAgentService(db),
+		Evaluations:  service.NewEvaluationService(db, func(modelID int64) (ai.Provider, string, error) { return mock, "test-independent-judge", nil }),
 		Dashboards:   service.NewDashboardService(db),
 		Settings:     service.NewSettingsService(db, security, &config.Config{}, nil),
 		CodeAnalyses: service.NewCodeAnalysisService(db, defectAI, service.NewHolder(codeGitlab)),
