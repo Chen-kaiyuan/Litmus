@@ -158,6 +158,7 @@ func (s *ProjectService) CreateProject(id *Identity, name, description, code str
 		project := store.Project{
 			Name: name, Description: description, Code: code,
 			ImpactEnds: DefaultProjectImpactEnds, CreatedBy: id.UserID,
+			CaseDesignerEnabled: true,
 		}
 		err := s.db.Transaction(func(tx *gorm.DB) error {
 			if project.Code == "" {
