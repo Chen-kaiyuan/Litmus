@@ -120,16 +120,17 @@ func (a *AuditLog) BeforeCreate(tx *gorm.DB) error {
 // PATCH projects 配置——GitLab 双向同步据此路由：出向按缺陷项目取本列，入向按事件
 // project.id 反查本列，见 service/gitlabsync.go）。
 type Project struct {
-	ID              int64 `gorm:"primaryKey"`
-	Name            string
-	Description     string
-	Code            string
-	ImpactEnds      ImpactEndList
-	FeishuChatID    *string
-	GitlabProjectID *int64
-	CreatedBy       int64 `gorm:"index"`
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	ID                  int64 `gorm:"primaryKey"`
+	Name                string
+	Description         string
+	Code                string
+	ImpactEnds          ImpactEndList
+	FeishuChatID        *string
+	GitlabProjectID     *int64
+	CaseDesignerEnabled bool  `gorm:"column:case_designer_enabled"`
+	CreatedBy           int64 `gorm:"index"`
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
 }
 
 // BeforeCreate 应用层生成主键（同 User）。
@@ -855,19 +856,19 @@ type CodeAnalysis struct {
 	MRAuthor     string
 	SourceBranch string
 	TargetBranch string
-	Dimensions      DimensionList
-	Status          string `gorm:"index"`
-	Error           *string
-	SummaryMD       string `gorm:"column:summary_md"`
-	Findings        FindingList
-	ProviderType    string
-	Model           string
-	DiffFiles       int
-	DiffLines       int
-	Truncated       bool
-	CreatedBy       int64 `gorm:"index"`
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	Dimensions   DimensionList
+	Status       string `gorm:"index"`
+	Error        *string
+	SummaryMD    string `gorm:"column:summary_md"`
+	Findings     FindingList
+	ProviderType string
+	Model        string
+	DiffFiles    int
+	DiffLines    int
+	Truncated    bool
+	CreatedBy    int64 `gorm:"index"`
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
 }
 
 // BeforeCreate 应用层生成主键（同 User）。
