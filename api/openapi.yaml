@@ -5037,6 +5037,264 @@ paths:
                 $ref: "#/components/schemas/AgentVersionInfo"
         default:
           $ref: "#/components/responses/AgentAPIError"
+  /api/v1/projects/{projectId}/watch-plans:
+    get:
+      tags:
+      - WatchPlans
+      operationId: listWatchPlans
+      security: &id001
+      - sessionCookie: []
+      - bearerAuth: []
+      parameters:
+      - &id002
+        $ref: '#/components/parameters/PathProjectId'
+      - name: agent_id
+        in: query
+        schema:
+          type: string
+          format: int64
+      - name: status
+        in: query
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 计划列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/WatchPlan'
+        default: &id003
+          $ref: '#/components/responses/AgentAPIError'
+    post:
+      tags:
+      - WatchPlans
+      operationId: createWatchPlan
+      security: *id001
+      parameters:
+      - *id002
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WatchPlanInput'
+      responses:
+        '201':
+          description: 已创建
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WatchPlan'
+        default: *id003
+  /api/v1/watch-plans/{id}:
+    parameters: &id004
+    - &id005
+      $ref: '#/components/parameters/IdPathParam'
+    patch:
+      tags:
+      - WatchPlans
+      operationId: updateWatchPlan
+      security: *id001
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WatchPlanInput'
+      responses:
+        '200':
+          description: 已更新
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WatchPlan'
+        default: *id003
+    delete:
+      tags:
+      - WatchPlans
+      operationId: deleteWatchPlan
+      security: *id001
+      responses:
+        '204':
+          description: 已删除
+        default: *id003
+  /api/v1/watch-plans/{id}/enabled:
+    post:
+      tags:
+      - WatchPlans
+      operationId: setWatchPlanEnabled
+      security: *id001
+      parameters: *id004
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - enabled
+              properties:
+                enabled:
+                  type: boolean
+      responses:
+        '204':
+          description: 已更新
+        default: *id003
+  /api/v1/watch-plans/{id}/trigger:
+    post:
+      tags:
+      - WatchPlans
+      operationId: triggerWatchPlan
+      security: *id001
+      parameters: *id004
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WatchTriggerInput'
+      responses:
+        '200':
+          description: 已触发
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WatchRun'
+        default: *id003
+  /api/v1/watch-plans/{id}/start-next:
+    post:
+      tags:
+      - WatchPlans
+      operationId: startNextWatchRun
+      security: *id001
+      parameters: *id004
+      responses:
+        '204':
+          description: 已调度
+        default: *id003
+  /api/v1/watch-plans/{id}/runs:
+    get:
+      tags:
+      - WatchPlans
+      operationId: listWatchRuns
+      security: *id001
+      parameters:
+      - *id005
+      - name: status
+        in: query
+        schema:
+          type: string
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          default: 100
+      responses:
+        '200':
+          description: 执行历史
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/WatchRun'
+        default: *id003
+  /api/v1/watch-runs/{id}:
+    get:
+      tags:
+      - WatchPlans
+      operationId: getWatchRun
+      security: *id001
+      parameters: *id004
+      responses:
+        '200':
+          description: 执行详情
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WatchRun'
+        default: *id003
+  /api/v1/watch-runs/{id}/complete:
+    post:
+      tags:
+      - WatchPlans
+      operationId: completeWatchRun
+      security: *id001
+      parameters: *id004
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WatchCompleteInput'
+      responses:
+        '200':
+          description: 已完成
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WatchRun'
+        default: *id003
+  /api/v1/watch-runs/{id}/advance:
+    post:
+      tags:
+      - WatchPlans
+      operationId: advanceWatchRun
+      security: *id001
+      parameters: *id004
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WatchAdvanceInput'
+      responses:
+        '200':
+          description: 已推进
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WatchRun'
+        default: *id003
+  /api/v1/watch-runs/{id}/cancel:
+    post:
+      tags:
+      - WatchPlans
+      operationId: cancelWatchRun
+      security: *id001
+      parameters: *id004
+      responses:
+        '200':
+          description: 已取消
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WatchRun'
+        default: *id003
+  /api/v1/watch-runs/{id}/evidence:
+    post:
+      tags:
+      - WatchPlans
+      operationId: appendWatchRunEvidence
+      security: *id001
+      parameters: *id004
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WatchEvidenceInput'
+      responses:
+        '200':
+          description: 证据已追加
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WatchRun'
+        default: *id003
   /api/v1/projects/{projectId}/agent-sessions:
     parameters:
       - name: projectId
@@ -7791,6 +8049,176 @@ components:
         remark:
           type: string
           maxLength: 1024
+    WatchPlan:
+      type: object
+      properties:
+        id: &id001
+          type: string
+          format: int64
+        project_id: *id001
+        agent_id: *id001
+        test_env_id: *id001
+        name: &id003
+          type: string
+        trigger_type: &id004
+          type: string
+          enum:
+          - file
+          - git_hook
+          - webhook
+          - cron
+        schedule_type: &id005
+          type: string
+          enum:
+          - cron
+          - fixed
+        cron_expression: &id006
+          type: string
+        timezone: &id007
+          type: string
+        window_start: &id008
+          type: string
+        window_end: &id009
+          type: string
+        worker_labels: &id010
+          type: array
+          items:
+            type: string
+        quality_gate: &id011
+          type: boolean
+        enabled: &id012
+          type: boolean
+        next_run_at:
+          type: string
+          format: date-time
+          nullable: true
+        last_run_at:
+          type: string
+          format: date-time
+          nullable: true
+        created_by: *id001
+        created_at: &id002
+          type: string
+          format: date-time
+        updated_at: *id002
+    WatchPlanInput:
+      type: object
+      required:
+      - agent_id
+      - test_env_id
+      - name
+      - trigger_type
+      - schedule_type
+      - timezone
+      properties:
+        agent_id: *id001
+        test_env_id: *id001
+        name: *id003
+        trigger_type: *id004
+        schedule_type: *id005
+        cron_expression: *id006
+        timezone: *id007
+        window_start: *id008
+        window_end: *id009
+        worker_labels: *id010
+        quality_gate: *id011
+        enabled: *id012
+    WatchRun:
+      type: object
+      properties:
+        id: *id001
+        watch_plan_id: *id001
+        project_id: *id001
+        agent_id: *id001
+        agent_session_id:
+          type: string
+          format: int64
+          nullable: true
+        agent_run_id:
+          type: string
+          format: int64
+          nullable: true
+        worker_id:
+          type: string
+          format: int64
+          nullable: true
+        trigger_type:
+          type: string
+        event_key:
+          type: string
+        status:
+          type: string
+        input: &id013
+          type: object
+          additionalProperties: true
+        evidence:
+          type: array
+          items: *id013
+        stable_version:
+          type: integer
+        candidate_version:
+          type: integer
+          nullable: true
+        error_message:
+          type: string
+        started_at:
+          type: string
+          format: date-time
+          nullable: true
+        completed_at:
+          type: string
+          format: date-time
+          nullable: true
+        created_by: *id001
+        created_at: *id002
+        updated_at: *id002
+    WatchTriggerInput:
+      type: object
+      required:
+      - trigger_type
+      properties:
+        trigger_type:
+          type: string
+          enum: [manual, file, git_hook, webhook, cron]
+        event_key:
+          type: string
+        input: *id013
+    WatchCompleteInput:
+      type: object
+      required:
+      - success
+      properties:
+        success:
+          type: boolean
+        evidence: *id013
+        error_message:
+          type: string
+    WatchAdvanceInput:
+      type: object
+      required:
+      - phase
+      - success
+      properties:
+        phase:
+          type: string
+          enum:
+          - precheck
+          - fix
+          - retest
+          - publish
+        success:
+          type: boolean
+        evidence: *id013
+        candidate_version:
+          type: integer
+        error_message:
+          type: string
+    WatchEvidenceInput:
+      type: object
+      required:
+      - evidence
+      properties:
+        evidence: *id013
     AgentSessionInfo:
       type: object
       description: 钉版 Session 安全视图；source=agent 可用于列表联合判别，只含 PRD/Design 引用、上下文与环境快照摘要及非敏感元数据

@@ -202,6 +202,7 @@ func main() {
 		os.Exit(1)
 	}
 	engine := gin.New()
+	watchPlanSvc := service.NewWatchPlanService(db)
 	// Audit 位于 Recovery 之外层：panic 被恢复后的 500 也能留审计痕
 	engine.Use(middleware.RequestLogger(), middleware.Audit(db), gin.Recovery())
 
@@ -216,6 +217,7 @@ func main() {
 		Iterations:  service.NewIterationService(db, iterationModelResolver),
 		Vault:       service.NewVaultService(db, vaultKey),
 		Workers:     service.NewWorkerService(db),
+		Watchplans:  watchPlanSvc,
 		Dashboards:  dashboardSvc, JobRoles: jobRoleSvc, Settings: settingsSvc,
 		CodeAnalyses: codeAnalysisSvc, CodeDims: codeDimSvc, LarkAuth: larkAuthSvc,
 		Agents: agentSvc, Sessions: agentSessionSvc, Runs: agentRunSvc, Actions: pendingActionSvc,
@@ -238,6 +240,7 @@ func main() {
 	runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	runner.StartDispatcher(runCtx)
+	watchPlanSvc.StartScheduler(runCtx, time.Minute)
 	httpServer := &http.Server{Addr: cfg.Server.Addr, Handler: engine}
 	serveErr := make(chan error, 1)
 	go func() {

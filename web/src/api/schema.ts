@@ -1773,6 +1773,185 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{projectId}/watch-plans": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["listWatchPlans"];
+        put?: never;
+        post: operations["createWatchPlan"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/watch-plans/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteWatchPlan"];
+        options?: never;
+        head?: never;
+        patch: operations["updateWatchPlan"];
+        trace?: never;
+    };
+    "/api/v1/watch-plans/{id}/enabled": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["setWatchPlanEnabled"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/watch-plans/{id}/trigger": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["triggerWatchPlan"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/watch-plans/{id}/start-next": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["startNextWatchRun"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/watch-plans/{id}/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["listWatchRuns"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/watch-runs/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getWatchRun"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/watch-runs/{id}/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["completeWatchRun"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/watch-runs/{id}/advance": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["advanceWatchRun"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/watch-runs/{id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["cancelWatchRun"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/watch-runs/{id}/evidence": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["appendWatchRunEvidence"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{projectId}/agent-sessions": {
         parameters: {
             query?: never;
@@ -3730,6 +3909,124 @@ export interface components {
             key: string;
             is_sensitive: boolean;
             remark: string;
+        };
+        WatchPlan: {
+            /** Format: int64 */
+            id?: string;
+            /** Format: int64 */
+            project_id?: string;
+            /** Format: int64 */
+            agent_id?: string;
+            /** Format: int64 */
+            test_env_id?: string;
+            name?: string;
+            /** @enum {string} */
+            trigger_type?: "file" | "git_hook" | "webhook" | "cron";
+            /** @enum {string} */
+            schedule_type?: "cron" | "fixed";
+            cron_expression?: string;
+            timezone?: string;
+            window_start?: string;
+            window_end?: string;
+            worker_labels?: string[];
+            quality_gate?: boolean;
+            enabled?: boolean;
+            /** Format: date-time */
+            next_run_at?: string | null;
+            /** Format: date-time */
+            last_run_at?: string | null;
+            /** Format: int64 */
+            created_by?: string;
+            /** Format: date-time */
+            created_at?: string;
+            /** Format: date-time */
+            updated_at?: string;
+        };
+        WatchPlanInput: {
+            /** Format: int64 */
+            agent_id: string;
+            /** Format: int64 */
+            test_env_id: string;
+            name: string;
+            /** @enum {string} */
+            trigger_type: "file" | "git_hook" | "webhook" | "cron";
+            /** @enum {string} */
+            schedule_type: "cron" | "fixed";
+            cron_expression?: string;
+            timezone: string;
+            window_start?: string;
+            window_end?: string;
+            worker_labels?: string[];
+            quality_gate?: boolean;
+            enabled?: boolean;
+        };
+        WatchRun: {
+            /** Format: int64 */
+            id?: string;
+            /** Format: int64 */
+            watch_plan_id?: string;
+            /** Format: int64 */
+            project_id?: string;
+            /** Format: int64 */
+            agent_id?: string;
+            /** Format: int64 */
+            agent_session_id?: string | null;
+            /** Format: int64 */
+            agent_run_id?: string | null;
+            /** Format: int64 */
+            worker_id?: string | null;
+            trigger_type?: string;
+            event_key?: string;
+            status?: string;
+            input?: {
+                [key: string]: unknown;
+            };
+            evidence?: {
+                [key: string]: unknown;
+            }[];
+            stable_version?: number;
+            candidate_version?: number | null;
+            error_message?: string;
+            /** Format: date-time */
+            started_at?: string | null;
+            /** Format: date-time */
+            completed_at?: string | null;
+            /** Format: int64 */
+            created_by?: string;
+            /** Format: date-time */
+            created_at?: string;
+            /** Format: date-time */
+            updated_at?: string;
+        };
+        WatchTriggerInput: {
+            /** @enum {string} */
+            trigger_type: "manual" | "file" | "git_hook" | "webhook" | "cron";
+            event_key?: string;
+            input?: {
+                [key: string]: unknown;
+            };
+        };
+        WatchCompleteInput: {
+            success: boolean;
+            evidence?: {
+                [key: string]: unknown;
+            };
+            error_message?: string;
+        };
+        WatchAdvanceInput: {
+            /** @enum {string} */
+            phase: "precheck" | "fix" | "retest" | "publish";
+            success: boolean;
+            evidence?: {
+                [key: string]: unknown;
+            };
+            candidate_version?: number;
+            error_message?: string;
+        };
+        WatchEvidenceInput: {
+            evidence: {
+                [key: string]: unknown;
+            };
         };
         /** @description 钉版 Session 安全视图；source=agent 可用于列表联合判别，只含 PRD/Design 引用、上下文与环境快照摘要及非敏感元数据 */
         AgentSessionInfo: {
@@ -12863,6 +13160,346 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AgentVersionInfo"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    listWatchPlans: {
+        parameters: {
+            query?: {
+                agent_id?: string;
+                status?: string;
+            };
+            header?: never;
+            path: {
+                projectId: components["parameters"]["PathProjectId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 计划列表 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WatchPlan"][];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    createWatchPlan: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: components["parameters"]["PathProjectId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WatchPlanInput"];
+            };
+        };
+        responses: {
+            /** @description 已创建 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WatchPlan"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    deleteWatchPlan: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 已删除 */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    updateWatchPlan: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WatchPlanInput"];
+            };
+        };
+        responses: {
+            /** @description 已更新 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WatchPlan"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    setWatchPlanEnabled: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    enabled: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description 已更新 */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    triggerWatchPlan: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WatchTriggerInput"];
+            };
+        };
+        responses: {
+            /** @description 已触发 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WatchRun"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    startNextWatchRun: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 已调度 */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    listWatchRuns: {
+        parameters: {
+            query?: {
+                status?: string;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 执行历史 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WatchRun"][];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    getWatchRun: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 执行详情 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WatchRun"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    completeWatchRun: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WatchCompleteInput"];
+            };
+        };
+        responses: {
+            /** @description 已完成 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WatchRun"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    advanceWatchRun: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WatchAdvanceInput"];
+            };
+        };
+        responses: {
+            /** @description 已推进 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WatchRun"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    cancelWatchRun: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 已取消 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WatchRun"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    appendWatchRunEvidence: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WatchEvidenceInput"];
+            };
+        };
+        responses: {
+            /** @description 证据已追加 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WatchRun"];
                 };
             };
             default: components["responses"]["AgentAPIError"];

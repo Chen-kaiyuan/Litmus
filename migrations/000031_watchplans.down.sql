@@ -1,0 +1,2 @@
+DROP TABLE IF EXISTS watch_runs;
+DROP TABLE IF EXISTS watch_plans;

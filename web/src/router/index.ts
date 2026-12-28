@@ -40,6 +40,12 @@ const router = createRouter({
       meta: { requiresAuth: true },
     },
     {
+      path: '/projects/:projectId/watch-plans',
+      name: 'project-watch-plans',
+      component: () => import('@/views/WatchPlansView.vue'),
+      meta: { requiresAuth: true },
+    },
+    {
       path: '/projects/:projectId/execution-envs',
       name: 'project-execution-envs',
       component: () => import('@/views/ExecutionEnvsView.vue'),
