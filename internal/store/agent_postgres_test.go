@@ -181,17 +181,18 @@ func TestAgentPostgresReleaseGate(t *testing.T) {
 	})
 
 	if err := store.Migrate(db); err != nil {
-		t.Fatalf("initial production migration to 28: %v", err)
+		t.Fatalf("initial production migration to 29: %v", err)
 	}
+	runPostgres29Down(t, db)
 	runPostgres28Down(t, db)
 	runPostgres27Down(t, db)
 	runPostgres26Down(t, db)
 	runPostgres25Down(t, db)
 	legacy := seedPostgresLegacyFixture(t, db)
 	if err := store.Migrate(db); err != nil {
-		t.Fatalf("execute production migration path through 000028: %v", err)
+		t.Fatalf("execute production migration path through 000029: %v", err)
 	}
-	assertPostgresVersion(t, db, 28)
+	assertPostgresVersion(t, db, 29)
 	assertPostgresLegacyRow(t, db, legacy)
 	var enabled int64
 	if err := db.Raw("SELECT count(*) FROM projects WHERE case_designer_enabled = TRUE").Scan(&enabled).Error; err != nil {
@@ -626,6 +627,12 @@ func TestAgentPostgresReleaseGate(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	for _, table := range []string{"iteration_results", "iteration_rounds", "iteration_tasks"} {
+		if err := db.Exec("DELETE FROM " + quotePostgresIdentifier(table)).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	runPostgres29Down(t, db)
 	runPostgres28Down(t, db)
 	runPostgres27Down(t, db)
 	runPostgres26Down(t, db)
@@ -645,11 +652,40 @@ func TestAgentPostgresReleaseGate(t *testing.T) {
 	}
 	assertPostgresCountsEqual(t, beforeDown, snapshotPostgresV1Counts(t, db))
 	if err := store.Migrate(db); err != nil {
-		t.Fatalf("reapply 000028 after down rehearsal: %v", err)
+		t.Fatalf("reapply 000029 after down rehearsal: %v", err)
 	}
-	assertPostgresVersion(t, db, 28)
+	assertPostgresVersion(t, db, 29)
 	assertPostgresCountsEqual(t, beforeDown, snapshotPostgresV1Counts(t, db))
 	assertPostgresLegacyRow(t, db, legacy)
+}
+
+func runPostgres29Down(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	for _, table := range []string{"iteration_results", "iteration_rounds", "iteration_tasks"} {
+		var count int64
+		if err := db.Raw("SELECT count(*) FROM " + quotePostgresIdentifier(table)).Scan(&count).Error; err != nil {
+			t.Fatal(err)
+		}
+		if count != 0 {
+			t.Fatalf("refusing destructive 000029 down with %d rows in %s", count, table)
+		}
+	}
+	statement, err := migrations.FS.ReadFile("000029_iteration.down.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec(string(statement)).Error; err != nil {
+			return err
+		}
+		if err := tx.Exec("DELETE FROM schema_migrations").Error; err != nil {
+			return err
+		}
+		return tx.Exec("INSERT INTO schema_migrations (version, dirty) VALUES (28, FALSE)").Error
+	}); err != nil {
+		t.Fatalf("transactional 000029 down: %v", err)
+	}
+	assertPostgresVersion(t, db, 28)
 }
 
 func runPostgres28Down(t *testing.T, db *gorm.DB) {
