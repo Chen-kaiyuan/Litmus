@@ -20,6 +20,7 @@ import (
 type CreateAgentSessionInput struct {
 	AgentID         int64
 	EnvID           *int64
+	TestEnvID       *int64
 	ClientRequestID string
 	PRDSource       string
 	PRDRef          string
@@ -52,6 +53,7 @@ type AgentSessionView struct {
 	AgentVersion       int                            `json:"agent_version"`
 	SkillSnapshot      []AgentSessionSkillEntry       `json:"skill_snapshot"`
 	EnvID              *int64                         `json:"env_id"`
+	TestEnvID          *int64                         `json:"test_env_id"`
 	EnvName            string                         `json:"env_name"`
 	EnvSnapshot        []AgentSessionEnvironmentEntry `json:"env_snapshot"`
 	EnvironmentSHA256  string                         `json:"env_snapshot_sha256"`
@@ -95,6 +97,7 @@ type agentSessionEnvironmentSnapshot struct {
 }
 
 type agentSessionInputSnapshot struct {
+	TestEnvID  *int64 `json:"test_env_id,omitempty"`
 	PRDSource  string `json:"prd_source"`
 	PRDRef     string `json:"prd_ref"`
 	PRDContent string `json:"prd_content"`
@@ -256,7 +259,7 @@ func buildAgentSessionView(tx *gorm.DB, row *store.AgentSession) (*AgentSessionV
 	}
 	view := &AgentSessionView{
 		ID: row.ID, Source: "agent", ProjectID: row.ProjectID, AgentID: row.AgentID,
-		AgentVersionID: row.AgentVersionID, AgentVersion: version.Version, EnvID: row.EnvID,
+		AgentVersionID: row.AgentVersionID, AgentVersion: version.Version, EnvID: row.EnvID, TestEnvID: row.TestEnvID,
 		EnvSnapshot: make([]AgentSessionEnvironmentEntry, 0), EnvironmentSHA256: row.EnvironmentSHA256,
 		SkillSnapshot:      make([]AgentSessionSkillEntry, 0),
 		ContextSnapshotted: row.ContextSHA256 != "", ContextSHA256: row.ContextSHA256,
@@ -311,7 +314,7 @@ func (s *AgentSessionService) Create(actor *Identity, in CreateAgentSessionInput
 		return nil, err
 	}
 	canonicalInput, err := json.Marshal(agentSessionInputSnapshot{
-		PRDSource: in.PRDSource, PRDRef: in.PRDRef, PRDContent: in.PRDContent, DesignRef: in.DesignRef,
+		TestEnvID: in.TestEnvID, PRDSource: in.PRDSource, PRDRef: in.PRDRef, PRDContent: in.PRDContent, DesignRef: in.DesignRef,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("规范化 Session 输入: %w", err)
@@ -340,8 +343,23 @@ func (s *AgentSessionService) Create(actor *Identity, in CreateAgentSessionInput
 			result, err = buildExistingAgentSessionView(tx, existing, in, inputJSON)
 			return err
 		}
+		if !agent.Enabled {
+			return fmt.Errorf("%w: Agent 已停用，仅历史会话可继续使用", ErrConflict)
+		}
 		if !project.CaseDesignerEnabled {
 			return fmt.Errorf("%w: 项目未启用 Case Designer", ErrConflict)
+		}
+		if in.TestEnvID != nil {
+			var env store.TestEnv
+			if err := tx.Where("id = ? AND project_id = ?", *in.TestEnvID, agent.ProjectID).First(&env).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return ErrNotFound
+				}
+				return err
+			}
+			if env.Archived {
+				return fmt.Errorf("%w: 执行环境已归档，仅历史会话可继续使用", ErrConflict)
+			}
 		}
 		var version store.AgentVersion
 		err = tx.Where("agent_id = ? AND version = ?", agent.ID, agent.LatestVersion).Take(&version).Error
@@ -382,7 +400,7 @@ func (s *AgentSessionService) Create(actor *Identity, in CreateAgentSessionInput
 		now := s.timestamp()
 		row := store.AgentSession{
 			ID: store.NewID(), ProjectID: agent.ProjectID, AgentID: agent.ID, AgentVersionID: version.ID,
-			EnvID: in.EnvID, EnvironmentSnapshot: environmentSnapshot, EnvironmentSHA256: environmentSHA,
+			EnvID: in.EnvID, TestEnvID: in.TestEnvID, EnvironmentSnapshot: environmentSnapshot, EnvironmentSHA256: environmentSHA,
 			InputJSON: string(inputJSON), ContextSnapshotJSON: "{}", Status: "idle",
 			SkillSnapshotJSON: skillSnapshot,
 			ClientRequestID:   in.ClientRequestID, CreatedBy: actor.UserID, CreatedAt: now, UpdatedAt: now,

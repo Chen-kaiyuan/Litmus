@@ -5429,6 +5429,291 @@ paths:
                 format: binary
         default:
           $ref: "#/components/responses/AgentAPIError"
+  /api/v1/projects/{projectId}/agent-catalog:
+    get:
+      summary: Agent V2.1 列表与运行概览
+      tags: [Agent]
+      security: [bearerAuth: []]
+      x-scopes: [cases:write]
+      operationId: ListAgentV21
+      parameters:
+        - $ref: "#/components/parameters/PathProjectId"
+        - {name: kind, in: query, required: false, schema: {type: string}}
+      responses:
+        "200": {description: Agent 概览列表, content: {application/json: {schema: {type: object, additionalProperties: true}}}}
+        default: {$ref: "#/components/responses/AgentAPIError"}
+    post:
+      summary: 新建 Agent 并生成不可变 v1
+      tags: [Agent]
+      security: [bearerAuth: []]
+      x-scopes: [cases:write]
+      operationId: CreateAgentV21
+      parameters: [$ref: "#/components/parameters/PathProjectId"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, system_prompt, model_id, tool_policies]
+              properties:
+                name: {type: string}
+                kind: {type: string, enum: [case_designer, code_reviewer, runner, triage, reconciliation_watcher, custom]}
+                description: {type: string}
+                system_prompt: {type: string}
+                model_id: {type: integer, format: int64}
+                temperature: {type: number}
+                context_tokens: {type: integer}
+                tool_policies: {type: object, additionalProperties: {type: string, enum: [allow, ask, deny]}}
+                max_steps: {type: integer}
+                max_input_tokens: {type: integer}
+                max_output_tokens: {type: integer}
+                approval_timeout_seconds: {type: integer}
+                note: {type: string}
+                skill_ids: {type: array, items: {type: integer, format: int64}}
+                rag: {$ref: "#/components/schemas/AgentV21RAG"}
+                mcp: {type: array, items: {$ref: "#/components/schemas/AgentV21MCP"}}
+      responses:
+        "201": {description: 创建成功, content: {application/json: {schema: {type: object, additionalProperties: true}}}}
+        default: {$ref: "#/components/responses/AgentAPIError"}
+  /api/v1/projects/{projectId}/agent-catalog/trial:
+    post:
+      summary: Agent 草稿试运行估算（不写库）
+      tags: [Agent]
+      security: [bearerAuth: []]
+      x-scopes: [cases:write]
+      operationId: TrialAgentV21
+      parameters: [$ref: "#/components/parameters/PathProjectId"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, system_prompt, model_id, tool_policies]
+              properties:
+                name: {type: string}
+                kind: {type: string}
+                description: {type: string}
+                system_prompt: {type: string}
+                model_id: {type: integer, format: int64}
+                temperature: {type: number}
+                context_tokens: {type: integer}
+                tool_policies: {type: object, additionalProperties: {type: string}}
+                max_steps: {type: integer}
+                max_input_tokens: {type: integer}
+                max_output_tokens: {type: integer}
+                approval_timeout_seconds: {type: integer}
+                note: {type: string}
+                skill_ids: {type: array, items: {type: integer, format: int64}}
+                rag: {$ref: "#/components/schemas/AgentV21RAG"}
+                mcp: {type: array, items: {$ref: "#/components/schemas/AgentV21MCP"}}
+      responses:
+        "200": {description: 草稿与用量估算, content: {application/json: {schema: {type: object, additionalProperties: true}}}}
+        default: {$ref: "#/components/responses/AgentAPIError"}
+  /api/v1/agent-catalog/{agentId}:
+    get:
+      summary: Agent V2.1 详情
+      tags: [Agent]
+      security: [bearerAuth: []]
+      x-scopes: [cases:write]
+      operationId: GetAgentV21
+      parameters: [$ref: "#/components/parameters/AgentId"]
+      responses:
+        "200": {description: Agent 详情, content: {application/json: {schema: {type: object, additionalProperties: true}}}}
+        default: {$ref: "#/components/responses/AgentAPIError"}
+  /api/v1/agent-catalog/{agentId}/versions:
+    get:
+      summary: Agent 不可变版本列表
+      tags: [Agent]
+      security: [bearerAuth: []]
+      x-scopes: [cases:write]
+      operationId: ListAgentV21Versions
+      parameters: [$ref: "#/components/parameters/AgentId"]
+      responses:
+        "200": {description: 版本列表, content: {application/json: {schema: {type: object, additionalProperties: true}}}}
+        default: {$ref: "#/components/responses/AgentAPIError"}
+    post:
+      summary: 保存配置为新版本
+      tags: [Agent]
+      security: [bearerAuth: []]
+      x-scopes: [cases:write]
+      operationId: PublishAgentV21Version
+      parameters: [$ref: "#/components/parameters/AgentId"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/AgentV21VersionRequest"}
+      responses:
+        "201": {description: 新版本, content: {application/json: {schema: {type: object, additionalProperties: true}}}}
+        default: {$ref: "#/components/responses/AgentAPIError"}
+  /api/v1/agent-catalog/{agentId}/rollback:
+    post:
+      summary: 回滚为新的不可变版本
+      tags: [Agent]
+      security: [bearerAuth: []]
+      x-scopes: [cases:write]
+      operationId: RollbackAgentV21Version
+      parameters: [$ref: "#/components/parameters/AgentId"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [version]
+              properties:
+                version: {type: integer}
+                note: {type: string}
+      responses:
+        "201": {description: 回滚生成的新版本, content: {application/json: {schema: {type: object, additionalProperties: true}}}}
+        default: {$ref: "#/components/responses/AgentAPIError"}
+  /api/v1/agent-catalog/{agentId}/enabled:
+    post:
+      summary: 启停 Agent（仅影响新会话）
+      tags: [Agent]
+      security: [bearerAuth: []]
+      x-scopes: [cases:write]
+      operationId: SetAgentV21Enabled
+      parameters: [$ref: "#/components/parameters/AgentId"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              properties: {enabled: {type: boolean}}
+      responses:
+        "200": {description: 启停成功, content: {application/json: {schema: {type: object, additionalProperties: true}}}}
+        default: {$ref: "#/components/responses/AgentAPIError"}
+  /api/v1/agent-catalog/{agentId}/clone:
+    post:
+      summary: 复制 Agent 与当前配置
+      tags: [Agent]
+      security: [bearerAuth: []]
+      x-scopes: [cases:write]
+      operationId: CloneAgentV21
+      parameters: [$ref: "#/components/parameters/AgentId"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties: {name: {type: string}}
+      responses:
+        "201": {description: 复制成功, content: {application/json: {schema: {type: object, additionalProperties: true}}}}
+        default: {$ref: "#/components/responses/AgentAPIError"}
+  /api/v1/agent-catalog/{agentId}/diff:
+    get:
+      summary: Agent 版本 Prompt 逐行 diff
+      tags: [Agent]
+      security: [bearerAuth: []]
+      x-scopes: [cases:write]
+      operationId: DiffAgentV21Versions
+      parameters:
+        - $ref: "#/components/parameters/AgentId"
+        - {name: from, in: query, required: true, schema: {type: integer}}
+        - {name: to, in: query, required: true, schema: {type: integer}}
+      responses:
+        "200": {description: 逐行 diff, content: {application/json: {schema: {type: object, additionalProperties: true}}}}
+        default: {$ref: "#/components/responses/AgentAPIError"}
+  /api/v1/agent-catalog/{agentId}/mcp/test:
+    post:
+      summary: 测试外部 MCP HTTP 连接
+      tags: [Agent]
+      security: [bearerAuth: []]
+      x-scopes: [cases:write]
+      operationId: TestAgentV21MCP
+      parameters: [$ref: "#/components/parameters/AgentId"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [endpoint]
+              properties:
+                endpoint: {type: string}
+                secret_ref: {type: string}
+      responses:
+        "200": {description: 连接测试结果, content: {application/json: {schema: {type: object, additionalProperties: true}}}}
+        default: {$ref: "#/components/responses/AgentAPIError"}
+  /api/v1/projects/{projectId}/test-envs:
+    get:
+      summary: 测试执行环境列表
+      tags: [Agent]
+      security: [bearerAuth: []]
+      x-scopes: [cases:write]
+      operationId: ListTestEnvs
+      parameters: [$ref: "#/components/parameters/PathProjectId"]
+      responses:
+        "200": {description: 环境列表, content: {application/json: {schema: {type: object, additionalProperties: true}}}}
+        default: {$ref: "#/components/responses/AgentAPIError"}
+    post:
+      summary: 新建测试执行环境
+      tags: [Agent]
+      security: [bearerAuth: []]
+      x-scopes: [cases:write]
+      operationId: CreateTestEnv
+      parameters: [$ref: "#/components/parameters/PathProjectId"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/TestEnvRequest"}
+      responses:
+        "201": {description: 创建成功, content: {application/json: {schema: {type: object, additionalProperties: true}}}}
+        default: {$ref: "#/components/responses/AgentAPIError"}
+  /api/v1/test-envs/{envId}:
+    put:
+      summary: 编辑测试执行环境
+      tags: [Agent]
+      security: [bearerAuth: []]
+      x-scopes: [cases:write]
+      operationId: UpdateTestEnv
+      parameters: [{name: envId, in: path, required: true, schema: {type: integer, format: int64}}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/TestEnvRequest"}
+      responses:
+        "200": {description: 更新成功, content: {application/json: {schema: {type: object, additionalProperties: true}}}}
+        default: {$ref: "#/components/responses/AgentAPIError"}
+  /api/v1/test-envs/{envId}/archive:
+    post:
+      summary: 归档或恢复测试执行环境
+      tags: [Agent]
+      security: [bearerAuth: []]
+      x-scopes: [cases:write]
+      operationId: SetTestEnvArchived
+      parameters: [{name: envId, in: path, required: true, schema: {type: integer, format: int64}}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [archived]
+              properties: {archived: {type: boolean}}
+      responses:
+        "200": {description: 归档状态更新成功, content: {application/json: {schema: {type: object, additionalProperties: true}}}}
+        default: {$ref: "#/components/responses/AgentAPIError"}
+  /api/v1/test-envs/{envId}/usage:
+    get:
+      summary: 测试环境使用中 Agent 与计划
+      tags: [Agent]
+      security: [bearerAuth: []]
+      x-scopes: [cases:write]
+      operationId: GetTestEnvUsage
+      parameters: [{name: envId, in: path, required: true, schema: {type: integer, format: int64}}]
+      responses:
+        "200": {description: 使用摘要, content: {application/json: {schema: {type: object, additionalProperties: true}}}}
+        default: {$ref: "#/components/responses/AgentAPIError"}
   /api/v1/projects/{projectId}/skills:
     parameters:
       - name: projectId
@@ -5952,6 +6237,16 @@ components:
           schema:
             $ref: "#/components/schemas/Error"
   parameters:
+    PathProjectId:
+      name: projectId
+      in: path
+      required: true
+      schema: {type: integer, format: int64}
+    AgentId:
+      name: agentId
+      in: path
+      required: true
+      schema: {type: integer, format: int64}
     IdPathParam:
       name: id
       in: path
@@ -5987,6 +6282,48 @@ components:
           type: string
           description: 服务状态
           example: ok
+    AgentV21RAG:
+      type: object
+      properties:
+        document_ids: {type: array, items: {type: integer, format: int64}}
+        top_k: {type: integer}
+        max_tokens: {type: integer}
+    AgentV21MCP:
+      type: object
+      required: [name, endpoint]
+      properties:
+        name: {type: string}
+        endpoint: {type: string}
+        secret_ref: {type: string}
+    AgentV21VersionRequest:
+      type: object
+      required: [system_prompt, model_id, tool_policies]
+      properties:
+        system_prompt: {type: string}
+        model_id: {type: integer, format: int64}
+        temperature: {type: number}
+        context_tokens: {type: integer}
+        tool_policies: {type: object, additionalProperties: {type: string, enum: [allow, ask, deny]}}
+        max_steps: {type: integer}
+        max_input_tokens: {type: integer}
+        max_output_tokens: {type: integer}
+        approval_timeout_seconds: {type: integer}
+        note: {type: string}
+        skill_ids: {type: array, items: {type: integer, format: int64}}
+        rag: {$ref: "#/components/schemas/AgentV21RAG"}
+        mcp: {type: array, items: {$ref: "#/components/schemas/AgentV21MCP"}}
+    TestEnvRequest:
+      type: object
+      required: [name, host]
+      properties:
+        name: {type: string}
+        type: {type: string}
+        host: {type: string}
+        port: {type: integer}
+        username: {type: string}
+        status: {type: string, enum: [ready, offline, error, maintenance]}
+        executor_type: {type: string}
+        vault_ref: {type: string}
     Error:
       type: object
       required:

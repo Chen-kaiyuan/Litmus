@@ -19,6 +19,10 @@ var agentToolNames = map[string]struct{}{
 	"list_cases": {}, "get_case": {}, "propose_plan": {}, "create_case": {},
 }
 
+var agentKinds = map[string]struct{}{
+	"case_designer": {}, "code_reviewer": {}, "runner": {}, "triage": {}, "reconciliation_watcher": {}, "custom": {},
+}
+
 type agentModelSnapshot struct {
 	APIFormat     string  `json:"api_format"`
 	BaseURL       string  `json:"base_url"`
@@ -78,6 +82,45 @@ func normalizeAgentVersionInput(in AgentVersionInput) (AgentVersionInput, error)
 	} else if in.ApprovalTimeoutSeconds < 60 || in.ApprovalTimeoutSeconds > 86400 {
 		return in, fmt.Errorf("%w: approval_timeout_seconds 必须在 60–86400 之间", ErrInvalidArgument)
 	}
+	if len([]rune(in.Note)) > 2048 {
+		return in, fmt.Errorf("%w: note 不能超过 2048 字符", ErrInvalidArgument)
+	}
+	if in.ContextTokens == 0 {
+		in.ContextTokens = 96000
+	} else if in.ContextTokens < 1024 || in.ContextTokens > 1000000 {
+		return in, fmt.Errorf("%w: context_tokens 必须在 1024–1000000 之间", ErrInvalidArgument)
+	}
+	if in.Temperature != nil && (*in.Temperature < 0 || *in.Temperature > 2) {
+		return in, fmt.Errorf("%w: temperature 必须在 0–2 之间", ErrInvalidArgument)
+	}
+	if in.RAG.TopK == 0 {
+		in.RAG.TopK = 8
+	}
+	if in.RAG.TopK < 1 || in.RAG.TopK > 50 || len(in.RAG.KnowledgeGroupIDs) > 100 || len(in.RAG.DocumentIDs) > 100 {
+		return in, fmt.Errorf("%w: RAG top_k 或知识分组数量非法", ErrInvalidArgument)
+	}
+	for _, id := range in.RAG.KnowledgeGroupIDs {
+		if id <= 0 {
+			return in, fmt.Errorf("%w: 知识分组 ID 非法", ErrInvalidArgument)
+		}
+	}
+	for _, id := range in.RAG.DocumentIDs {
+		if id <= 0 {
+			return in, fmt.Errorf("%w: 知识文档 ID 非法", ErrInvalidArgument)
+		}
+	}
+	if len(in.MCP) > 16 {
+		return in, fmt.Errorf("%w: MCP 服务不能超过 16 个", ErrInvalidArgument)
+	}
+	for _, server := range in.MCP {
+		if strings.TrimSpace(server.Name) == "" || len([]rune(server.Name)) > 128 || len([]rune(server.SecretRef)) > 512 {
+			return in, fmt.Errorf("%w: MCP 名称或 Vault 引用非法", ErrInvalidArgument)
+		}
+		u, err := url.Parse(server.Endpoint)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+			return in, fmt.Errorf("%w: MCP endpoint 必须是无 userinfo 的 HTTP(S) URL", ErrInvalidArgument)
+		}
+	}
 	policies := map[string]ToolPolicy{
 		"read_prd": PolicyAllow, "figma_context": PolicyAllow, "search_knowledge": PolicyAllow,
 		"list_modules": PolicyAllow, "list_cases": PolicyAllow, "get_case": PolicyAllow,
@@ -119,7 +162,7 @@ func loadAgentProject(tx *gorm.DB, projectID int64) (*agentProjectState, error) 
 	return &project, nil
 }
 
-func buildAgentVersion(tx *gorm.DB, agentID int64, version int, createdBy int64, in AgentVersionInput, now time.Time) (*store.AgentVersion, error) {
+func buildAgentVersion(tx *gorm.DB, projectID, agentID int64, version int, createdBy int64, in AgentVersionInput, now time.Time) (*store.AgentVersion, error) {
 	// 只读取快照需要的非敏感列，API Key 密文不会进入版本构造过程。
 	var model store.AIModel
 	query := tx.Model(&store.AIModel{}).
@@ -144,10 +187,14 @@ func buildAgentVersion(tx *gorm.DB, agentID int64, version int, createdBy int64,
 	if baseURL.User != nil {
 		return nil, fmt.Errorf("%w: 模型 Base URL 不得包含 userinfo", ErrInvalidArgument)
 	}
-	snapshot, err := json.Marshal(agentModelSnapshot{
+	modelSnapshot := agentModelSnapshot{
 		APIFormat: model.APIFormat, BaseURL: model.BaseURL, DisplayName: model.DisplayName,
 		ModelID: model.ModelID, Temperature: model.Temperature, VisionEnabled: model.VisionEnabled,
-	})
+	}
+	if in.Temperature != nil {
+		modelSnapshot.Temperature = *in.Temperature
+	}
+	snapshot, err := json.Marshal(modelSnapshot)
 	if err != nil {
 		return nil, fmt.Errorf("生成模型快照: %w", err)
 	}
@@ -160,17 +207,91 @@ func buildAgentVersion(tx *gorm.DB, agentID int64, version int, createdBy int64,
 	if err != nil {
 		return nil, fmt.Errorf("规范化工具策略: %w", err)
 	}
+	skillSnapshot, err := buildAgentSkillSnapshot(tx, projectID, in.SkillIDs)
+	if err != nil {
+		return nil, err
+	}
+	for _, documentID := range in.RAG.DocumentIDs {
+		var count int64
+		if err := tx.Model(&store.KnowledgeDoc{}).Where("id = ? AND project_id = ?", documentID, projectID).Count(&count).Error; err != nil {
+			return nil, err
+		}
+		if count != 1 {
+			return nil, fmt.Errorf("%w: 知识文档不存在或跨项目", ErrInvalidArgument)
+		}
+	}
+	configSnapshot, err := json.Marshal(map[string]any{
+		"system_prompt": in.SystemPrompt, "model": json.RawMessage(snapshot),
+		"tool_policies": json.RawMessage(canonicalPolicies), "max_steps": in.MaxSteps,
+		"max_input_tokens": in.MaxInputTokens, "max_output_tokens": in.MaxOutputTokens,
+		"approval_timeout_seconds": in.ApprovalTimeoutSeconds, "context_tokens": in.ContextTokens,
+		"rag": in.RAG, "mcp": in.MCP, "skills": json.RawMessage(skillSnapshot),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("生成配置快照: %w", err)
+	}
 	return &store.AgentVersion{
 		ID: store.NewID(), AgentID: agentID, Version: version, SystemPrompt: in.SystemPrompt,
 		ModelID: model.ID, ModelSnapshot: string(snapshot), ToolPolicies: string(canonicalPolicies),
 		MaxSteps: in.MaxSteps, MaxInputTokens: in.MaxInputTokens, MaxOutputTokens: in.MaxOutputTokens,
-		ApprovalTimeoutSeconds: in.ApprovalTimeoutSeconds, CreatedBy: createdBy, CreatedAt: now,
+		ApprovalTimeoutSeconds: in.ApprovalTimeoutSeconds, Note: in.Note,
+		ConfigSnapshot: string(configSnapshot), SkillSnapshot: string(skillSnapshot), SkillIDs: in.SkillIDs,
+		CreatedBy: createdBy, CreatedAt: now,
 	}, nil
+}
+
+func buildAgentSkillSnapshot(tx *gorm.DB, projectID int64, ids []int64) ([]byte, error) {
+	if ids == nil {
+		return []byte("[]"), nil
+	}
+	if len(ids) > 100 {
+		return nil, fmt.Errorf("%w: Skill 挂载不能超过 100 个", ErrInvalidArgument)
+	}
+	seen := map[int64]bool{}
+	out := make([]map[string]any, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 || seen[id] {
+			return nil, fmt.Errorf("%w: Skill ID 非法或重复", ErrInvalidArgument)
+		}
+		seen[id] = true
+		var skill store.Skill
+		if err := tx.Where("id = ? AND project_id = ?", id, projectID).First(&skill).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, fmt.Errorf("%w: Skill 不存在或跨项目", ErrInvalidArgument)
+			}
+			return nil, err
+		}
+		var version store.SkillVersion
+		if err := tx.Where("skill_id = ? AND version = ?", id, skill.CurrentVersion).First(&version).Error; err != nil {
+			return nil, fmt.Errorf("%w: Skill 当前版本不存在", ErrInvalidArgument)
+		}
+		out = append(out, map[string]any{"skill_id": id, "version": version.Version, "name": skill.Name, "content_md": version.ContentMD, "files_json": version.FilesJSON})
+	}
+	raw, err := json.Marshal(out)
+	return raw, err
+}
+
+func replaceAgentSkillMounts(tx *gorm.DB, projectID, agentID int64, ids []int64, actorID int64, now time.Time) error {
+	if ids == nil {
+		return nil
+	}
+	if err := tx.Where("agent_id = ? AND project_id = ?", agentID, projectID).Delete(&store.AgentSkillMount{}).Error; err != nil {
+		return err
+	}
+	for _, skillID := range ids {
+		if err := tx.Create(&store.AgentSkillMount{ID: store.NewID(), ProjectID: projectID, AgentID: agentID, SkillID: skillID, CreatedBy: actorID, CreatedAt: now}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // CreateAgent 校验项目开关与当前 cases:write 权限，并在一个事务内创建 Agent 和 v1。
 func (s *AgentService) CreateAgent(actor *Identity, in AgentInput) (*store.Agent, error) {
 	if err := authorizeAgentWrite(actor); err != nil {
+		return nil, err
+	}
+	if err := authorizeProjectResource(s.db, actor, in.ProjectID, ResCases, ScopeWrite); err != nil {
 		return nil, err
 	}
 	in.Name = strings.TrimSpace(in.Name)
@@ -182,9 +303,16 @@ func (s *AgentService) CreateAgent(actor *Identity, in AgentInput) (*store.Agent
 		return nil, err
 	}
 	now := s.timestamp()
+	kind := in.Kind
+	if kind == "" {
+		kind = "case_designer"
+	}
+	if _, ok := agentKinds[kind]; !ok {
+		return nil, fmt.Errorf("%w: Agent 分类非法", ErrInvalidArgument)
+	}
 	agent := store.Agent{
-		ID: store.NewID(), ProjectID: in.ProjectID, Kind: "case_designer", Name: in.Name,
-		Description: in.Description, LatestVersion: 1, CreatedBy: actor.UserID,
+		ID: store.NewID(), ProjectID: in.ProjectID, Kind: kind, Name: in.Name,
+		Description: in.Description, LatestVersion: 1, Enabled: true, CreatedBy: actor.UserID,
 		CreatedAt: now, UpdatedAt: now,
 	}
 	err = s.db.Transaction(func(tx *gorm.DB) error {
@@ -195,7 +323,7 @@ func (s *AgentService) CreateAgent(actor *Identity, in AgentInput) (*store.Agent
 		if !project.CaseDesignerEnabled {
 			return fmt.Errorf("%w: 项目未启用 Case Designer", ErrConflict)
 		}
-		v1, err := buildAgentVersion(tx, agent.ID, 1, actor.UserID, versionInput, now)
+		v1, err := buildAgentVersion(tx, agent.ProjectID, agent.ID, 1, actor.UserID, versionInput, now)
 		if err != nil {
 			return err
 		}
@@ -211,6 +339,9 @@ func (s *AgentService) CreateAgent(actor *Identity, in AgentInput) (*store.Agent
 			}
 			return fmt.Errorf("创建 Agent v1: %w", err)
 		}
+		if err := replaceAgentSkillMounts(tx, agent.ProjectID, agent.ID, versionInput.SkillIDs, actor.UserID, now); err != nil {
+			return err
+		}
 		return nil
 	})
 	if err != nil {
@@ -221,6 +352,10 @@ func (s *AgentService) CreateAgent(actor *Identity, in AgentInput) (*store.Agent
 
 // PublishVersion 锁定 Agent 后按 latest_version+1 插入新行；冲突统一返回 ErrConflict。
 func (s *AgentService) PublishVersion(actor *Identity, agentID int64, in AgentVersionInput) (*store.AgentVersion, error) {
+	return s.publishAgentVersion(actor, agentID, in, nil)
+}
+
+func (s *AgentService) publishAgentVersion(actor *Identity, agentID int64, in AgentVersionInput, historical *store.AgentVersion) (*store.AgentVersion, error) {
 	if err := authorizeAgentWrite(actor); err != nil {
 		return nil, err
 	}
@@ -241,10 +376,25 @@ func (s *AgentService) PublishVersion(actor *Identity, agentID int64, in AgentVe
 		if _, err := loadAgentProject(tx, agent.ProjectID); err != nil {
 			return err
 		}
+		if err := authorizeProjectResource(tx, actor, agent.ProjectID, ResCases, ScopeWrite); err != nil {
+			return err
+		}
 		now := s.timestamp()
-		next, err := buildAgentVersion(tx, agent.ID, agent.LatestVersion+1, actor.UserID, in, now)
+		next, err := buildAgentVersion(tx, agent.ProjectID, agent.ID, agent.LatestVersion+1, actor.UserID, in, now)
 		if err != nil {
 			return err
+		}
+		if historical != nil {
+			next.SystemPrompt = historical.SystemPrompt
+			next.ModelID = historical.ModelID
+			next.ModelSnapshot = historical.ModelSnapshot
+			next.ToolPolicies = historical.ToolPolicies
+			next.MaxSteps = historical.MaxSteps
+			next.MaxInputTokens = historical.MaxInputTokens
+			next.MaxOutputTokens = historical.MaxOutputTokens
+			next.ApprovalTimeoutSeconds = historical.ApprovalTimeoutSeconds
+			next.ConfigSnapshot = historical.ConfigSnapshot
+			next.SkillSnapshot = historical.SkillSnapshot
 		}
 		if err := tx.Create(next).Error; err != nil {
 			if isDuplicateError(err) {
@@ -260,6 +410,9 @@ func (s *AgentService) PublishVersion(actor *Identity, agentID int64, in AgentVe
 		}
 		if res.RowsAffected == 0 {
 			return fmt.Errorf("%w: Agent 最新版本已变化", ErrConflict)
+		}
+		if err := replaceAgentSkillMounts(tx, agent.ProjectID, agent.ID, in.SkillIDs, actor.UserID, now); err != nil {
+			return err
 		}
 		published = next
 		return nil

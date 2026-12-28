@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+
+	"github.com/Chen-kaiyuan/Litmus/internal/store"
 )
 
 type ToolPolicy string
@@ -19,6 +21,9 @@ const (
 	PolicyAllow ToolPolicy = "allow"
 	PolicyAsk   ToolPolicy = "ask"
 	PolicyDeny  ToolPolicy = "deny"
+	Allow                  = PolicyAllow
+	Ask                    = PolicyAsk
+	Deny                   = PolicyDeny
 )
 
 // AgentVersionInput 是不可变版本的发布输入，供后续 Run 与审批流程复用。
@@ -30,13 +35,44 @@ type AgentVersionInput struct {
 	MaxInputTokens         int
 	MaxOutputTokens        int
 	ApprovalTimeoutSeconds int
+	Note                   string
+	SkillIDs               []int64
+	ContextTokens          int
+	Temperature            *float64
+	RAG                    AgentRAGConfig
+	MCP                    []AgentMCPConfig
+}
+
+type AgentRAGConfig struct {
+	Enabled           bool    `json:"enabled"`
+	KnowledgeGroupIDs []int64 `json:"knowledge_group_ids"`
+	DocumentIDs       []int64 `json:"document_ids"`
+	TopK              int     `json:"top_k"`
+}
+
+type AgentMCPConfig struct {
+	Name      string `json:"name"`
+	Endpoint  string `json:"endpoint"`
+	SecretRef string `json:"secret_ref,omitempty"`
 }
 
 type AgentInput struct {
 	ProjectID   int64
+	Kind        string
 	Name        string
 	Description string
 	Version     AgentVersionInput
+}
+
+type AgentUsageEstimate struct {
+	EstimatedInputTokens  int `json:"estimated_input_tokens"`
+	EstimatedOutputTokens int `json:"estimated_output_tokens"`
+}
+
+type AgentTrialResult struct {
+	Agent   store.Agent        `json:"agent"`
+	Version store.AgentVersion `json:"version"`
+	Usage   AgentUsageEstimate `json:"usage"`
 }
 
 // AgentService 只插入新版本，不提供 AgentVersion 更新或删除路径。

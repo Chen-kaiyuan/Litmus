@@ -1,0 +1,130 @@
+import { request } from './http'
+
+export type AgentKind = 'requirement_analyst' | 'test_designer' | 'data_builder' | 'code_reviewer' | 'custom'
+export type ToolPolicy = 'allow' | 'deny' | 'ask'
+
+export interface AgentCatalogItem {
+  id: string
+  project_id?: string
+  name: string
+  kind: AgentKind
+  description?: string
+  enabled: boolean
+  current_version: number
+  created_at: string
+  updated_at: string
+}
+
+export interface AgentMCPConfig {
+  name: string
+  endpoint: string
+  transport?: string
+  vault_ref?: string
+}
+
+export interface AgentRAGConfig {
+  top_k: number
+  document_ids?: Array<string | number>
+}
+
+export interface AgentVersionInfo {
+  id: string
+  agent_id: string
+  version: number
+  system_prompt: string
+  model_id: string
+  context_tokens: number
+  max_steps: number
+  max_input_tokens: number
+  max_output_tokens: number
+  tool_policies: Record<string, ToolPolicy>
+  skill_ids: Array<string | number>
+  rag: AgentRAGConfig
+  mcp: AgentMCPConfig[]
+  created_by?: string
+  created_at?: string
+}
+
+export interface AgentDetail {
+  agent: AgentCatalogItem
+  version: AgentVersionInfo
+}
+
+export interface AgentConfigInput {
+  name: string
+  kind: AgentKind
+  description: string
+  system_prompt: string
+  model_id: string
+  context_tokens: number
+  max_steps: number
+  max_input_tokens: number
+  max_output_tokens: number
+  tool_policies: Record<string, ToolPolicy>
+  skill_ids: Array<string | number>
+  rag: AgentRAGConfig
+  mcp: AgentMCPConfig[]
+}
+
+export interface AgentDiff {
+  from_version: number
+  to_version: number
+  changed_fields: string[]
+  unified_diff: string
+}
+
+export interface AgentTrialResult {
+  agent_name: string
+  kind: AgentKind
+  estimated_input_tokens: number
+  budget: Record<string, number>
+  warnings: string[]
+  dry_run: boolean
+}
+
+export function listAgentCatalog(projectId: string, q = '', includeDisabled = true): Promise<AgentCatalogItem[]> {
+  const params = new URLSearchParams({ include_disabled: String(includeDisabled) })
+  if (q) params.set('q', q)
+  return request('GET', `/projects/${projectId}/agent-catalog?${params.toString()}`)
+}
+
+export function createAgent(projectId: string, body: AgentConfigInput): Promise<AgentDetail> {
+  return request('POST', `/projects/${projectId}/agent-catalog`, { body })
+}
+
+export function trialAgent(projectId: string, body: AgentConfigInput): Promise<AgentTrialResult> {
+  return request('POST', `/projects/${projectId}/agent-catalog/trial`, { body })
+}
+
+export function getAgentCatalog(agentId: string, version?: number): Promise<AgentDetail> {
+  const suffix = version ? `?version=${version}` : ''
+  return request('GET', `/agent-catalog/${agentId}${suffix}`)
+}
+
+export function listAgentCatalogVersions(agentId: string): Promise<AgentVersionInfo[]> {
+  return request('GET', `/agent-catalog/${agentId}/versions`)
+}
+
+export function publishAgentVersion(agentId: string, body: AgentConfigInput): Promise<AgentDetail> {
+  return request('POST', `/agent-catalog/${agentId}/versions`, { body })
+}
+
+export function rollbackAgentVersion(agentId: string, body: { version: number }): Promise<AgentDetail> {
+  return request('POST', `/agent-catalog/${agentId}/rollback`, { body })
+}
+
+export function diffAgentVersions(agentId: string, from: number, to: number): Promise<AgentDiff> {
+  return request('GET', `/agent-catalog/${agentId}/diff?from=${from}&to=${to}`)
+}
+
+export function setAgentEnabled(agentId: string, body: { enabled: boolean }): Promise<AgentCatalogItem> {
+  return request('POST', `/agent-catalog/${agentId}/enabled`, { body })
+}
+
+export function cloneAgent(agentId: string, body: { name: string }): Promise<AgentDetail> {
+  return request('POST', `/agent-catalog/${agentId}/clone`, { body })
+}
+
+export function testAgentMCP(agentId: string, body: { endpoint: string; timeout_ms?: number }): Promise<{ endpoint: string; reachable: boolean; status_code?: number }> {
+  return request('POST', `/agent-catalog/${agentId}/mcp/test`, { body })
+}

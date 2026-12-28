@@ -126,6 +126,7 @@ func assembleTestServer(t *testing.T, db *gorm.DB, mock *ai.Mock, feishuFetch se
 		JobRoles:     service.NewJobRoleService(db),
 		Knowledge:    service.NewKnowledgeService(db),
 		Skills:       service.NewSkillsService(db),
+		Agents:       service.NewAgentService(db),
 		Dashboards:   service.NewDashboardService(db),
 		Settings:     service.NewSettingsService(db, security, &config.Config{}, nil),
 		CodeAnalyses: service.NewCodeAnalysisService(db, defectAI, service.NewHolder(codeGitlab)),

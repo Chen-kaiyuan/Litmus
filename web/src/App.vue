@@ -179,6 +179,7 @@ const projectMenu = computed(() => {
   const items: Array<{ section: string; label: string; icon: Component }> = [
     { section: 'cases', label: t('nav.projectCases'), icon: Document },
     { section: 'plans', label: t('nav.projectPlans'), icon: Calendar },
+    { section: 'execution-envs', label: '执行环境', icon: Monitor },
     { section: 'defects', label: t('nav.projectDefects'), icon: Warning },
     { section: 'dashboard', label: t('nav.projectDashboard'), icon: DataBoard },
   ]
@@ -226,6 +227,7 @@ const SECTION_MAP: Record<string, string> = {
   generations: 'cases',
   agents: 'agents',
   'agent-sessions': 'agent-sessions',
+  'execution-envs': 'execution-envs',
   plans: 'plans',
   defects: 'defects',
   'defect-drafts': 'defects',

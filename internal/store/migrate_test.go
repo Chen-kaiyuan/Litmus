@@ -85,8 +85,8 @@ func TestMigrateSQLite(t *testing.T) {
 	if err := db.Raw("SELECT version FROM schema_migrations").Scan(&version).Error; err != nil {
 		t.Fatalf("读取迁移版本失败: %v", err)
 	}
-	if version != 26 {
-		t.Errorf("迁移版本 = %d, 期望 26", version)
+	if version != 27 {
+		t.Errorf("迁移版本 = %d, 期望 27", version)
 	}
 
 	var mode string
@@ -112,8 +112,8 @@ func TestAgentControlPlaneMigration(t *testing.T) {
 		if err := db.Raw("SELECT version FROM schema_migrations").Scan(&version).Error; err != nil {
 			t.Fatal(err)
 		}
-		if version != 26 {
-			t.Fatalf("迁移版本 = %d, 期望 26", version)
+		if version != 27 {
+			t.Fatalf("迁移版本 = %d, 期望 27", version)
 		}
 		for _, table := range []string{"agents", "agent_versions", "agent_sessions", "agent_runs", "agent_events", "pending_actions", "agent_session_files"} {
 			if !db.Migrator().HasTable(table) {
@@ -125,6 +125,16 @@ func TestAgentControlPlaneMigration(t *testing.T) {
 		}
 		if !hasTableColumn(t, db, "agent_sessions", "skill_snapshot_json") {
 			t.Fatal("000026 后 agent_sessions.skill_snapshot_json 列应存在")
+		}
+		for _, column := range []string{"enabled"} {
+			if !hasTableColumn(t, db, "agents", column) {
+				t.Fatalf("000027 后 agents.%s 列应存在", column)
+			}
+		}
+		for _, column := range []string{"skill_snapshot", "config_snapshot", "note"} {
+			if !hasTableColumn(t, db, "agent_versions", column) {
+				t.Fatalf("000027 后 agent_versions.%s 列应存在", column)
+			}
 		}
 		for _, column := range []string{"source", "agent_session_id", "agent_run_id", "origin_pending_action_id"} {
 			requireNullableColumn(t, db, "test_cases", column)
@@ -223,7 +233,7 @@ func TestAgentControlPlaneMigration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := m.Steps(-1); err != nil {
+		if err := m.Steps(-2); err != nil {
 			t.Fatal(err)
 		}
 		var version int
@@ -618,7 +628,20 @@ func TestMigrateBackfillsProjectCode(t *testing.T) {
 		t.Fatal("code 唯一索引未生效：重复 P01 更新成功")
 	}
 
-	// 先回滚 000026，再回滚 000025：控制面七表删除，进入既有 000024 回滚验证。
+	// 先回滚 000027，再回滚 000026、000025：进入既有 000024 回滚验证。
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("回滚 000027 失败: %v", err)
+	}
+	for _, column := range []string{"enabled"} {
+		if hasTableColumn(t, db, "agents", column) {
+			t.Fatalf("回滚 000027 后 agents.%s 列应删除", column)
+		}
+	}
+	for _, column := range []string{"skill_snapshot", "config_snapshot", "note"} {
+		if hasTableColumn(t, db, "agent_versions", column) {
+			t.Fatalf("回滚 000027 后 agent_versions.%s 列应删除", column)
+		}
+	}
 	if err := m.Steps(-1); err != nil {
 		t.Fatalf("回滚 000026 失败: %v", err)
 	}

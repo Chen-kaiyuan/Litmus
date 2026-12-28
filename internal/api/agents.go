@@ -36,9 +36,9 @@ func agentToolPolicyPtr(policy AgentToolPolicy) *AgentToolPolicy {
 
 func agentVersionInfoOf(version *store.AgentVersion) AgentVersionInfo {
 	policies := AgentToolPolicies{
-		ReadPrd: agentToolPolicyPtr(Allow), FigmaContext: agentToolPolicyPtr(Allow), SearchKnowledge: agentToolPolicyPtr(Allow),
-		ListModules: agentToolPolicyPtr(Allow), ListCases: agentToolPolicyPtr(Allow), GetCase: agentToolPolicyPtr(Allow),
-		ProposePlan: agentToolPolicyPtr(Ask), CreateCase: agentToolPolicyPtr(Ask),
+		ReadPrd: agentToolPolicyPtr(AgentToolPolicyAllow), FigmaContext: agentToolPolicyPtr(AgentToolPolicyAllow), SearchKnowledge: agentToolPolicyPtr(AgentToolPolicyAllow),
+		ListModules: agentToolPolicyPtr(AgentToolPolicyAllow), ListCases: agentToolPolicyPtr(AgentToolPolicyAllow), GetCase: agentToolPolicyPtr(AgentToolPolicyAllow),
+		ProposePlan: agentToolPolicyPtr(AgentToolPolicyAsk), CreateCase: agentToolPolicyPtr(AgentToolPolicyAsk),
 	}
 	_ = json.Unmarshal([]byte(version.ToolPolicies), &policies)
 	return AgentVersionInfo{Id: store.ID(version.ID), AgentId: store.ID(version.AgentID), Version: version.Version,
