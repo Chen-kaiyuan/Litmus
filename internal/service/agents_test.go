@@ -502,7 +502,7 @@ func TestAgentModelSnapshotLockSQLByDialect(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			capture := &agentSQLCapture{}
 			db := tc.open(t, capture)
-			_, err := buildAgentVersion(db, 1, 1, 1, validAgentVersionInput(1), time.Now())
+			_, err := buildAgentVersion(db, 1, 1, 1, 1, validAgentVersionInput(1), time.Now())
 			if err != nil && !errors.Is(err, ErrInvalidArgument) {
 				t.Fatalf("DryRun 构造快照查询失败: %v", err)
 			}

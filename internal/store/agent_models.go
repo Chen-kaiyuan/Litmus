@@ -8,15 +8,16 @@ import (
 
 // Agent 项目内的 Agent 定义，当前版本号由 latest_version 记录。
 type Agent struct {
-	ID            int64 `gorm:"primaryKey"`
-	ProjectID     int64
-	Kind          string `gorm:"default:case_designer"`
-	Name          string
-	Description   string
-	LatestVersion int
-	CreatedBy     int64
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
+	ID            int64     `gorm:"primaryKey" json:"id"`
+	ProjectID     int64     `json:"project_id"`
+	Kind          string    `gorm:"default:case_designer" json:"kind"`
+	Name          string    `json:"name"`
+	Description   string    `json:"description"`
+	LatestVersion int       `json:"latest_version"`
+	Enabled       bool      `gorm:"default:true" json:"enabled"`
+	CreatedBy     int64     `json:"created_by"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
 }
 
 // BeforeCreate 应用层生成主键（同 User）。
@@ -29,19 +30,23 @@ func (a *Agent) BeforeCreate(tx *gorm.DB) error {
 
 // AgentVersion Agent 的不可变版本配置与模型、工具策略快照。
 type AgentVersion struct {
-	ID                     int64 `gorm:"primaryKey"`
-	AgentID                int64
-	Version                int
-	SystemPrompt           string
-	ModelID                int64
-	ModelSnapshot          string
-	ToolPolicies           string
-	MaxSteps               int
-	MaxInputTokens         int
-	MaxOutputTokens        int
-	ApprovalTimeoutSeconds int `gorm:"default:900"`
-	CreatedBy              int64
-	CreatedAt              time.Time
+	ID                     int64     `gorm:"primaryKey" json:"id"`
+	AgentID                int64     `json:"agent_id"`
+	Version                int       `json:"version"`
+	SystemPrompt           string    `json:"system_prompt"`
+	ModelID                int64     `json:"model_id"`
+	ModelSnapshot          string    `json:"model_snapshot"`
+	ToolPolicies           string    `json:"tool_policies"`
+	MaxSteps               int       `json:"max_steps"`
+	MaxInputTokens         int       `json:"max_input_tokens"`
+	MaxOutputTokens        int       `json:"max_output_tokens"`
+	ApprovalTimeoutSeconds int       `gorm:"default:900" json:"approval_timeout_seconds"`
+	Note                   string    `json:"note"`
+	ConfigSnapshot         string    `json:"config_snapshot"`
+	SkillSnapshot          string    `json:"skill_snapshot"`
+	SkillIDs               []int64   `gorm:"-" json:"skill_ids"`
+	CreatedBy              int64     `json:"created_by"`
+	CreatedAt              time.Time `json:"created_at"`
 }
 
 // BeforeCreate 应用层生成主键（同 User）。
@@ -59,6 +64,7 @@ type AgentSession struct {
 	AgentID             int64
 	AgentVersionID      int64
 	EnvID               *int64
+	TestEnvID           *int64
 	EnvironmentSnapshot string
 	EnvironmentSHA256   string `gorm:"column:environment_sha256"`
 	InputJSON           string `gorm:"column:input_json"`
@@ -188,3 +194,23 @@ func (f *AgentSessionFile) BeforeCreate(tx *gorm.DB) error {
 	}
 	return nil
 }
+
+// TestEnv 是执行环境；与全局变量容器 Env（envs）是不同资源。
+type TestEnv struct {
+	ID           int64     `gorm:"primaryKey" json:"id"`
+	ProjectID    int64     `gorm:"index" json:"project_id"`
+	Name         string    `json:"name"`
+	EnvType      string    `json:"type"`
+	Host         string    `json:"host"`
+	Port         int       `json:"port"`
+	Username     string    `json:"username"`
+	Status       string    `json:"status"`
+	ExecutorType string    `json:"executor_type"`
+	VaultRef     string    `json:"vault_ref"`
+	OnlineStatus string    `json:"online_status"`
+	Archived     bool      `json:"archived"`
+	CreatedBy    int64     `json:"created_by"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+func (TestEnv) TableName() string { return "test_envs" }

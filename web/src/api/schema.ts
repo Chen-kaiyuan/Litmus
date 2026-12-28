@@ -2057,6 +2057,230 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{projectId}/agent-catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Agent V2.1 列表与运行概览 */
+        get: operations["ListAgentV21"];
+        put?: never;
+        /** 新建 Agent 并生成不可变 v1 */
+        post: operations["CreateAgentV21"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{projectId}/agent-catalog/trial": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Agent 草稿试运行估算（不写库） */
+        post: operations["TrialAgentV21"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agent-catalog/{agentId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Agent V2.1 详情 */
+        get: operations["GetAgentV21"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agent-catalog/{agentId}/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Agent 不可变版本列表 */
+        get: operations["ListAgentV21Versions"];
+        put?: never;
+        /** 保存配置为新版本 */
+        post: operations["PublishAgentV21Version"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agent-catalog/{agentId}/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 回滚为新的不可变版本 */
+        post: operations["RollbackAgentV21Version"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agent-catalog/{agentId}/enabled": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 启停 Agent（仅影响新会话） */
+        post: operations["SetAgentV21Enabled"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agent-catalog/{agentId}/clone": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 复制 Agent 与当前配置 */
+        post: operations["CloneAgentV21"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agent-catalog/{agentId}/diff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Agent 完整规范化版本快照逐行 diff */
+        get: operations["DiffAgentV21Versions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agent-catalog/{agentId}/mcp/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 测试外部 MCP HTTP 连接 */
+        post: operations["TestAgentV21MCP"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{projectId}/test-envs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 测试执行环境列表 */
+        get: operations["ListTestEnvs"];
+        put?: never;
+        /** 新建测试执行环境 */
+        post: operations["CreateTestEnv"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/test-envs/{envId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** 编辑测试执行环境 */
+        put: operations["UpdateTestEnv"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/test-envs/{envId}/archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 归档或恢复测试执行环境 */
+        post: operations["SetTestEnvArchived"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/test-envs/{envId}/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 测试环境使用中 Agent 与计划 */
+        get: operations["GetTestEnvUsage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{projectId}/skills": {
         parameters: {
             query?: never;
@@ -2388,6 +2612,76 @@ export interface components {
              * @example ok
              */
             status: string;
+        };
+        AgentV21DiffResponse: {
+            agent_id: components["schemas"]["Id"];
+            from_version: number;
+            to_version: number;
+            changed_fields: string[];
+            /** @description 完整规范化配置快照的 unified diff；无变化时为空串 */
+            unified_diff: string;
+        };
+        AgentV21TrialUsage: {
+            /** Format: int64 */
+            estimated_input_tokens: number;
+            /** Format: int64 */
+            estimated_output_tokens: number;
+        };
+        AgentV21TrialResponse: {
+            agent: {
+                [key: string]: unknown;
+            };
+            version: {
+                [key: string]: unknown;
+            };
+            usage: components["schemas"]["AgentV21TrialUsage"];
+            dry_run: boolean;
+            /** @enum {string} */
+            budget: "sufficient" | "insufficient";
+            warnings: string[];
+            /** Format: int64 */
+            estimated_input_tokens: number;
+            /** Format: int64 */
+            estimated_output_tokens: number;
+        };
+        AgentV21RAG: {
+            document_ids?: number[];
+            top_k?: number;
+            max_tokens?: number;
+        };
+        AgentV21MCP: {
+            name: string;
+            endpoint: string;
+            secret_ref?: string;
+        };
+        AgentV21VersionRequest: {
+            system_prompt: string;
+            /** Format: int64 */
+            model_id: number;
+            temperature?: number;
+            context_tokens?: number;
+            tool_policies: {
+                [key: string]: "allow" | "ask" | "deny";
+            };
+            max_steps?: number;
+            max_input_tokens?: number;
+            max_output_tokens?: number;
+            approval_timeout_seconds?: number;
+            note?: string;
+            skill_ids?: number[];
+            rag?: components["schemas"]["AgentV21RAG"];
+            mcp?: components["schemas"]["AgentV21MCP"][];
+        };
+        TestEnvRequest: {
+            name: string;
+            type?: string;
+            host: string;
+            port?: number;
+            username?: string;
+            /** @enum {string} */
+            status?: "ready" | "offline" | "error" | "maintenance";
+            executor_type?: string;
+            vault_ref?: string;
         };
         Error: {
             /**
@@ -5030,6 +5324,8 @@ export interface components {
         };
     };
     parameters: {
+        PathProjectId: number;
+        AgentId: number;
         /** @description 资源 ID（十进制字符串） */
         IdPathParam: string;
     };
@@ -12022,6 +12318,500 @@ export interface operations {
                 };
                 content: {
                     "application/octet-stream": string;
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    ListAgentV21: {
+        parameters: {
+            query?: {
+                kind?: string;
+            };
+            header?: never;
+            path: {
+                projectId: components["parameters"]["PathProjectId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Agent 概览列表 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    CreateAgentV21: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: components["parameters"]["PathProjectId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    name: string;
+                    /** @enum {string} */
+                    kind?: "case_designer" | "code_reviewer" | "runner" | "triage" | "reconciliation_watcher" | "custom";
+                    description?: string;
+                    system_prompt: string;
+                    /** Format: int64 */
+                    model_id: number;
+                    temperature?: number;
+                    context_tokens?: number;
+                    tool_policies: {
+                        [key: string]: "allow" | "ask" | "deny";
+                    };
+                    max_steps?: number;
+                    max_input_tokens?: number;
+                    max_output_tokens?: number;
+                    approval_timeout_seconds?: number;
+                    note?: string;
+                    skill_ids?: number[];
+                    rag?: components["schemas"]["AgentV21RAG"];
+                    mcp?: components["schemas"]["AgentV21MCP"][];
+                };
+            };
+        };
+        responses: {
+            /** @description 创建成功 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    TrialAgentV21: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: components["parameters"]["PathProjectId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    name: string;
+                    kind?: string;
+                    description?: string;
+                    system_prompt: string;
+                    /** Format: int64 */
+                    model_id: number;
+                    temperature?: number;
+                    context_tokens?: number;
+                    tool_policies: {
+                        [key: string]: string;
+                    };
+                    max_steps?: number;
+                    max_input_tokens?: number;
+                    max_output_tokens?: number;
+                    approval_timeout_seconds?: number;
+                    note?: string;
+                    skill_ids?: number[];
+                    rag?: components["schemas"]["AgentV21RAG"];
+                    mcp?: components["schemas"]["AgentV21MCP"][];
+                };
+            };
+        };
+        responses: {
+            /** @description 草稿与用量估算 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentV21TrialResponse"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    GetAgentV21: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                agentId: components["parameters"]["AgentId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Agent 详情 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    ListAgentV21Versions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                agentId: components["parameters"]["AgentId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 版本列表 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    PublishAgentV21Version: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                agentId: components["parameters"]["AgentId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentV21VersionRequest"];
+            };
+        };
+        responses: {
+            /** @description 新版本 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    RollbackAgentV21Version: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                agentId: components["parameters"]["AgentId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    version: number;
+                    note?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description 回滚生成的新版本 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    SetAgentV21Enabled: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                agentId: components["parameters"]["AgentId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    enabled: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description 启停成功 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    CloneAgentV21: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                agentId: components["parameters"]["AgentId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    name: string;
+                };
+            };
+        };
+        responses: {
+            /** @description 复制成功 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    DiffAgentV21Versions: {
+        parameters: {
+            query: {
+                from: number;
+                to: number;
+            };
+            header?: never;
+            path: {
+                agentId: components["parameters"]["AgentId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 完整配置逐行 diff */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentV21DiffResponse"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    TestAgentV21MCP: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                agentId: components["parameters"]["AgentId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    endpoint: string;
+                    secret_ref?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description 连接测试结果 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    ListTestEnvs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: components["parameters"]["PathProjectId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 环境列表 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    CreateTestEnv: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: components["parameters"]["PathProjectId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TestEnvRequest"];
+            };
+        };
+        responses: {
+            /** @description 创建成功 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    UpdateTestEnv: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                envId: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TestEnvRequest"];
+            };
+        };
+        responses: {
+            /** @description 更新成功 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    SetTestEnvArchived: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                envId: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    archived: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description 归档状态更新成功 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    GetTestEnvUsage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                envId: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 使用摘要 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
                 };
             };
             default: components["responses"]["AgentAPIError"];

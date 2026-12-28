@@ -439,6 +439,7 @@ func (AICaseDraft) TableName() string { return "ai_case_drafts" }
 type TestPlan struct {
 	ID          int64 `gorm:"primaryKey"`
 	ProjectID   int64 `gorm:"index"`
+	TestEnvID   *int64
 	Name        string
 	Description string
 	Status      string

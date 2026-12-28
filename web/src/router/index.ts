@@ -18,7 +18,13 @@ const router = createRouter({
     {
       path: '/projects/:projectId/agents',
       name: 'project-agents',
-      component: () => import('@/views/case-designer/AgentListView.vue'),
+      component: () => import('@/views/AgentsView.vue'),
+      meta: { requiresAuth: true },
+    },
+    {
+      path: '/projects/:projectId/execution-envs',
+      name: 'project-execution-envs',
+      component: () => import('@/views/ExecutionEnvsView.vue'),
       meta: { requiresAuth: true },
     },
     {

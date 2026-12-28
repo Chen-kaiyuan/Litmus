@@ -177,15 +177,16 @@ func TestAgentPostgresReleaseGate(t *testing.T) {
 	})
 
 	if err := store.Migrate(db); err != nil {
-		t.Fatalf("initial production migration to 26: %v", err)
+		t.Fatalf("initial production migration to 27: %v", err)
 	}
+	runPostgres27Down(t, db)
 	runPostgres26Down(t, db)
 	runPostgres25Down(t, db)
 	legacy := seedPostgresLegacyFixture(t, db)
 	if err := store.Migrate(db); err != nil {
-		t.Fatalf("execute production migration path through 000026: %v", err)
+		t.Fatalf("execute production migration path through 000027: %v", err)
 	}
-	assertPostgresVersion(t, db, 26)
+	assertPostgresVersion(t, db, 27)
 	assertPostgresLegacyRow(t, db, legacy)
 	var enabled int64
 	if err := db.Raw("SELECT count(*) FROM projects WHERE case_designer_enabled = TRUE").Scan(&enabled).Error; err != nil {
@@ -237,6 +238,51 @@ func TestAgentPostgresReleaseGate(t *testing.T) {
 			if strings.Contains(strings.ToLower(stored.PrincipalJSON), forbidden) || strings.Contains(strings.ToLower(stored.ModelRuntimeSnapshot), forbidden) {
 				t.Errorf("control-plane snapshot contains forbidden field %q", forbidden)
 			}
+		}
+	})
+
+	t.Run("v21 immutable config and execution environment gates", func(t *testing.T) {
+		fixture := newPostgresFixture(t, db, service.SourceWeb)
+		agents := service.NewAgentService(db)
+		createdAgent, err := agents.CreateAgent(fixture.requester, service.AgentInput{
+			ProjectID: fixture.project.ID, Kind: "case_designer", Name: "pg-v21-agent", Description: "immutable config gate",
+			Version: service.AgentVersionInput{
+				SystemPrompt: "PG immutable prompt", ModelID: fixture.version.ModelID,
+				ToolPolicies: map[string]service.ToolPolicy{"get_case": service.PolicyAllow},
+				MaxSteps:     12, MaxInputTokens: 12000, MaxOutputTokens: 2000, ContextTokens: 32000,
+				SkillIDs: []int64{}, RAG: service.AgentRAGConfig{DocumentIDs: []int64{}, TopK: 4}, MCP: []service.AgentMCPConfig{},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		version, err := agents.GetAgentVersion(fixture.requester, createdAgent.ID, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(version.ConfigSnapshot, "system_prompt") || version.SkillSnapshot == "" {
+			t.Fatalf("missing aggregate snapshot: %+v", version)
+		}
+		env, err := agents.CreateEnv(fixture.requester, service.ExecutionEnvInput{ProjectID: fixture.project.ID, Name: "pg-ssh", EnvType: "ssh", Host: "localhost", ExecutorType: "ssh", VaultRef: "vault/litmus/pg"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sessions := service.NewAgentSessionService(db)
+		created, err := sessions.Create(fixture.requester, service.CreateAgentSessionInput{AgentID: createdAgent.ID, TestEnvID: &env.ID, ClientRequestID: "pg-v21-env-session", PRDSource: "none"})
+		if err != nil || created.TestEnvID == nil {
+			t.Fatalf("create env session: %+v %v", created, err)
+		}
+		if _, err := agents.SetEnvArchived(fixture.requester, env.ID, true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sessions.Create(fixture.requester, service.CreateAgentSessionInput{AgentID: createdAgent.ID, TestEnvID: &env.ID, ClientRequestID: "pg-v21-archived", PRDSource: "none"}); !errors.Is(err, service.ErrConflict) {
+			t.Fatalf("archived env accepted: %v", err)
+		}
+		if err := agents.SetAgentEnabled(fixture.requester, createdAgent.ID, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sessions.Create(fixture.requester, service.CreateAgentSessionInput{AgentID: createdAgent.ID, ClientRequestID: "pg-v21-disabled", PRDSource: "none"}); !errors.Is(err, service.ErrConflict) {
+			t.Fatalf("disabled agent accepted: %v", err)
 		}
 	})
 
@@ -567,6 +613,10 @@ func TestAgentPostgresReleaseGate(t *testing.T) {
 		}
 	}
 	beforeDown := snapshotPostgresV1Counts(t, db)
+	if err := db.Exec("DELETE FROM test_envs").Error; err != nil {
+		t.Fatal(err)
+	}
+	runPostgres27Down(t, db)
 	runPostgres26Down(t, db)
 	runPostgres25Down(t, db)
 	assertPostgresVersion(t, db, 24)
@@ -584,11 +634,38 @@ func TestAgentPostgresReleaseGate(t *testing.T) {
 	}
 	assertPostgresCountsEqual(t, beforeDown, snapshotPostgresV1Counts(t, db))
 	if err := store.Migrate(db); err != nil {
-		t.Fatalf("reapply 000026 after down rehearsal: %v", err)
+		t.Fatalf("reapply 000027 after down rehearsal: %v", err)
 	}
-	assertPostgresVersion(t, db, 26)
+	assertPostgresVersion(t, db, 27)
 	assertPostgresCountsEqual(t, beforeDown, snapshotPostgresV1Counts(t, db))
 	assertPostgresLegacyRow(t, db, legacy)
+}
+
+func runPostgres27Down(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	var rows int64
+	if err := db.Raw("SELECT count(*) FROM test_envs").Scan(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	if rows != 0 {
+		t.Fatalf("refusing destructive 000027 down with %d test environments", rows)
+	}
+	statement, err := migrations.FS.ReadFile("000027_agent_v21.down.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec(string(statement)).Error; err != nil {
+			return err
+		}
+		if err := tx.Exec("DELETE FROM schema_migrations").Error; err != nil {
+			return err
+		}
+		return tx.Exec("INSERT INTO schema_migrations (version, dirty) VALUES (26, FALSE)").Error
+	}); err != nil {
+		t.Fatalf("transactional 000027 down: %v", err)
+	}
+	assertPostgresVersion(t, db, 26)
 }
 
 func runPostgres26Down(t *testing.T, db *gorm.DB) {
@@ -976,7 +1053,8 @@ func snapshotPostgresV1Counts(t *testing.T, db *gorm.DB) map[string]int64 {
 	if err := db.Raw(`SELECT relations.relname FROM pg_catalog.pg_class AS relations
 		JOIN pg_catalog.pg_namespace AS namespaces ON namespaces.oid = relations.relnamespace
 		WHERE namespaces.nspname = current_schema() AND relations.relkind IN ('r', 'p')
-		AND relations.relname <> 'schema_migrations' AND relations.relname NOT IN ? AND relations.relname NOT IN ?
+		AND relations.relname <> 'schema_migrations' AND relations.relname <> 'test_envs'
+		AND relations.relname NOT IN ? AND relations.relname NOT IN ?
 		ORDER BY relations.relname`, postgresControlTables, postgresSkillTables).Scan(&tables).Error; err != nil {
 		t.Fatal(err)
 	}
