@@ -1,0 +1,36 @@
+# Litmus 生产配置模板
+# 部署为 /opt/litmus/config.yaml（权限 600，属主 litmus）。
+# 真实密钥一律不入库、不进 git：AI 模型 / 飞书 / GitLab / Figma 凭据启动后
+# 由全局管理员在「系统设置 → 系统集成 / AI 模型」配置（AES-256-GCM 加密落库、热重建）。
+
+server:
+  # 仅监听本机回环，由 Caddy 反代对外；切勿改成 :8080 直接暴露到公网
+  addr: "127.0.0.1:8080"
+
+database:
+  type: sqlite
+  sqlite_path: /var/lib/litmus/litmus.db
+  # 将来切换 PostgreSQL 时改 type: postgres 并填 postgres_dsn，重启自动迁移
+  # postgres_dsn: "host=127.0.0.1 user=litmus password=CHANGE_ME dbname=litmus port=5432"
+
+ai:
+  # 首启用 mock 冒烟（无 key 即可验证流程）；
+  # 正式模型在「系统设置 → AI 模型」登记后，以此处无关，运行期以模型 registry 为准
+  type: mock
+  mock_responses:
+    - '{"items": []}'
+
+security:
+  # 必填！AES-256-GCM 密钥（32 字节 base64），生成：openssl rand -base64 32
+  # 未配置则保存 AI Key / Figma Token / 集成凭据时会报错。
+  # ⚠️ 一旦丢失，库中所有已加密敏感值无法解密，需重新录入。请离线安全备份此值。
+  encryption_key: "CHANGE_ME_openssl_rand_base64_32"
+
+# 飞书 / GitLab / Figma 凭据不在此配置，统一走后台「系统集成」。
+# 仅以下静态项如需才在此配置（改动需重启）：
+# gitlab:
+#   webhook_secret: "CHANGE_ME"   # 入向 webhook 校验，只能在此配置（留空 = 入向一律 401）
+#   ssh_base_url: "ssh://git@gitlab.example.com:22222"  # 代码分析专用 SSH 通道（HTTPS 不通时）
+#   ssh_key_path: "~/.ssh/id_ed25519"
+# feishu:
+#   redirect_uri: "https://litmus.example.com/api/v1/auth/lark/callback"  # Lark OAuth 登录回调

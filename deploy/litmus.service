@@ -1,0 +1,34 @@
+[Unit]
+Description=Litmus AI Test Platform
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 专用低权限用户运行（不要用 root）
+User=litmus
+Group=litmus
+# 工作目录：SQLite 数据库与上传附件的默认相对根
+WorkingDirectory=/var/lib/litmus
+ExecStart=/opt/litmus/litmus --config /opt/litmus/config.yaml
+
+# 首启创建初始管理员（仅 users 表为空时生效）。
+# 不预设密码：Litmus 会自动生成随机密码并在首启日志打印一次，
+# 部署后用 journalctl -u litmus 查看，登录后请立即在个人设置改密。
+Environment=LITMUS_ADMIN_USERNAME=admin
+# 如需自己预设密码，取消下一行注释并填强密码：
+# Environment=LITMUS_ADMIN_PASSWORD=CHANGE_ME_STRONG_PASSWORD
+
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+
+# 基础加固
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/var/lib/litmus
+
+[Install]
+WantedBy=multi-user.target

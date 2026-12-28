@@ -1,0 +1,25 @@
+# Caddy 反向代理：自动申请并续期 Let's Encrypt 证书，无需 certbot/定时任务
+# server-init.sh 会把 __DOMAIN__ 替换为真实域名（如 kaitechen.com）。
+# 同时监听主域与 litmus 子域，两者都反代到 Litmus。
+__DOMAIN__, litmus.__DOMAIN__ {
+	encode gzip
+
+	# 上传附件 / PRD 文件 / Figma 截图可能较大，按需放宽
+	request_body {
+		max_size 64MB
+	}
+
+	reverse_proxy 127.0.0.1:8080
+
+	# 安全响应头
+	header {
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy strict-origin-when-cross-origin
+		-Server
+	}
+
+	log {
+		output file /var/log/caddy/litmus-access.log
+	}
+}
