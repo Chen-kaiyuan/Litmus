@@ -35,6 +35,7 @@ var postgresEvaluationTables = []string{
 }
 
 var postgresIterationTables = []string{"iteration_results", "iteration_rounds", "iteration_tasks"}
+var postgresVaultWorkerTables = []string{"security_audit_logs", "vault_secret_grants", "vault_secrets", "workers"}
 
 func TestPostgresRejectsNonUTCProcessTimezone(t *testing.T) {
 	previousLocal := time.Local
@@ -183,8 +184,9 @@ func TestAgentPostgresReleaseGate(t *testing.T) {
 	})
 
 	if err := store.Migrate(db); err != nil {
-		t.Fatalf("initial production migration to 29: %v", err)
+		t.Fatalf("initial production migration to 30: %v", err)
 	}
+	runPostgres30Down(t, db)
 	runPostgres29Down(t, db)
 	runPostgres28Down(t, db)
 	runPostgres27Down(t, db)
@@ -192,9 +194,9 @@ func TestAgentPostgresReleaseGate(t *testing.T) {
 	runPostgres25Down(t, db)
 	legacy := seedPostgresLegacyFixture(t, db)
 	if err := store.Migrate(db); err != nil {
-		t.Fatalf("execute production migration path through 000029: %v", err)
+		t.Fatalf("execute production migration path through 000030: %v", err)
 	}
-	assertPostgresVersion(t, db, 29)
+	assertPostgresVersion(t, db, 30)
 	assertPostgresLegacyRow(t, db, legacy)
 	var enabled int64
 	if err := db.Raw("SELECT count(*) FROM projects WHERE case_designer_enabled = TRUE").Scan(&enabled).Error; err != nil {
@@ -634,6 +636,12 @@ func TestAgentPostgresReleaseGate(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	for _, table := range []string{"security_audit_logs", "vault_secret_grants", "vault_secrets", "workers"} {
+		if err := db.Exec("DELETE FROM " + quotePostgresIdentifier(table)).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	runPostgres30Down(t, db)
 	runPostgres29Down(t, db)
 	runPostgres28Down(t, db)
 	runPostgres27Down(t, db)
@@ -654,11 +662,40 @@ func TestAgentPostgresReleaseGate(t *testing.T) {
 	}
 	assertPostgresCountsEqual(t, beforeDown, snapshotPostgresV1Counts(t, db))
 	if err := store.Migrate(db); err != nil {
-		t.Fatalf("reapply 000029 after down rehearsal: %v", err)
+		t.Fatalf("reapply 000030 after down rehearsal: %v", err)
 	}
-	assertPostgresVersion(t, db, 29)
+	assertPostgresVersion(t, db, 30)
 	assertPostgresCountsEqual(t, beforeDown, snapshotPostgresV1Counts(t, db))
 	assertPostgresLegacyRow(t, db, legacy)
+}
+
+func runPostgres30Down(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	for _, table := range []string{"vault_secret_grants", "vault_secrets", "workers", "security_audit_logs"} {
+		var count int64
+		if err := db.Raw("SELECT count(*) FROM " + quotePostgresIdentifier(table)).Scan(&count).Error; err != nil {
+			t.Fatal(err)
+		}
+		if count != 0 {
+			t.Fatalf("refusing destructive 000030 down with %d rows in %s", count, table)
+		}
+	}
+	statement, err := migrations.FS.ReadFile("000030_vault_worker.down.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec(string(statement)).Error; err != nil {
+			return err
+		}
+		if err := tx.Exec("DELETE FROM schema_migrations").Error; err != nil {
+			return err
+		}
+		return tx.Exec("INSERT INTO schema_migrations (version, dirty) VALUES (29, FALSE)").Error
+	}); err != nil {
+		t.Fatalf("transactional 000030 down: %v", err)
+	}
+	assertPostgresVersion(t, db, 29)
 }
 
 func runPostgres29Down(t *testing.T, db *gorm.DB) {
@@ -1132,8 +1169,8 @@ func snapshotPostgresV1Counts(t *testing.T, db *gorm.DB) map[string]int64 {
 		JOIN pg_catalog.pg_namespace AS namespaces ON namespaces.oid = relations.relnamespace
 		WHERE namespaces.nspname = current_schema() AND relations.relkind IN ('r', 'p')
 		AND relations.relname <> 'schema_migrations' AND relations.relname <> 'test_envs'
-		AND relations.relname NOT IN ? AND relations.relname NOT IN ? AND relations.relname NOT IN ? AND relations.relname NOT IN ?
-		ORDER BY relations.relname`, postgresControlTables, postgresSkillTables, postgresEvaluationTables, postgresIterationTables).Scan(&tables).Error; err != nil {
+		AND relations.relname NOT IN ? AND relations.relname NOT IN ? AND relations.relname NOT IN ? AND relations.relname NOT IN ? AND relations.relname NOT IN ?
+		ORDER BY relations.relname`, postgresControlTables, postgresSkillTables, postgresEvaluationTables, postgresIterationTables, postgresVaultWorkerTables).Scan(&tables).Error; err != nil {
 		t.Fatal(err)
 	}
 	counts := make(map[string]int64, len(tables))

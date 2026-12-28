@@ -2840,10 +2840,316 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{projectId}/vault/secrets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 项目 Vault 列表 */
+        get: operations["ListVaultSecrets"];
+        put?: never;
+        /** 创建 Vault 凭据 */
+        post: operations["CreateVaultSecret"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/vault/secrets/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Vault 凭据详情 */
+        get: operations["GetVaultSecret"];
+        put?: never;
+        post?: never;
+        /** 删除 Vault 凭据 */
+        delete: operations["DeleteVaultSecret"];
+        options?: never;
+        head?: never;
+        /** 更新 Vault 元数据 */
+        patch: operations["UpdateVaultSecret"];
+        trace?: never;
+    };
+    "/api/v1/vault/secrets/{id}/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 轮换 Vault 明文 */
+        post: operations["RotateVaultSecret"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/vault/secrets/{id}/inject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 测试 Vault 白名单请求注入 */
+        post: operations["InjectVaultSecret"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/vault/secrets/{id}/grant": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** 设置 Vault 共享授权 */
+        put: operations["SetVaultGrant"];
+        post?: never;
+        /** 撤销 Vault 共享授权 */
+        delete: operations["DeleteVaultGrant"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{projectId}/workers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Worker 列表 */
+        get: operations["ListWorkers"];
+        put?: never;
+        /** 创建 Worker 注册凭据 */
+        post: operations["CreateWorker"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/worker/registration": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Worker 注册 */
+        post: operations["RegisterWorker"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/worker/heartbeat": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Worker 心跳 */
+        post: operations["HeartbeatWorker"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workers/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Worker 详情 */
+        get: operations["GetWorker"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** 启停 Worker */
+        patch: operations["SetWorkerEnabled"];
+        trace?: never;
+    };
+    "/api/v1/workers/{id}/upgrade": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 启动 Worker 滚动升级 */
+        post: operations["StartWorkerUpgrade"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workers/{id}/rotate-token": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 轮换 Worker 注册 Token，旧 Token 立即失效 */
+        post: operations["RotateWorkerToken"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{projectId}/security-audits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 项目安全审计 */
+        get: operations["ListSecurityAudits"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        VaultSecretView: {
+            id?: string;
+            project_id?: string;
+            name?: string;
+            /** @enum {string} */
+            type?: "bearer" | "api_key" | "header" | "basic";
+            /** @enum {string} */
+            scope?: "private" | "shared";
+            description?: string;
+            target_url_patterns?: string[];
+            masked_value?: string;
+            header_name?: string;
+            version?: number;
+            status?: string;
+            created_by?: string;
+            last_rotated_at?: string | null;
+            rotation_interval_days?: number;
+            next_rotation_at?: string | null;
+            rotation_due?: boolean;
+            created_at?: string;
+            updated_at?: string;
+        };
+        VaultInjectionView: {
+            secret_id?: string;
+            version?: number;
+            allowed?: boolean;
+            header_name?: string;
+        };
+        CreateVaultSecretInput: {
+            name: string;
+            /**
+             * @default bearer
+             * @enum {string}
+             */
+            type: "bearer" | "api_key" | "header" | "basic";
+            /**
+             * @default private
+             * @enum {string}
+             */
+            scope: "private" | "shared";
+            description?: string;
+            target_url_patterns: string[];
+            value: string;
+            header_name?: string;
+            /** @default 90 */
+            rotation_interval_days: number;
+        };
+        CreateWorkerInput: {
+            name: string;
+            labels?: string[];
+            agent_ids?: string[];
+        };
+        WorkerView: {
+            id?: string;
+            project_id?: string;
+            name?: string;
+            /** @description 仅创建时返回一次 */
+            registration_token?: string;
+            enabled?: boolean;
+            status?: string;
+            hostname?: string;
+            version?: string;
+            environment_info?: {
+                [key: string]: string;
+            };
+            capabilities?: string[];
+            running_tasks?: number;
+            waiting_tasks?: number;
+            labels?: string[];
+            agent_ids?: string[];
+            upgrade_status?: string;
+            upgrade_target_version?: string;
+            callback_url?: string;
+            last_heartbeat_at?: string | null;
+            created_at?: string;
+            updated_at?: string;
+        };
+        WorkerRegistrationInput: {
+            token: string;
+            hostname?: string;
+            version?: string;
+            environment_info?: {
+                [key: string]: string;
+            };
+            capabilities?: string[];
+            /** Format: uri */
+            callback_url?: string;
+        };
+        WorkerHeartbeatInput: {
+            token: string;
+            running_tasks?: number;
+            waiting_tasks?: number;
+            /** @enum {string} */
+            status?: "online" | "idle" | "executing";
+            version?: string;
+        };
         IterationTask: {
             id: string;
             project_id: string;
@@ -14381,6 +14687,509 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AgentVersionInfo"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    ListVaultSecrets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: components["parameters"]["PathProjectId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 仅返回脱敏凭据 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VaultSecretView"][];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    CreateVaultSecret: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: components["parameters"]["PathProjectId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateVaultSecretInput"];
+            };
+        };
+        responses: {
+            /** @description 创建成功 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VaultSecretView"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    GetVaultSecret: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 脱敏详情 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VaultSecretView"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    DeleteVaultSecret: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 删除成功 */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    UpdateVaultSecret: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    name?: string;
+                    description?: string;
+                    target_url_patterns?: string[];
+                    rotation_interval_days?: number;
+                };
+            };
+        };
+        responses: {
+            /** @description 更新成功 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VaultSecretView"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    RotateVaultSecret: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    value: string;
+                };
+            };
+        };
+        responses: {
+            /** @description 轮换成功 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VaultSecretView"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    InjectVaultSecret: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Format: uri */
+                    target_url: string;
+                    /** @default GET */
+                    method?: string;
+                    headers?: {
+                        [key: string]: string;
+                    };
+                    body?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description 仅返回允许状态、请求头名称与版本，不返回明文或完整请求头 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VaultInjectionView"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    SetVaultGrant: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    user_id: string;
+                };
+            };
+        };
+        responses: {
+            /** @description 授权成功 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VaultSecretView"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    DeleteVaultGrant: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    user_id: string;
+                };
+            };
+        };
+        responses: {
+            /** @description 撤销成功 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VaultSecretView"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    ListWorkers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: components["parameters"]["PathProjectId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Worker 列表 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerView"][];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    CreateWorker: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: components["parameters"]["PathProjectId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateWorkerInput"];
+            };
+        };
+        responses: {
+            /** @description 创建成功，仅本次返回注册 Token */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerView"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    RegisterWorker: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkerRegistrationInput"];
+            };
+        };
+        responses: {
+            /** @description 注册成功 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerView"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    HeartbeatWorker: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkerHeartbeatInput"];
+            };
+        };
+        responses: {
+            /** @description 心跳成功 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerView"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    GetWorker: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Worker 详情 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerView"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    SetWorkerEnabled: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    enabled: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description 状态已更新 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerView"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    StartWorkerUpgrade: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    target_version: string;
+                };
+            };
+        };
+        responses: {
+            /** @description 升级进入 rolling，完成以心跳版本为准 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerView"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    RotateWorkerToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 新 Token 仅此响应返回一次，数据库仅保存 SHA-256 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerView"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    ListSecurityAudits: {
+        parameters: {
+            query?: {
+                resource_type?: string;
+                resource_id?: string;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                projectId: components["parameters"]["PathProjectId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 安全审计列表 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id?: string;
+                        project_id?: string;
+                        actor_user_id?: string;
+                        action?: string;
+                        resource_type?: string;
+                        resource_id?: string;
+                        request_id?: string;
+                        details?: {
+                            [key: string]: unknown;
+                        };
+                        created_at?: string;
+                    }[];
                 };
             };
             default: components["responses"]["AgentAPIError"];

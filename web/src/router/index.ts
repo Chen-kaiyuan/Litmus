@@ -34,6 +34,12 @@ const router = createRouter({
       meta: { requiresAuth: true },
     },
     {
+      path: '/projects/:projectId/vault',
+      name: 'project-vault',
+      component: () => import('@/views/VaultView.vue'),
+      meta: { requiresAuth: true },
+    },
+    {
       path: '/projects/:projectId/execution-envs',
       name: 'project-execution-envs',
       component: () => import('@/views/ExecutionEnvsView.vue'),

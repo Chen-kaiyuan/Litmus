@@ -30,6 +30,8 @@ func respondServiceError(c *gin.Context, err error) bool {
 		c.JSON(http.StatusBadRequest, Error{Message: err.Error()})
 	case errors.Is(err, service.ErrUnprocessable):
 		c.JSON(http.StatusUnprocessableEntity, Error{Message: err.Error()})
+	case errors.Is(err, service.ErrUnavailable):
+		c.JSON(http.StatusServiceUnavailable, Error{Message: err.Error()})
 	default:
 		return false
 	}

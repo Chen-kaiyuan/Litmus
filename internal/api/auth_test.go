@@ -133,6 +133,8 @@ func assembleTestServer(t *testing.T, db *gorm.DB, mock *ai.Mock, feishuFetch se
 		Settings:     service.NewSettingsService(db, security, &config.Config{}, nil),
 		CodeAnalyses: service.NewCodeAnalysisService(db, defectAI, service.NewHolder(codeGitlab)),
 		CodeDims:     service.NewAnalysisDimService(db),
+		Vault:        service.NewVaultService(db, []byte("0123456789abcdef0123456789abcdef")),
+		Workers:      service.NewWorkerService(db),
 	}, GinServerOptions{
 		Middlewares: []MiddlewareFunc{MiddlewareFunc(middleware.Auth(svc))},
 	})
