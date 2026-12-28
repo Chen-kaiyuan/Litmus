@@ -29,7 +29,9 @@ func evalConvert[T any](input any) (T, error) {
 	if err != nil {
 		return output, err
 	}
-	err = json.Unmarshal(data, &output)
+	decoder = json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	err = decoder.Decode(&output)
 	return output, err
 }
 

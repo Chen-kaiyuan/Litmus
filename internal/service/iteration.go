@@ -363,14 +363,14 @@ func (s *IterationService) RunRound(ctx context.Context, actor *Identity, taskID
 		}
 		result.Status, result.Score, result.Passed, result.Reason = "succeeded", &score, &passed, feedback
 		result.RevisionFeedback = feedback
-		result.DimensionsJSON = string(mustJSON(dimensions))
-		result.AssertionResultsJSON = string(mustJSON(assertions))
+		result.DimensionsJSON = string(iterationJSON(dimensions))
+		result.AssertionResultsJSON = string(iterationJSON(assertions))
 		evidence := []EvalEvidence{}
 		for _, dimension := range dimensions {
 			candidateDimensions[dimension.Key] = append(candidateDimensions[dimension.Key], dimension.Score)
 			evidence = append(evidence, dimension.Evidence...)
 		}
-		result.EvidenceJSON = string(mustJSON(evidence))
+		result.EvidenceJSON = string(iterationJSON(evidence))
 		scoreTotal += score
 		scoredCount++
 		results = append(results, result)
@@ -396,7 +396,7 @@ func (s *IterationService) RunRound(ctx context.Context, actor *Identity, taskID
 		"reason":           iterationRoundReason(accepted, scoredCount, len(items), regressed),
 		"token_accounting": "rune_upper_bound", "token_budget_units": usedBudget,
 	}
-	round := store.IterationRound{IterationTaskID: task.ID, RoundNo: int(roundCount) + 1, Status: status, CandidatePrompt: candidatePrompt, CandidateConfigJSON: string(configRaw), BaselineScore: baselineRun.Score, CandidateScore: candidateScore, DimensionComparisonJSON: string(mustJSON(comparison)), DiagnosisJSON: string(mustJSON(diagnosis)), ReportJSON: string(mustJSON(report)), TokensUsed: usedBudget, CreatedBy: actor.UserID, CompletedAt: &now}
+	round := store.IterationRound{IterationTaskID: task.ID, RoundNo: int(roundCount) + 1, Status: status, CandidatePrompt: candidatePrompt, CandidateConfigJSON: string(configRaw), BaselineScore: baselineRun.Score, CandidateScore: candidateScore, DimensionComparisonJSON: string(iterationJSON(comparison)), DiagnosisJSON: string(iterationJSON(diagnosis)), ReportJSON: string(iterationJSON(report)), TokensUsed: usedBudget, CreatedBy: actor.UserID, CompletedAt: &now}
 	if err := s.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(&round).Error; err != nil {
 			return err
@@ -566,6 +566,11 @@ func parseIterationRubric(raw string) (EvalRubric, error) {
 		return rubric, fmt.Errorf("%w: invalid rubric snapshot", ErrInvalidArgument)
 	}
 	return normalizeEvalRubric(rubric)
+}
+
+func iterationJSON(value any) string {
+	data, _ := json.Marshal(value)
+	return string(data)
 }
 
 func judgeIterationOutput(ctx context.Context, provider ai.Provider, rubric EvalRubric, item store.EvalItem, output string) ([]EvalDimensionResult, []EvalAssertionResult, float64, string, string, error) {

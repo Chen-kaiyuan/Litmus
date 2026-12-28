@@ -34,6 +34,8 @@ var postgresEvaluationTables = []string{
 	"eval_results", "eval_runs", "eval_items", "eval_set_versions", "eval_sets",
 }
 
+var postgresIterationTables = []string{"iteration_results", "iteration_rounds", "iteration_tasks"}
+
 func TestPostgresRejectsNonUTCProcessTimezone(t *testing.T) {
 	previousLocal := time.Local
 	time.Local = time.FixedZone("UTC+8", 8*60*60)
@@ -1130,8 +1132,8 @@ func snapshotPostgresV1Counts(t *testing.T, db *gorm.DB) map[string]int64 {
 		JOIN pg_catalog.pg_namespace AS namespaces ON namespaces.oid = relations.relnamespace
 		WHERE namespaces.nspname = current_schema() AND relations.relkind IN ('r', 'p')
 		AND relations.relname <> 'schema_migrations' AND relations.relname <> 'test_envs'
-		AND relations.relname NOT IN ? AND relations.relname NOT IN ? AND relations.relname NOT IN ?
-		ORDER BY relations.relname`, postgresControlTables, postgresSkillTables, postgresEvaluationTables).Scan(&tables).Error; err != nil {
+		AND relations.relname NOT IN ? AND relations.relname NOT IN ? AND relations.relname NOT IN ? AND relations.relname NOT IN ?
+		ORDER BY relations.relname`, postgresControlTables, postgresSkillTables, postgresEvaluationTables, postgresIterationTables).Scan(&tables).Error; err != nil {
 		t.Fatal(err)
 	}
 	counts := make(map[string]int64, len(tables))

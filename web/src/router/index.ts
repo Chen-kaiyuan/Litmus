@@ -28,6 +28,12 @@ const router = createRouter({
       meta: { requiresAuth: true },
     },
     {
+      path: '/projects/:projectId/iterations',
+      name: 'project-iterations',
+      component: () => import('@/views/IterationView.vue'),
+      meta: { requiresAuth: true },
+    },
+    {
       path: '/projects/:projectId/execution-envs',
       name: 'project-execution-envs',
       component: () => import('@/views/ExecutionEnvsView.vue'),

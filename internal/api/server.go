@@ -41,6 +41,7 @@ type Server struct {
 	Knowledge   *service.KnowledgeService
 	Skills      *service.SkillsService
 	Evaluations *service.EvaluationService
+	Iterations  *service.IterationService
 	// Dashboards 度量看板服务（M5-2：三 section 纯读聚合）
 	Dashboards *service.DashboardService
 	// Settings 系统集成配置服务（M6：settings KV 读写 + 保存后 AI/飞书/GitLab 客户端热重建；

@@ -188,6 +188,7 @@ const projectMenu = computed(() => {
       { section: 'agents', label: 'Agent 管理', icon: MagicStick },
       { section: 'agent-sessions', label: 'Agent 会话', icon: Tickets },
       { section: 'evaluations', label: '评测与 Rubric', icon: DataBoard },
+      { section: 'iterations', label: '自迭代', icon: DataBoard },
     )
   }
   return items
@@ -306,6 +307,7 @@ const pageTitle = computed(() => {
     agents: 'Agent 管理',
     'agent-sessions': 'Agent 会话',
     evaluations: '评测与 Rubric',
+    iterations: '自迭代',
     plans: t('nav.projectPlans'),
     defects: t('nav.projectDefects'),
     knowledge: t('nav.projectKnowledge'),
