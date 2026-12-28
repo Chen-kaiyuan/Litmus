@@ -1,7 +1,7 @@
 <template>
   <div class="page">
     <div class="page-header">
-      <div><h1>安全与 Worker</h1><p class="subtitle">凭据 Vault · 请求注入 · Worker 生命周期 · 安全审计</p></div>
+      <div><h1>安全与 Worker</h1><p class="subtitle">只写不回显 · AES-256-GCM · 按 URL 模式匹配注入</p></div>
       <div>
         <el-button @click="refreshAll">刷新</el-button>
         <el-button v-if="tab === 'vault'" type="primary" @click="openSecretEditor()">新建凭据</el-button>

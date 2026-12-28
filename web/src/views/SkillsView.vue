@@ -369,7 +369,7 @@ async function installMarket(entry: SkillMarketEntry, version?: number): Promise
     <div class="page-head">
       <div>
         <h1><el-tag size="small">{{ projectsStore.current?.code }}</el-tag> Skills 技能包</h1>
-        <p>稳定 ID · 不可变版本 · 新会话挂载快照 · 单版本 ≤20MB / 200 文件</p>
+        <p>从知识库提炼的领域检查清单 · 版本化 · 挂载到 Agent（单版本 ≤ 20 MB / 200 文件）</p>
       </div>
       <el-button v-if="canWrite" type="primary" @click="openEditor()">新建技能包</el-button>
     </div>

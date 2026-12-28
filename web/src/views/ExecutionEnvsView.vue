@@ -78,7 +78,7 @@ onMounted(() => void loadEnvs())
 <template>
   <div class="env-page">
     <el-card>
-      <div class="head"><div><h2>执行环境</h2><p>SSH / WinRM / 浏览器 / 移动端 / HTTP · 敏感凭证仅保存 Vault 引用</p></div><el-button v-if="canWrite" type="primary" @click="openCreate">新建执行环境</el-button></div>
+      <div class="head"><div><h2>执行环境</h2><p>Environment 是蓝图，创建会话时固化为快照；密钥不进 Agent 定义</p></div><el-button v-if="canWrite" type="primary" @click="openCreate">新建执行环境</el-button></div>
       <el-table :data="envs" v-loading="loading" @row-click="(row: ExecutionEnv) => { selected = row; usage = null }">
         <el-table-column prop="name" label="名称" />
         <el-table-column prop="id" label="稳定 ID" min-width="180" />

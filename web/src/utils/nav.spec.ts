@@ -12,10 +12,10 @@ describe('resolveRouteModule 路由归属模块判定', () => {
     ).toBe('knowledge')
   })
 
-  it('项目内 Skills 深链归知识库模块', () => {
+  it('项目内 Skills 深链归 Agent 工作台模块', () => {
     expect(
       resolveRouteModule({ inProject: true, section: 'skills', projectId: 'p1', path: '/projects/p1/skills' }),
-    ).toBe('knowledge')
+    ).toBe('agents')
   })
 
   it('项目内 AI 分析三个子路由均归 code 模块（先于 testing 判定）', () => {

@@ -1,6 +1,6 @@
 <template>
   <div class="watch-page">
-    <div class="page-head"><div><h2>值守计划</h2><p>条件触发、Worker 排队、质量门禁与执行审计</p></div><el-button type="primary" @click="openEditor()">新建计划</el-button></div>
+    <div class="page-head"><div><h2>值守计划</h2><p>Deployments：每次触发新建会话；无人值守只使用内置工具，建缺陷仍需审批</p></div><el-button type="primary" @click="openEditor()">新建计划</el-button></div>
     <el-alert type="info" :closable="false" title="调度如实呈现：仅真实创建 Agent Session/Run 后显示执行中；没有匹配 Worker 时保持排队。修复、复测、发布结果由执行方通过门禁接口提交，不由前端伪造。" />
     <el-tabs v-model="tab">
       <el-tab-pane label="计划设置" name="plans">
