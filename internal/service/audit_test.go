@@ -114,6 +114,17 @@ func TestAuditEventsSearchTimeRedactionAndIsolation(t *testing.T) {
 	}
 }
 
+func TestAuditEventsTotalIsComputedBeforePagination(t *testing.T) {
+	svc, actor, project, _ := newAuditFixture(t)
+	page, err := svc.Events(actor, project.ID, AuditQuery{Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 1 || page.Total != 4 {
+		t.Fatalf("items=%d total=%d, want one page item and four total events", len(page.Items), page.Total)
+	}
+}
+
 func TestAuditOverviewAggregatesRealStatuses(t *testing.T) {
 	svc, actor, project, _ := newAuditFixture(t)
 	overview, err := svc.Overview(actor, project.ID, AuditQuery{})

@@ -31,6 +31,7 @@ func TestAuditHTTPContractOverviewAndEvents(t *testing.T) {
 			Details   map[string]any `json:"details"`
 			RequestID string         `json:"request_id"`
 		} `json:"items"`
+		Total  int `json:"total"`
 		Limit  int `json:"limit"`
 		Offset int `json:"offset"`
 	}
@@ -39,6 +40,9 @@ func TestAuditHTTPContractOverviewAndEvents(t *testing.T) {
 	}
 	if len(page.Items) == 0 {
 		t.Fatal("expected middleware audit events")
+	}
+	if page.Total != len(page.Items) || page.Total == 0 {
+		t.Fatalf("total must be the real unpaginated count: total=%d items=%d body=%s", page.Total, len(page.Items), response.Body.String())
 	}
 	for _, item := range page.Items {
 		if item.ID == "" || item.Details == nil || item.RequestID == "" {

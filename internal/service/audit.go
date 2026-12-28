@@ -55,6 +55,7 @@ type AuditEventView struct {
 }
 type AuditEventPage struct {
 	Items  []AuditEventView `json:"items"`
+	Total  int              `json:"total"`
 	Limit  int              `json:"limit"`
 	Offset int              `json:"offset"`
 }
@@ -139,7 +140,7 @@ func (s *AuditService) Events(actor *Identity, projectID int64, in AuditQuery) (
 		}
 		items = append(items, all[query.Offset:end]...)
 	}
-	return &AuditEventPage{Items: items, Limit: query.Limit, Offset: query.Offset}, nil
+	return &AuditEventPage{Items: items, Total: len(all), Limit: query.Limit, Offset: query.Offset}, nil
 }
 
 var auditBearerSecret = regexp.MustCompile(`(?i)(bearer|basic)[ \t]+[A-Za-z0-9._~+/=-]+`)
