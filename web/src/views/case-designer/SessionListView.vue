@@ -190,7 +190,7 @@ async function submitCreate(request: CreateAgentSessionRequest): Promise<void> {
     <header class="page-header">
       <div>
         <h1>Agent 会话</h1>
-        <p>新建 Session 固定当前 Agent 版本；Legacy 记录仅提供原页面只读入口。</p>
+        <p>一次测试任务 = 一个会话；事件流是唯一真相源</p>
       </div>
       <el-button v-if="canWrite" type="primary" data-testid="new-agent-session" @click="openCreate">新建 Session</el-button>
     </header>

@@ -40,9 +40,7 @@ const showChrome = computed(() => route.name !== 'login')
 
 const projectId = computed(() => (typeof route.params.projectId === 'string' ? route.params.projectId : ''))
 const inProject = computed(() => projectId.value !== '')
-const caseDesignerEnabled = computed(() =>
-  caseDesignerEnabledForProject(projects.current, projectId.value),
-)
+// V2.1 Agent 工作台独立成一级模块，不再混入测试管理菜单。
 
 /** 当前路由归属的一级模块（knowledge 深链优先判定，其余 projectId 路由归测试管理） */
 const routeModule = computed<Module>(() =>
@@ -61,7 +59,7 @@ const selectedModule = ref<Module>('workbench')
 // 此 watch 必须先于下方 routeModule 的 immediate watch 注册：首屏直达项目页时，
 // selectedModule 被同步赋值也能入队触发本次拉取
 watch(selectedModule, (m) => {
-  if (m === 'testing' || m === 'knowledge' || m === 'code') void projects.fetchList()
+  if (m === 'agents' || m === 'testing' || m === 'knowledge' || m === 'code') void projects.fetchList()
 })
 
 // 路由归属模块变化时同步选中模块（immediate 覆盖首屏）
@@ -100,6 +98,7 @@ const userJobRole = computed(() => auth.user?.job_role ?? null)
 /** rail 一级模块（系统设置/个人设置移至 rail 底部独立图标，不在此列） */
 const railModules = computed<Array<{ key: Module; label: string; icon: Component }>>(() => [
   { key: 'workbench', label: t('nav.workbench'), icon: HomeFilled },
+  { key: 'agents', label: 'Agent 工作台', icon: MagicStick },
   { key: 'testing', label: t('nav.testing'), icon: Tickets },
   { key: 'pm', label: t('nav.projectManagement'), icon: Folder },
   { key: 'knowledge', label: t('nav.knowledge'), icon: Reading },
@@ -111,6 +110,15 @@ const railModules = computed<Array<{ key: Module; label: string; icon: Component
 async function onRailClick(m: Module): Promise<void> {
   let path = '/'
   switch (m) {
+    case 'agents': {
+      const id = projects.activeProjectId
+      if (!id) {
+        selectedModule.value = m
+        return
+      }
+      path = `/projects/${id}/dashboard`
+      break
+    }
     case 'testing': {
       const id = projects.activeProjectId
       if (!id) {
@@ -159,6 +167,18 @@ async function onRailClick(m: Module): Promise<void> {
 /** 项目内二级菜单：testing = 用例库/测试计划/缺陷/看板（项目设置仅全局管理员，模板内渲染）；
  *  knowledge = 仅知识库；code = 代码分析/分析报告/页面设置（页面设置仅全局管理员） */
 const projectMenu = computed(() => {
+  if (selectedModule.value === 'agents') {
+    return [
+      { section: 'dashboard', label: '概览', icon: MagicStick },
+      { section: 'agents', label: 'Agents', icon: MagicStick },
+      { section: 'skills', label: 'Skills', icon: MagicStick },
+      { section: 'evaluations', label: '评测', icon: MagicStick },
+      { section: 'iterations', label: '自迭代', icon: MagicStick },
+      { section: 'watch-plans', label: '值守', icon: MagicStick },
+      { section: 'vault', label: 'Vault', icon: MagicStick },
+      { section: 'audit', label: '审计', icon: MagicStick },
+    ]
+  }
   if (selectedModule.value === 'knowledge') {
     return [
       { section: 'knowledge', label: t('nav.projectKnowledge'), icon: Reading },
@@ -183,17 +203,6 @@ const projectMenu = computed(() => {
     { section: 'defects', label: t('nav.projectDefects'), icon: Warning },
     { section: 'dashboard', label: t('nav.projectDashboard'), icon: DataBoard },
   ]
-  if (caseDesignerEnabled.value) {
-    items.push(
-      { section: 'agents', label: 'Agent 管理', icon: MagicStick },
-      { section: 'agent-sessions', label: 'Agent 会话', icon: Tickets },
-      { section: 'evaluations', label: '评测与 Rubric', icon: DataBoard },
-      { section: 'iterations', label: '自迭代', icon: DataBoard },
-      { section: 'vault', label: '安全与 Worker', icon: Tools },
-      { section: 'audit', label: '系统审计', icon: DataBoard },
-      { section: 'watch-plans', label: '值守计划', icon: DataBoard },
-    )
-  }
   return items
 })
 
@@ -240,6 +249,11 @@ const SECTION_MAP: Record<string, string> = {
   skills: 'skills',
   code: 'code',
   dashboard: 'dashboard',
+  evaluations: 'evaluations',
+  iterations: 'iterations',
+  'watch-plans': 'watch-plans',
+  vault: 'vault',
+  audit: 'audit',
   settings: 'settings',
 }
 
@@ -270,7 +284,7 @@ const activeIndex = computed(() => {
 /** 切换项目时可直接保持的业务 section（settings 等管理页回落用例库；
  *  knowledge 在列纯防御——testing 模块下路由 section 不可能为 knowledge；
  *  code 模块由 switchTargetSection 锚定，不在此列） */
-const KEEPABLE_SECTIONS = new Set(['cases', 'plans', 'defects', 'knowledge', 'dashboard'])
+const KEEPABLE_SECTIONS = new Set(['cases', 'plans', 'defects', 'knowledge', 'dashboard', 'agents', 'skills', 'evaluations', 'iterations', 'watch-plans', 'vault', 'audit'])
 
 /** 切换/选中项目：knowledge 模块锚定固定落知识库页；其余可保持 section 保持，否则回落到用例库 */
 function onSwitchProject(newId: string): void {
@@ -378,7 +392,7 @@ async function onLogout(): Promise<void> {
 
     <el-aside class="subnav" width="200px">
       <!-- testing / knowledge / code 模块共用：项目切换器 + 项目菜单 + 未选项目时的选择面板 -->
-      <template v-if="selectedModule === 'testing' || selectedModule === 'knowledge' || selectedModule === 'code'">
+      <template v-if="selectedModule === 'agents' || selectedModule === 'testing' || selectedModule === 'knowledge' || selectedModule === 'code'">
         <div class="subnav-head">
           <el-select
             class="project-switcher"
@@ -484,7 +498,9 @@ async function onLogout(): Promise<void> {
 
 <style scoped>
 .layout {
+  --v21-rail-bg: #111827;
   height: 100vh;
+  background: var(--bg);
 }
 
 /* ===== 一级 rail（56px 图标栏） ===== */
@@ -494,8 +510,8 @@ async function onLogout(): Promise<void> {
   align-items: center;
   width: 56px;
   padding: 8px 0;
-  background: var(--el-bg-color);
-  border-right: 1px solid var(--el-border-color);
+  background: var(--v21-rail-bg);
+  border-right: 1px solid #202B3C;
 }
 
 .rail-brand {
@@ -529,7 +545,7 @@ async function onLogout(): Promise<void> {
   width: 40px;
   height: 40px;
   font-size: 18px;
-  color: var(--el-text-color-regular);
+  color: #94A3B8;
   cursor: pointer;
   background: none;
   border: none;
@@ -538,8 +554,8 @@ async function onLogout(): Promise<void> {
 
 .rail-item:hover,
 .rail-item.active {
-  color: var(--el-color-primary);
-  background: var(--el-color-primary-light-9);
+  color: #fff;
+  background: var(--primary);
 }
 
 .rail-spacer {
@@ -659,6 +675,7 @@ async function onLogout(): Promise<void> {
 /* ===== 主体 / 顶栏 / 主区（原样） ===== */
 .layout-body {
   min-width: 0;
+  background: var(--bg);
 }
 
 .layout-header {
@@ -689,7 +706,7 @@ async function onLogout(): Promise<void> {
 
 .crumb-page {
   font-weight: 600;
-  color: #1f2329;
+  color: var(--primary);
 }
 
 .spacer {
@@ -708,6 +725,7 @@ async function onLogout(): Promise<void> {
   min-width: 0;
   padding: 20px 24px;
   overflow-y: auto;
+  background: var(--bg);
 }
 </style>
 

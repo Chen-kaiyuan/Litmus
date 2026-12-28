@@ -1,5 +1,7 @@
 /** 一级导航模块（rail 分组；system/profile 为 rail 底部独立入口） */
-export type Module = 'workbench' | 'testing' | 'pm' | 'knowledge' | 'code' | 'system' | 'profile'
+export type Module = 'workbench' | 'agents' | 'testing' | 'pm' | 'knowledge' | 'code' | 'system' | 'profile'
+
+const AGENT_WORKSPACE_SECTIONS = new Set(['dashboard', 'agents', 'skills', 'evaluations', 'iterations', 'watch-plans', 'vault', 'audit'])
 
 /** Case Designer 项目菜单段；开关关闭时不提供新建入口，也不展示对应菜单。 */
 export function caseDesignerSections(enabled: boolean): string[] {
@@ -26,6 +28,7 @@ export function resolveRouteModule(params: {
   projectId?: string
   path: string
 }): Module {
+  if (params.inProject && AGENT_WORKSPACE_SECTIONS.has(params.section)) return 'agents'
   if (params.inProject && (params.section === 'knowledge' || params.section === 'skills')) return 'knowledge'
   if (params.inProject && params.section === 'code') return 'code'
   if (params.projectId) return 'testing'
@@ -56,6 +59,7 @@ export function switchTargetSection(
   currentSection: string,
   keepable: Set<string>,
 ): string {
+  if (selectedModule === 'agents') return keepable.has(currentSection) ? currentSection : 'dashboard'
   if (selectedModule === 'knowledge') return currentSection === 'skills' ? 'skills' : 'knowledge'
   if (selectedModule === 'code') return 'code/analyses'
   return keepable.has(currentSection) ? currentSection : 'cases'
