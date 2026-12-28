@@ -100,6 +100,19 @@ func TestAgentCatalogHTTPImmutableVersionsCloneTrialAndMCP(t *testing.T) {
 	if trial.Code != http.StatusOK || !strings.Contains(trial.Body.String(), "estimated_input_tokens") {
 		t.Fatalf("trial status = %d, body = %s", trial.Code, trial.Body.String())
 	}
+	var trialBody struct {
+		DryRun               bool     `json:"dry_run"`
+		Budget               string   `json:"budget"`
+		Warnings             []string `json:"warnings"`
+		EstimatedInputTokens int64    `json:"estimated_input_tokens"`
+		Usage                struct {
+			EstimatedInputTokens  int64 `json:"estimated_input_tokens"`
+			EstimatedOutputTokens int64 `json:"estimated_output_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(trial.Body.Bytes(), &trialBody); err != nil || !trialBody.DryRun || trialBody.Budget != "sufficient" || len(trialBody.Warnings) == 0 || trialBody.EstimatedInputTokens <= 0 || trialBody.Usage.EstimatedInputTokens != trialBody.EstimatedInputTokens || trialBody.Usage.EstimatedOutputTokens <= 0 {
+		t.Fatalf("trial contract mismatch: %s (%v)", trial.Body.String(), err)
+	}
 	var after int64
 	if err := db.Model(&store.Agent{}).Where("project_id = ?", projectID).Count(&after).Error; err != nil || after != before {
 		t.Fatalf("trial persisted agents: before=%d after=%d err=%v", before, after, err)
@@ -134,6 +147,90 @@ func TestAgentCatalogHTTPImmutableVersionsCloneTrialAndMCP(t *testing.T) {
 	missingResponse := doSkillJSON(t, router, http.MethodPost, base, missing, admin)
 	if missingResponse.Code != http.StatusBadRequest {
 		t.Fatalf("missing model status = %d, body = %s", missingResponse.Code, missingResponse.Body.String())
+	}
+}
+
+func TestAgentDiffHTTPIncludesConfigPoliciesAndSkills(t *testing.T) {
+	router, db := newTestServer(t)
+	admin := loginAdmin(t, router)
+	project := createProjectAs(t, router, admin, "Agent Full Diff HTTP")
+	projectID := int64(project.Id)
+	if err := db.Model(&store.Project{}).Where("id = ?", projectID).Update("case_designer_enabled", true).Error; err != nil {
+		t.Fatal(err)
+	}
+	model := store.AIModel{ID: store.NewID(), APIFormat: "openai-responses", ModelID: "diff-model", BaseURL: "https://diff.example.test", Enabled: true}
+	if err := db.Create(&model).Error; err != nil {
+		t.Fatal(err)
+	}
+	var user store.User
+	if err := db.First(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	skill := store.Skill{ID: store.NewID(), ProjectID: projectID, Name: "diff-skill", Origin: "manual", CurrentVersion: 1, CreatedBy: user.ID}
+	if err := db.Create(&skill).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&store.SkillVersion{ID: store.NewID(), SkillID: skill.ID, Version: 1, ContentMD: "skill v1", FilesJSON: "[]", CreatedBy: user.ID}).Error; err != nil {
+		t.Fatal(err)
+	}
+	base := "/api/v1/projects/" + strconv.FormatInt(projectID, 10) + "/agent-catalog"
+	body := agentCatalogBody(model.ID, "prompt stays identical")
+	body["max_steps"] = 12
+	body["skill_ids"] = []int64{skill.ID}
+	body["tool_policies"] = map[string]string{"get_case": "allow"}
+	created := doSkillJSON(t, router, http.MethodPost, base, body, admin)
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create status = %d, body = %s", created.Code, created.Body.String())
+	}
+	var createdBody struct {
+		Agent struct {
+			ID string `json:"id"`
+		} `json:"agent"`
+	}
+	if err := json.Unmarshal(created.Body.Bytes(), &createdBody); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&store.SkillVersion{ID: store.NewID(), SkillID: skill.ID, Version: 2, ContentMD: "skill v2", FilesJSON: "[]", CreatedBy: user.ID}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&store.Skill{}).Where("id = ?", skill.ID).Update("current_version", 2).Error; err != nil {
+		t.Fatal(err)
+	}
+	body["max_steps"] = 13
+	body["tool_policies"] = map[string]string{"get_case": "deny"}
+	agentPath := "/api/v1/agent-catalog/" + createdBody.Agent.ID
+	published := doSkillJSON(t, router, http.MethodPost, agentPath+"/versions", body, admin)
+	if published.Code != http.StatusCreated {
+		t.Fatalf("publish status = %d, body = %s", published.Code, published.Body.String())
+	}
+	response := doSkillJSON(t, router, http.MethodGet, agentPath+"/diff?from=1&to=2", nil, admin)
+	if response.Code != http.StatusOK {
+		t.Fatalf("diff status = %d, body = %s", response.Code, response.Body.String())
+	}
+	var diff struct {
+		ChangedFields []string `json:"changed_fields"`
+		UnifiedDiff   string   `json:"unified_diff"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &diff); err != nil {
+		t.Fatal(err)
+	}
+	changed := strings.Join(diff.ChangedFields, ",")
+	for _, field := range []string{"max_steps", "tool_policies", "skills"} {
+		if !strings.Contains(changed, field) {
+			t.Errorf("changed_fields %v does not contain %s", diff.ChangedFields, field)
+		}
+	}
+	if strings.Contains(changed, "system_prompt") {
+		t.Fatalf("unchanged prompt must not be reported: %v", diff.ChangedFields)
+	}
+	for _, text := range []string{`"max_steps": 12`, `"max_steps": 13`, `"get_case": "allow"`, `"get_case": "deny"`, `"version": 1`, `"version": 2`, "skill v2"} {
+		if !strings.Contains(diff.UnifiedDiff, text) {
+			t.Errorf("unified diff does not contain %q:\n%s", text, diff.UnifiedDiff)
+		}
+	}
+	same := doSkillJSON(t, router, http.MethodGet, agentPath+"/diff?from=2&to=2", nil, admin)
+	if same.Code != http.StatusOK || !strings.Contains(same.Body.String(), `"changed_fields":[]`) || !strings.Contains(same.Body.String(), `"unified_diff":""`) {
+		t.Fatalf("same-version diff status = %d, body = %s", same.Code, same.Body.String())
 	}
 }
 

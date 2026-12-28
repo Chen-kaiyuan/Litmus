@@ -3,7 +3,7 @@ import { flushPromises, shallowMount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import AgentsView from './AgentsView.vue'
-import { cloneAgent, rollbackAgentVersion } from '@/api/agents'
+import { cloneAgent, rollbackAgentVersion, trialAgent } from '@/api/agents'
 
 vi.mock('vue-router', () => ({ useRoute: () => ({ params: { projectId: 'project-1' } }) }))
 vi.mock('@/stores/projects', () => ({
@@ -20,9 +20,13 @@ vi.mock('@/api/agents', () => ({
     { id: 'version-1', version: 1, system_prompt: 'prompt v1' },
   ]),
   createAgent: vi.fn(), publishAgentVersion: vi.fn(), rollbackAgentVersion: vi.fn().mockResolvedValue({ version: 3 }),
-  diffAgentVersions: vi.fn().mockResolvedValue({ from_version: 1, to_version: 2, changed_fields: ['system_prompt'], unified_diff: '-prompt v1\n+prompt v2' }),
+  diffAgentVersions: vi.fn().mockResolvedValue({ from_version: 1, to_version: 2, changed_fields: ['max_steps', 'tool_policies', 'skills'], unified_diff: '-  "max_steps": 12\n+  "max_steps": 13' }),
   setAgentEnabled: vi.fn(), cloneAgent: vi.fn().mockResolvedValue({ id: 'agent-clone' }),
-  trialAgent: vi.fn(), testAgentMCP: vi.fn(),
+  trialAgent: vi.fn().mockResolvedValue({
+    agent: {}, version: {}, dry_run: true, budget: 'insufficient', warnings: ['dry-run warning'],
+    estimated_input_tokens: 999, estimated_output_tokens: 500,
+    usage: { estimated_input_tokens: 999, estimated_output_tokens: 500 },
+  }), testAgentMCP: vi.fn(),
 }))
 
 const slot = defineComponent({ setup: (_, { slots }) => () => h('div', slots.default?.()) })
@@ -65,7 +69,21 @@ describe('AgentsView', () => {
     expect(wrapper.text()).toContain('tool_policies')
     expect(wrapper.text()).toContain('RAG')
     expect(wrapper.text()).toContain('MCP')
+    expect(wrapper.text()).toContain('max_steps、tool_policies、skills')
+    expect(wrapper.text()).toContain('"max_steps": 13')
     expect(wrapper.text()).toContain('试运行（不写库）')
+  })
+
+  it('renders the real dry-run usage, budget and warnings contract', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.find('[data-test="run-trial"]').trigger('click')
+    await flushPromises()
+    expect(trialAgent).toHaveBeenCalled()
+    const description = wrapper.find('el-alert-stub').attributes('description')
+    expect(description).toContain('预计输入 999 / 输出上限 500 tokens')
+    expect(description).toContain('预算 insufficient')
+    expect(description).toContain('dry-run warning')
   })
 
   it('clones by stable ID and rollbacks by inserting a new version', async () => {

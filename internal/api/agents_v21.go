@@ -280,7 +280,10 @@ func (s *Server) DiffAgentV21Versions(c *gin.Context, agentID AgentId, params Di
 		writeServiceError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, diff)
+	c.JSON(http.StatusOK, AgentV21DiffResponse{
+		AgentId: Id(diff.AgentID), FromVersion: diff.FromVersion,
+		ToVersion: diff.ToVersion, ChangedFields: diff.ChangedFields, UnifiedDiff: diff.UnifiedDiff,
+	})
 }
 
 func (s *Server) TestAgentV21MCP(c *gin.Context, agentID AgentId) {
@@ -325,7 +328,13 @@ func (s *Server) TrialAgentV21(c *gin.Context, projectID PathProjectId) {
 		writeServiceError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"agent": agentV21AgentMap(result.Agent), "version": agentV21VersionMap(result.Version), "usage": result.Usage})
+	c.JSON(http.StatusOK, AgentV21TrialResponse{
+		Agent: agentV21AgentMap(result.Agent), Version: agentV21VersionMap(result.Version),
+		DryRun: true, Budget: Sufficient,
+		Warnings:             []string{"dry-run 仅校验草稿并估算用量，不调用模型、不写入数据库"},
+		Usage:                AgentV21TrialUsage{EstimatedInputTokens: int64(result.Usage.EstimatedInputTokens), EstimatedOutputTokens: int64(result.Usage.EstimatedOutputTokens)},
+		EstimatedInputTokens: int64(result.Usage.EstimatedInputTokens), EstimatedOutputTokens: int64(result.Usage.EstimatedOutputTokens),
+	})
 }
 
 func stringValue(value *string) string {

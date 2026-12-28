@@ -2185,7 +2185,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Agent 版本 Prompt 逐行 diff */
+        /** Agent 完整规范化版本快照逐行 diff */
         get: operations["DiffAgentV21Versions"];
         put?: never;
         post?: never;
@@ -2612,6 +2612,37 @@ export interface components {
              * @example ok
              */
             status: string;
+        };
+        AgentV21DiffResponse: {
+            agent_id: components["schemas"]["Id"];
+            from_version: number;
+            to_version: number;
+            changed_fields: string[];
+            /** @description 完整规范化配置快照的 unified diff；无变化时为空串 */
+            unified_diff: string;
+        };
+        AgentV21TrialUsage: {
+            /** Format: int64 */
+            estimated_input_tokens: number;
+            /** Format: int64 */
+            estimated_output_tokens: number;
+        };
+        AgentV21TrialResponse: {
+            agent: {
+                [key: string]: unknown;
+            };
+            version: {
+                [key: string]: unknown;
+            };
+            usage: components["schemas"]["AgentV21TrialUsage"];
+            dry_run: boolean;
+            /** @enum {string} */
+            budget: "sufficient" | "insufficient";
+            warnings: string[];
+            /** Format: int64 */
+            estimated_input_tokens: number;
+            /** Format: int64 */
+            estimated_output_tokens: number;
         };
         AgentV21RAG: {
             document_ids?: number[];
@@ -12410,9 +12441,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["AgentV21TrialResponse"];
                 };
             };
             default: components["responses"]["AgentAPIError"];
@@ -12605,15 +12634,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description 逐行 diff */
+            /** @description 完整配置逐行 diff */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["AgentV21DiffResponse"];
                 };
             };
             default: components["responses"]["AgentAPIError"];

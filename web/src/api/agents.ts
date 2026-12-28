@@ -1,3 +1,4 @@
+import type { components } from './schema'
 import { request } from './http'
 
 export type AgentKind = 'requirement_analyst' | 'test_designer' | 'data_builder' | 'code_reviewer' | 'custom'
@@ -66,21 +67,8 @@ export interface AgentConfigInput {
   mcp: AgentMCPConfig[]
 }
 
-export interface AgentDiff {
-  from_version: number
-  to_version: number
-  changed_fields: string[]
-  unified_diff: string
-}
-
-export interface AgentTrialResult {
-  agent_name: string
-  kind: AgentKind
-  estimated_input_tokens: number
-  budget: Record<string, number>
-  warnings: string[]
-  dry_run: boolean
-}
+export type AgentDiff = components['schemas']['AgentV21DiffResponse']
+export type AgentTrialResult = components['schemas']['AgentV21TrialResponse']
 
 export function listAgentCatalog(projectId: string, q = '', includeDisabled = true): Promise<AgentCatalogItem[]> {
   const params = new URLSearchParams({ include_disabled: String(includeDisabled) })

@@ -5509,7 +5509,7 @@ paths:
                 rag: {$ref: "#/components/schemas/AgentV21RAG"}
                 mcp: {type: array, items: {$ref: "#/components/schemas/AgentV21MCP"}}
       responses:
-        "200": {description: 草稿与用量估算, content: {application/json: {schema: {type: object, additionalProperties: true}}}}
+        "200": {description: 草稿与用量估算, content: {application/json: {schema: {$ref: "#/components/schemas/AgentV21TrialResponse"}}}}
         default: {$ref: "#/components/responses/AgentAPIError"}
   /api/v1/agent-catalog/{agentId}:
     get:
@@ -5609,7 +5609,7 @@ paths:
         default: {$ref: "#/components/responses/AgentAPIError"}
   /api/v1/agent-catalog/{agentId}/diff:
     get:
-      summary: Agent 版本 Prompt 逐行 diff
+      summary: Agent 完整规范化版本快照逐行 diff
       tags: [Agent]
       security: [bearerAuth: []]
       x-scopes: [cases:write]
@@ -5619,7 +5619,7 @@ paths:
         - {name: from, in: query, required: true, schema: {type: integer}}
         - {name: to, in: query, required: true, schema: {type: integer}}
       responses:
-        "200": {description: 逐行 diff, content: {application/json: {schema: {type: object, additionalProperties: true}}}}
+        "200": {description: 完整配置逐行 diff, content: {application/json: {schema: {$ref: "#/components/schemas/AgentV21DiffResponse"}}}}
         default: {$ref: "#/components/responses/AgentAPIError"}
   /api/v1/agent-catalog/{agentId}/mcp/test:
     post:
@@ -6282,6 +6282,37 @@ components:
           type: string
           description: 服务状态
           example: ok
+    AgentV21DiffResponse:
+      type: object
+      required: [agent_id, from_version, to_version, changed_fields, unified_diff]
+      properties:
+        agent_id: {$ref: "#/components/schemas/Id"}
+        from_version: {type: integer, minimum: 1}
+        to_version: {type: integer, minimum: 1}
+        changed_fields:
+          type: array
+          items: {type: string}
+        unified_diff:
+          type: string
+          description: 完整规范化配置快照的 unified diff；无变化时为空串
+    AgentV21TrialUsage:
+      type: object
+      required: [estimated_input_tokens, estimated_output_tokens]
+      properties:
+        estimated_input_tokens: {type: integer, format: int64, minimum: 0}
+        estimated_output_tokens: {type: integer, format: int64, minimum: 0}
+    AgentV21TrialResponse:
+      type: object
+      required: [agent, version, usage, dry_run, budget, warnings, estimated_input_tokens, estimated_output_tokens]
+      properties:
+        agent: {type: object, additionalProperties: true}
+        version: {type: object, additionalProperties: true}
+        usage: {$ref: "#/components/schemas/AgentV21TrialUsage"}
+        dry_run: {type: boolean}
+        budget: {type: string, enum: [sufficient, insufficient]}
+        warnings: {type: array, items: {type: string}}
+        estimated_input_tokens: {type: integer, format: int64, minimum: 0}
+        estimated_output_tokens: {type: integer, format: int64, minimum: 0}
     AgentV21RAG:
       type: object
       properties:

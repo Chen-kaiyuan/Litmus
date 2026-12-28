@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
+	"sort"
 	"strings"
 	"time"
 
@@ -268,14 +270,66 @@ func (s *AgentService) ListAgentOverviews(actor *Identity, projectID int64, kind
 	return out, nil
 }
 
-type AgentPromptDiff struct {
-	AgentID     int64           `json:"agent_id"`
-	FromVersion int             `json:"from_version"`
-	ToVersion   int             `json:"to_version"`
-	Lines       []SkillDiffLine `json:"lines"`
+type AgentVersionDiff struct {
+	AgentID       int64    `json:"agent_id"`
+	FromVersion   int      `json:"from_version"`
+	ToVersion     int      `json:"to_version"`
+	ChangedFields []string `json:"changed_fields"`
+	UnifiedDiff   string   `json:"unified_diff"`
 }
 
-func (s *AgentService) DiffAgentVersions(actor *Identity, agentID int64, fromVersion, toVersion int) (*AgentPromptDiff, error) {
+func agentVersionConfig(version *store.AgentVersion) map[string]any {
+	if version.ConfigSnapshot != "" {
+		var config map[string]any
+		if json.Unmarshal([]byte(version.ConfigSnapshot), &config) == nil && config != nil {
+			return config
+		}
+	}
+	raw := func(value string) any {
+		var decoded any
+		if json.Unmarshal([]byte(value), &decoded) != nil {
+			return nil
+		}
+		return decoded
+	}
+	return map[string]any{
+		"system_prompt": version.SystemPrompt, "model": raw(version.ModelSnapshot),
+		"tool_policies": raw(version.ToolPolicies), "max_steps": version.MaxSteps,
+		"max_input_tokens": version.MaxInputTokens, "max_output_tokens": version.MaxOutputTokens,
+		"approval_timeout_seconds": version.ApprovalTimeoutSeconds, "context_tokens": 0,
+		"rag": AgentRAGConfig{DocumentIDs: []int64{}, TopK: 4}, "mcp": []AgentMCPConfig{},
+		"skills": raw(version.SkillSnapshot),
+	}
+}
+
+func normalizedAgentVersionConfig(version *store.AgentVersion) string {
+	encoded, _ := json.MarshalIndent(agentVersionConfig(version), "", "  ")
+	return string(encoded)
+}
+
+func unifiedAgentVersionDiff(from, to *store.AgentVersion) string {
+	fromText := normalizedAgentVersionConfig(from)
+	toText := normalizedAgentVersionConfig(to)
+	if fromText == toText {
+		return ""
+	}
+	lines := diffSkillLines(fromText, toText)
+	var out strings.Builder
+	fmt.Fprintf(&out, "--- a/agent-version-%d.json\n+++ b/agent-version-%d.json\n", from.Version, to.Version)
+	fmt.Fprintf(&out, "@@ -1,%d +1,%d @@\n", len(strings.Split(fromText, "\n")), len(strings.Split(toText, "\n")))
+	for _, line := range lines {
+		prefix := " "
+		if line.Type == "add" {
+			prefix = "+"
+		} else if line.Type == "remove" {
+			prefix = "-"
+		}
+		out.WriteString(prefix + line.Text + "\n")
+	}
+	return out.String()
+}
+
+func (s *AgentService) DiffAgentVersions(actor *Identity, agentID int64, fromVersion, toVersion int) (*AgentVersionDiff, error) {
 	if fromVersion <= 0 || toVersion <= 0 {
 		return nil, fmt.Errorf("%w: diff versions must be positive", ErrInvalidArgument)
 	}
@@ -287,7 +341,16 @@ func (s *AgentService) DiffAgentVersions(actor *Identity, agentID int64, fromVer
 	if err != nil {
 		return nil, err
 	}
-	return &AgentPromptDiff{AgentID: agentID, FromVersion: fromVersion, ToVersion: toVersion, Lines: diffSkillLines(from.SystemPrompt, to.SystemPrompt)}, nil
+	fromConfig := agentVersionConfig(from)
+	toConfig := agentVersionConfig(to)
+	changed := make([]string, 0)
+	for field := range fromConfig {
+		if !reflect.DeepEqual(fromConfig[field], toConfig[field]) {
+			changed = append(changed, field)
+		}
+	}
+	sort.Strings(changed)
+	return &AgentVersionDiff{AgentID: agentID, FromVersion: fromVersion, ToVersion: toVersion, ChangedFields: changed, UnifiedDiff: unifiedAgentVersionDiff(from, to)}, nil
 }
 
 var agentMCPHTTPClient = &http.Client{

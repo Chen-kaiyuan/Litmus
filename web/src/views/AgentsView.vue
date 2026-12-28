@@ -239,8 +239,8 @@ onMounted(() => void loadAgents())
         <el-form-item label="RAG Top K"><el-input-number v-model="form.top_k" :min="1" :max="20" /></el-form-item>
         <el-form-item label="MCP（每行 name|endpoint|transport|vault_ref，禁止填写秘密）"><el-input v-model="form.mcp" type="textarea" :rows="3" /></el-form-item>
       </el-form>
-      <el-alert v-if="trial" type="success" :closable="false" title="试运行（不写库）" :description="`预计输入 ${trial.estimated_input_tokens} tokens；${trial.warnings.join('；') || '预算检查通过'}`" />
-      <template #footer><el-button @click="runTrial">试运行（不写库）</el-button><el-button @click="editorVisible = false">取消</el-button><el-button type="primary" :loading="submitting" @click="submitEditor">{{ editorMode === 'create' ? '创建 v1' : '发布新版本' }}</el-button></template>
+      <el-alert v-if="trial" :type="trial.budget === 'insufficient' ? 'warning' : 'success'" :closable="false" title="试运行（不写库）" :description="`预计输入 ${trial.usage.estimated_input_tokens} / 输出上限 ${trial.usage.estimated_output_tokens} tokens；预算 ${trial.budget}；${trial.warnings.join('；')}`" />
+      <template #footer><el-button data-test="run-trial" @click="runTrial">试运行（不写库）</el-button><el-button @click="editorVisible = false">取消</el-button><el-button type="primary" :loading="submitting" @click="submitEditor">{{ editorMode === 'create' ? '创建 v1' : '发布新版本' }}</el-button></template>
     </el-dialog>
   </div>
 </template>
