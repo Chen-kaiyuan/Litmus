@@ -2737,10 +2737,250 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{projectId}/iteration-tasks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 列出自迭代任务 */
+        get: operations["ListIterationTasks"];
+        put?: never;
+        /** 创建自迭代任务 */
+        post: operations["CreateIterationTask"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/iteration-tasks/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 自迭代任务详情 */
+        get: operations["GetIterationTask"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/iteration-tasks/{id}/rounds": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 执行沙盒候选轮次 */
+        post: operations["RunIterationRound"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/iteration-tasks/{id}/rounds/{roundId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 沙盒轮次详情 */
+        get: operations["GetIterationRound"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/iteration-tasks/{id}/drift": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 检查输入产物漂移 */
+        post: operations["CheckIterationDrift"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/iteration-tasks/{id}/rounds/{roundId}/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 人工应用最佳候选并发布 Agent 版本 */
+        post: operations["ApplyIterationRound"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        IterationTask: {
+            id: string;
+            project_id: string;
+            agent_id: string;
+            baseline_version_id: string;
+            eval_set_id: string;
+            eval_set_version_id: string;
+            baseline_eval_run_id: string;
+            judge_model_id: string;
+            name: string;
+            optimization_target: string;
+            input_artifacts: string;
+            input_artifact_sha256: string;
+            rubric_snapshot_json: string;
+            /** @enum {string} */
+            strategy: "prompt" | "mixed";
+            /** Format: double */
+            low_score_threshold: number;
+            max_rounds: number;
+            token_budget: number;
+            tokens_used: number;
+            /** Format: date-time */
+            schedule_start?: string;
+            /** Format: date-time */
+            schedule_end?: string;
+            /** @enum {string} */
+            status: "ready" | "running" | "awaiting_review" | "applied" | "failed";
+            drift_detected: boolean;
+            drift_message: string;
+            best_round_id?: string;
+            applied_agent_version_id?: string;
+            created_by: string;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        CreateIterationTaskInput: {
+            agent_id: string;
+            agent_version: number;
+            eval_set_id: string;
+            eval_set_version: number;
+            baseline_eval_run_id: string;
+            judge_model_id: string;
+            name: string;
+            optimization_target: string;
+            input_artifacts?: string;
+            /** @enum {string} */
+            strategy?: "prompt" | "mixed";
+            /** Format: double */
+            low_score_threshold?: number;
+            max_rounds?: number;
+            token_budget?: number;
+            /** Format: date-time */
+            schedule_start?: string;
+            /** Format: date-time */
+            schedule_end?: string;
+        };
+        RunIterationRoundInput: {
+            candidate_prompt?: string;
+            candidate_config?: {
+                [key: string]: unknown;
+            };
+            /** @description 可选真实沙盒输出，键为评测条目 ID；省略时调用候选模型 */
+            outputs?: {
+                [key: string]: string;
+            };
+        };
+        IterationTaskView: {
+            task: components["schemas"]["IterationTask"];
+            rounds: components["schemas"]["IterationRound"][];
+        };
+        IterationRound: {
+            id: string;
+            iteration_task_id: string;
+            round_no: number;
+            /** @enum {string} */
+            status: "accepted" | "rejected" | "failed";
+            candidate_prompt: string;
+            candidate_config_json: string;
+            /** Format: double */
+            baseline_score?: number;
+            /** Format: double */
+            candidate_score?: number;
+            dimension_comparison_json: string;
+            diagnosis_json: string;
+            report_json: string;
+            tokens_used: number;
+            created_by: string;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            completed_at?: string;
+        };
+        IterationRoundView: {
+            round: components["schemas"]["IterationRound"];
+            results: components["schemas"]["IterationResult"][];
+            dimension_comparison: components["schemas"]["IterationDimensionComparison"][];
+            diagnosis: components["schemas"]["IterationDiagnosis"][];
+            report: {
+                [key: string]: unknown;
+            };
+        };
+        IterationDimensionComparison: {
+            key: string;
+            name: string;
+            /** Format: double */
+            baseline?: number;
+            /** Format: double */
+            candidate?: number;
+            /** Format: double */
+            delta?: number;
+            regressed: boolean;
+        };
+        IterationDiagnosis: {
+            dimension: string;
+            reason: string;
+        };
+        IterationResult: {
+            id: string;
+            iteration_round_id: string;
+            eval_item_id: string;
+            status: string;
+            /** Format: double */
+            score?: number;
+            passed?: boolean;
+            reason: string;
+            output_text: string;
+            dimensions_json: string;
+            evidence_json: string;
+            revision_feedback: string;
+            assertion_results_json: string;
+            evaluation_prompt: string;
+            judge_model_name: string;
+            /** Format: date-time */
+            created_at: string;
+        };
         /**
          * @description 资源 ID（雪花 ID 的十进制字符串，避免 JS Number 精度丢失）
          * @example 7531236300490256384
@@ -13956,6 +14196,191 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["EvalRunView"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    ListIterationTasks: {
+        parameters: {
+            query?: {
+                agent_id?: number;
+                status?: string;
+            };
+            header?: never;
+            path: {
+                projectId: components["parameters"]["PathProjectId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 自迭代任务列表 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IterationTask"][];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    CreateIterationTask: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: components["parameters"]["PathProjectId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateIterationTaskInput"];
+            };
+        };
+        responses: {
+            /** @description 创建成功 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IterationTask"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    GetIterationTask: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 任务与轮次 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IterationTaskView"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    RunIterationRound: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunIterationRoundInput"];
+            };
+        };
+        responses: {
+            /** @description 真实候选评分与基线对比 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IterationRoundView"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    GetIterationRound: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+                roundId: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 候选输出、证据、失败报告 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IterationRoundView"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    CheckIterationDrift: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    input_artifacts: string;
+                };
+            };
+        };
+        responses: {
+            /** @description 漂移检测结果 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IterationTask"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    ApplyIterationRound: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 资源 ID（十进制字符串） */
+                id: components["parameters"]["IdPathParam"];
+                roundId: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 人工确认后发布的新版本 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentVersionInfo"];
                 };
             };
             default: components["responses"]["AgentAPIError"];

@@ -193,6 +193,7 @@ func main() {
 	}
 
 	gin.SetMode(gin.ReleaseMode)
+	iterationModelResolver := evaluationJudgeProvider(db, integrationHolders.ModelGateway)
 	engine := gin.New()
 	// Audit 位于 Recovery 之外层：panic 被恢复后的 500 也能留审计痕
 	engine.Use(middleware.RequestLogger(), middleware.Audit(db), gin.Recovery())
@@ -204,7 +205,8 @@ func main() {
 		Plans: planSvc, Generations: genSvc, Attachments: attachmentSvc, DefectDrafts: defectDraftSvc,
 		Defects: defectSvc, GitlabSync: gitlabSync, Envs: envSvc, Knowledge: knowledgeSvc,
 		Skills:      service.NewSkillsService(db),
-		Evaluations: service.NewEvaluationService(db, evaluationJudgeProvider(db, integrationHolders.ModelGateway)),
+		Evaluations: service.NewEvaluationService(db, iterationModelResolver),
+		Iterations:  service.NewIterationService(db, iterationModelResolver),
 		Dashboards:  dashboardSvc, JobRoles: jobRoleSvc, Settings: settingsSvc,
 		CodeAnalyses: codeAnalysisSvc, CodeDims: codeDimSvc, LarkAuth: larkAuthSvc,
 		Agents: agentSvc, Sessions: agentSessionSvc, Runs: agentRunSvc, Actions: pendingActionSvc,

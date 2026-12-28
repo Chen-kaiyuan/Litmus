@@ -6425,6 +6425,136 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/EvalRunView" }
         default: { $ref: "#/components/responses/AgentAPIError" }
+  /api/v1/projects/{projectId}/iteration-tasks:
+    get:
+      tags: [Agents]
+      summary: 列出自迭代任务
+      operationId: ListIterationTasks
+      parameters:
+        - $ref: "#/components/parameters/PathProjectId"
+        - name: agent_id
+          in: query
+          schema: { type: integer, format: int64 }
+        - name: status
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: 自迭代任务列表
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/IterationTask" } }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+    post:
+      tags: [Agents]
+      summary: 创建自迭代任务
+      operationId: CreateIterationTask
+      parameters:
+        - $ref: "#/components/parameters/PathProjectId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateIterationTaskInput" }
+      responses:
+        "201":
+          description: 创建成功
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IterationTask" }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+  /api/v1/iteration-tasks/{id}:
+    get:
+      tags: [Agents]
+      summary: 自迭代任务详情
+      operationId: GetIterationTask
+      parameters:
+        - $ref: "#/components/parameters/IdPathParam"
+      responses:
+        "200":
+          description: 任务与轮次
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IterationTaskView" }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+  /api/v1/iteration-tasks/{id}/rounds:
+    post:
+      tags: [Agents]
+      summary: 执行沙盒候选轮次
+      operationId: RunIterationRound
+      parameters:
+        - $ref: "#/components/parameters/IdPathParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RunIterationRoundInput" }
+      responses:
+        "200":
+          description: 真实候选评分与基线对比
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IterationRoundView" }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+  /api/v1/iteration-tasks/{id}/rounds/{roundId}:
+    get:
+      tags: [Agents]
+      summary: 沙盒轮次详情
+      operationId: GetIterationRound
+      parameters:
+        - $ref: "#/components/parameters/IdPathParam"
+        - name: roundId
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        "200":
+          description: 候选输出、证据、失败报告
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IterationRoundView" }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+  /api/v1/iteration-tasks/{id}/drift:
+    post:
+      tags: [Agents]
+      summary: 检查输入产物漂移
+      operationId: CheckIterationDrift
+      parameters:
+        - $ref: "#/components/parameters/IdPathParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [input_artifacts]
+              properties:
+                input_artifacts: { type: string }
+      responses:
+        "200":
+          description: 漂移检测结果
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IterationTask" }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+  /api/v1/iteration-tasks/{id}/rounds/{roundId}/apply:
+    post:
+      tags: [Agents]
+      summary: 人工应用最佳候选并发布 Agent 版本
+      operationId: ApplyIterationRound
+      parameters:
+        - $ref: "#/components/parameters/IdPathParam"
+        - name: roundId
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        "201":
+          description: 人工确认后发布的新版本
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AgentVersionInfo" }
+        default: { $ref: "#/components/responses/AgentAPIError" }
 components:
   responses:
     AgentAPIError:
@@ -6462,6 +6592,143 @@ components:
       scheme: bearer
       description: PAT 明文，形如 litmus_<32位随机>；按 scope 鉴权，不能访问全局管理接口或签发新 PAT；已吊销或不存在的令牌一律 401
   schemas:
+    IterationTask:
+      type: object
+      required: [id, project_id, agent_id, baseline_version_id, eval_set_id, eval_set_version_id, baseline_eval_run_id, judge_model_id, name, optimization_target, input_artifacts, input_artifact_sha256, rubric_snapshot_json, strategy, low_score_threshold, max_rounds, token_budget, tokens_used, status, drift_detected, drift_message, created_by, created_at, updated_at]
+      properties:
+        id: { type: string }
+        project_id: { type: string }
+        agent_id: { type: string }
+        baseline_version_id: { type: string }
+        eval_set_id: { type: string }
+        eval_set_version_id: { type: string }
+        baseline_eval_run_id: { type: string }
+        judge_model_id: { type: string }
+        name: { type: string }
+        optimization_target: { type: string }
+        input_artifacts: { type: string }
+        input_artifact_sha256: { type: string }
+        rubric_snapshot_json: { type: string }
+        strategy: { type: string, enum: [prompt, mixed] }
+        low_score_threshold: { type: number, format: double }
+        max_rounds: { type: integer }
+        token_budget: { type: integer }
+        tokens_used: { type: integer }
+        schedule_start: { type: string, format: date-time }
+        schedule_end: { type: string, format: date-time }
+        status: { type: string, enum: [ready, running, awaiting_review, applied, failed] }
+        drift_detected: { type: boolean }
+        drift_message: { type: string }
+        best_round_id: { type: string }
+        applied_agent_version_id: { type: string }
+        created_by: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    CreateIterationTaskInput:
+      type: object
+      required: [agent_id, agent_version, eval_set_id, eval_set_version, baseline_eval_run_id, judge_model_id, name, optimization_target]
+      properties:
+        agent_id: { type: string }
+        agent_version: { type: integer }
+        eval_set_id: { type: string }
+        eval_set_version: { type: integer }
+        baseline_eval_run_id: { type: string }
+        judge_model_id: { type: string }
+        name: { type: string }
+        optimization_target: { type: string }
+        input_artifacts: { type: string }
+        strategy: { type: string, enum: [prompt, mixed] }
+        low_score_threshold: { type: number, format: double }
+        max_rounds: { type: integer }
+        token_budget: { type: integer }
+        schedule_start: { type: string, format: date-time }
+        schedule_end: { type: string, format: date-time }
+    RunIterationRoundInput:
+      type: object
+      properties:
+        candidate_prompt: { type: string }
+        candidate_config: { type: object, additionalProperties: true }
+        outputs:
+          type: object
+          additionalProperties: { type: string }
+          description: 可选真实沙盒输出，键为评测条目 ID；省略时调用候选模型
+    IterationTaskView:
+      type: object
+      required: [task, rounds]
+      properties:
+        task: { $ref: "#/components/schemas/IterationTask" }
+        rounds:
+          type: array
+          items: { $ref: "#/components/schemas/IterationRound" }
+    IterationRound:
+      type: object
+      required: [id, iteration_task_id, round_no, status, candidate_prompt, candidate_config_json, dimension_comparison_json, diagnosis_json, report_json, tokens_used, created_by, created_at]
+      properties:
+        id: { type: string }
+        iteration_task_id: { type: string }
+        round_no: { type: integer }
+        status: { type: string, enum: [accepted, rejected, failed] }
+        candidate_prompt: { type: string }
+        candidate_config_json: { type: string }
+        baseline_score: { type: number, format: double }
+        candidate_score: { type: number, format: double }
+        dimension_comparison_json: { type: string }
+        diagnosis_json: { type: string }
+        report_json: { type: string }
+        tokens_used: { type: integer }
+        created_by: { type: string }
+        created_at: { type: string, format: date-time }
+        completed_at: { type: string, format: date-time }
+    IterationRoundView:
+      type: object
+      required: [round, results, dimension_comparison, diagnosis, report]
+      properties:
+        round: { $ref: "#/components/schemas/IterationRound" }
+        results:
+          type: array
+          items: { $ref: "#/components/schemas/IterationResult" }
+        dimension_comparison:
+          type: array
+          items: { $ref: "#/components/schemas/IterationDimensionComparison" }
+        diagnosis:
+          type: array
+          items: { $ref: "#/components/schemas/IterationDiagnosis" }
+        report: { type: object, additionalProperties: true }
+    IterationDimensionComparison:
+      type: object
+      required: [key, name, regressed]
+      properties:
+        key: { type: string }
+        name: { type: string }
+        baseline: { type: number, format: double }
+        candidate: { type: number, format: double }
+        delta: { type: number, format: double }
+        regressed: { type: boolean }
+    IterationDiagnosis:
+      type: object
+      required: [dimension, reason]
+      properties:
+        dimension: { type: string }
+        reason: { type: string }
+    IterationResult:
+      type: object
+      required: [id, iteration_round_id, eval_item_id, status, reason, output_text, dimensions_json, evidence_json, revision_feedback, assertion_results_json, evaluation_prompt, judge_model_name, created_at]
+      properties:
+        id: { type: string }
+        iteration_round_id: { type: string }
+        eval_item_id: { type: string }
+        status: { type: string }
+        score: { type: number, format: double }
+        passed: { type: boolean }
+        reason: { type: string }
+        output_text: { type: string }
+        dimensions_json: { type: string }
+        evidence_json: { type: string }
+        revision_feedback: { type: string }
+        assertion_results_json: { type: string }
+        evaluation_prompt: { type: string }
+        judge_model_name: { type: string }
+        created_at: { type: string, format: date-time }
     Id:
       type: string
       description: 资源 ID（雪花 ID 的十进制字符串，避免 JS Number 精度丢失）

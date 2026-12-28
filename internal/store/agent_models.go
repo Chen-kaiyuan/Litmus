@@ -45,6 +45,9 @@ type AgentVersion struct {
 	ConfigSnapshot         string    `json:"config_snapshot"`
 	SkillSnapshot          string    `json:"skill_snapshot"`
 	SkillIDs               []int64   `gorm:"-" json:"skill_ids"`
+	IterationTaskID        *int64    `json:"iteration_task_id"`
+	IterationRoundID       *int64    `json:"iteration_round_id"`
+	IterationScore         *float64  `json:"iteration_score"`
 	CreatedBy              int64     `json:"created_by"`
 	CreatedAt              time.Time `json:"created_at"`
 }
