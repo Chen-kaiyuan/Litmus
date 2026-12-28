@@ -124,7 +124,7 @@ func TestEvaluationHTTPPreviewVersionRunAndIsolation(t *testing.T) {
 	if err := json.Unmarshal(run.Body.Bytes(), &evalRunBody); err != nil || evalRunBody.Run.ID == "" {
 		t.Fatalf("evaluation run id: %v %s", err, run.Body.String())
 	}
-	iterationBody := `{"agent_id":` + strconv.Quote(strconv.FormatInt(agent.ID, 10)) + `,"agent_version":1,"eval_set_id":` + strconv.Quote(setID) + `,"eval_set_version":1,"baseline_eval_run_id":` + strconv.Quote(evalRunBody.Run.ID) + `,"judge_model_id":` + strconv.Quote(strconv.FormatInt(judgeModel.ID, 10)) + `,"name":"sandbox improvement","optimization_target":"preserve evidence","input_artifacts":"doc-v1","max_rounds":2,"token_budget":10000}`
+	iterationBody := `{"agent_id":` + strconv.Quote(strconv.FormatInt(agent.ID, 10)) + `,"agent_version":1,"eval_set_id":` + strconv.Quote(setID) + `,"eval_set_version":1,"baseline_eval_run_id":` + strconv.Quote(evalRunBody.Run.ID) + `,"judge_model_id":` + strconv.Quote(strconv.FormatInt(judgeModel.ID, 10)) + `,"name":"sandbox improvement","optimization_target":"preserve evidence","strategy":"prompt","input_artifacts":"doc-v1","max_rounds":2,"token_budget":10000}`
 	iteration := doJSON(t, engine, http.MethodPost, "/api/v1/projects/"+projectID+"/iteration-tasks", iterationBody, auth)
 	if iteration.Code != http.StatusCreated {
 		t.Fatalf("create iteration=%d %s", iteration.Code, iteration.Body.String())

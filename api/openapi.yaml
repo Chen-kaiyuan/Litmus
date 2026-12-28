@@ -6609,7 +6609,7 @@ components:
         input_artifacts: { type: string }
         input_artifact_sha256: { type: string }
         rubric_snapshot_json: { type: string }
-        strategy: { type: string }
+        strategy: { type: string, enum: [prompt, mixed] }
         low_score_threshold: { type: number, format: double }
         max_rounds: { type: integer }
         token_budget: { type: integer }
@@ -6637,7 +6637,7 @@ components:
         name: { type: string }
         optimization_target: { type: string }
         input_artifacts: { type: string }
-        strategy: { type: string }
+        strategy: { type: string, enum: [prompt, mixed] }
         low_score_threshold: { type: number, format: double }
         max_rounds: { type: integer }
         token_budget: { type: integer }

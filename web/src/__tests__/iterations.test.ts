@@ -62,6 +62,33 @@ describe('iteration API 与页面', () => {
     expect(mocks.request.mock.calls[0][2].body.candidate_config.model_id).toBe('9007199254740993')
   })
 
+  it('真实默认创建表单提交后端接受的 prompt strategy', async () => {
+    const { listEvaluationRuns } = await import('../api/evaluations')
+    vi.mocked(listEvaluationRuns).mockResolvedValue([{ id: '9', agent_id: '7', judge_model_id: '11', status: 'succeeded', score: 90 } as never])
+    mocks.createTask.mockResolvedValue({ id: '5' })
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/projects/:projectId/iterations', component: IterationView }] })
+    await router.push('/projects/1/iterations')
+    await router.isReady()
+    const wrapper = mount(IterationView, { global: { plugins: [router, ElementPlus] } })
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '新建迭代任务')?.trigger('click')
+    await flushPromises()
+    const selects = wrapper.findAllComponents({ name: 'ElSelect' })
+    selects[1].vm.$emit('update:modelValue', '7')
+    selects[2].vm.$emit('update:modelValue', '3')
+    selects[2].vm.$emit('change', '3')
+    await flushPromises()
+    const baselineSelect = wrapper.findAllComponents({ name: 'ElSelect' })[3]
+    baselineSelect.vm.$emit('update:modelValue', '9')
+    const inputs = wrapper.findAllComponents({ name: 'ElInput' })
+    await inputs[0].setValue('默认策略契约')
+    await inputs[1].setValue('提升真实评分')
+    await wrapper.findAll('button').find(button => button.text() === '创建')?.trigger('click')
+    await flushPromises()
+    expect(mocks.createTask).toHaveBeenCalledOnce()
+    expect(mocks.createTask.mock.calls[0][1].strategy).toBe('prompt')
+  })
+
   it('渲染五 tab、真实分数与失败报告，未评分显示空值', async () => {
     const task = { id: '5', project_id: '1', agent_id: '7', name: '改进登录', status: 'ready', optimization_target: '提升测试', input_artifacts: '{}', max_rounds: 3, token_budget: 1000, rounds_used: 1, best_round_no: 1, best_score: 88.5, judge_model_id: '11', baseline_eval_run_id: '9' }
     const round = { id: '13', iteration_task_id: '5', round_no: 1, status: 'accepted', candidate_prompt: 'sandbox', candidate_config_json: '{}', baseline_score: 80, candidate_score: 88.5, tokens_used: 100, dimension_comparison_json: '[]', diagnosis_json: '[]', report_json: '{}' }

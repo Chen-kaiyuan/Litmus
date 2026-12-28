@@ -2858,7 +2858,8 @@ export interface components {
             input_artifacts: string;
             input_artifact_sha256: string;
             rubric_snapshot_json: string;
-            strategy: string;
+            /** @enum {string} */
+            strategy: "prompt" | "mixed";
             /** Format: double */
             low_score_threshold: number;
             max_rounds: number;
@@ -2890,7 +2891,8 @@ export interface components {
             name: string;
             optimization_target: string;
             input_artifacts?: string;
-            strategy?: string;
+            /** @enum {string} */
+            strategy?: "prompt" | "mixed";
             /** Format: double */
             low_score_threshold?: number;
             max_rounds?: number;
