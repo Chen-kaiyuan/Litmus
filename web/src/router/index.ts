@@ -22,6 +22,12 @@ const router = createRouter({
       meta: { requiresAuth: true },
     },
     {
+      path: '/projects/:projectId/evaluations',
+      name: 'project-evaluations',
+      component: () => import('@/views/EvaluationsView.vue'),
+      meta: { requiresAuth: true },
+    },
+    {
       path: '/projects/:projectId/execution-envs',
       name: 'project-execution-envs',
       component: () => import('@/views/ExecutionEnvsView.vue'),

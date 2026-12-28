@@ -3,6 +3,7 @@ module github.com/Chen-kaiyuan/Litmus
 go 1.27.4
 
 require (
+	github.com/expr-lang/expr v1.17.6
 	github.com/getkin/kin-openapi v0.153.0
 	github.com/gin-gonic/gin v1.12.0
 	github.com/glebarez/sqlite v1.11.0

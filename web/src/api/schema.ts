@@ -2597,6 +2597,146 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/evaluations/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 合成评测条目预览（不落库） */
+        post: operations["PreviewEvaluation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/evaluations/import-runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 从运行记录筛选或在线采样创建评测集 */
+        post: operations["ImportEvaluationRuns"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/evaluations/import-cases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 从用例创建评测集 */
+        post: operations["CreateEvaluationFromCases"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{projectId}/eval-sets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 评测集列表 */
+        get: operations["ListEvaluationSets"];
+        put?: never;
+        /** 保存评测集草稿 */
+        post: operations["CreateEvaluationSet"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/eval-sets/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 评测集详情 */
+        get: operations["GetEvaluationSet"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** 编辑评测集草稿与 Rubric */
+        patch: operations["UpdateEvaluationSet"];
+        trace?: never;
+    };
+    "/api/v1/eval-sets/{id}/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 评测集版本列表 */
+        get: operations["ListEvaluationSetVersions"];
+        put?: never;
+        /** 发布评测集版本 */
+        post: operations["PublishEvaluationSetVersion"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/eval-sets/{id}/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 评测运行列表 */
+        get: operations["ListEvaluationRuns"];
+        put?: never;
+        /** 使用独立 judge 执行评分 */
+        post: operations["RunEvaluation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/eval-runs/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 评分结果与证据锚点 */
+        get: operations["GetEvaluationRun"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -5310,6 +5450,243 @@ export interface components {
             sort?: number;
             /** @description 枚举值列表（整体替换，至少 1 个） */
             options?: components["schemas"]["DimensionOption"][];
+        };
+        EvalItemInput: {
+            query: string;
+            expected?: string;
+            context?: string;
+            tags?: string[];
+            source_type?: string;
+            source_ref?: string;
+            source_session_id?: string;
+            source_run_id?: string;
+        };
+        EvalRubricDimension: {
+            key: string;
+            name: string;
+            /** Format: double */
+            weight: number;
+            description: string;
+            prompt: string;
+        };
+        EvalAssertion: {
+            name: string;
+            /** @enum {string} */
+            type: "rule" | "regex" | "json" | "code" | "llm";
+            expression: string;
+        };
+        EvalRubric: {
+            dimensions?: components["schemas"]["EvalRubricDimension"][];
+            assertions?: components["schemas"]["EvalAssertion"][];
+        };
+        EvalSet: {
+            id: string;
+            project_id: string;
+            name: string;
+            description?: string;
+            source: string;
+            agent_id?: string;
+            current_version: number;
+            rubric_json: string;
+            created_by: string;
+            /** Format: date-time */
+            created_at?: string;
+            /** Format: date-time */
+            updated_at?: string;
+        };
+        EvalItem: components["schemas"]["EvalItemInput"] & {
+            id: string;
+            eval_set_id: string;
+            version: number;
+            ordinal: number;
+            tags_json?: string;
+            source_artifacts_json?: string;
+            fingerprint: string;
+            /** Format: date-time */
+            created_at?: string;
+        };
+        EvalSetVersion: {
+            id: string;
+            eval_set_id: string;
+            version: number;
+            item_count: number;
+            source_snapshot_json: string;
+            rubric_json: string;
+            created_by: string;
+            /** Format: date-time */
+            created_at?: string;
+        };
+        EvalSetView: {
+            set: components["schemas"]["EvalSet"];
+            items: components["schemas"]["EvalItem"][];
+            rubric: components["schemas"]["EvalRubric"];
+        };
+        CreateEvalSetInput: {
+            project_id: string;
+            name: string;
+            description?: string;
+            /** @enum {string} */
+            source: "test_cases" | "run_records" | "free_text" | "file" | "requirement" | "online_sampling";
+            agent_id?: string;
+            items: components["schemas"]["EvalItemInput"][];
+            rubric?: components["schemas"]["EvalRubric"];
+        };
+        UpdateEvalSetInput: {
+            name?: string;
+            description?: string;
+            items?: components["schemas"]["EvalItemInput"][];
+            rubric?: components["schemas"]["EvalRubric"];
+        };
+        EvalPreviewInput: {
+            /** @enum {string} */
+            source: "free_text" | "file" | "requirement";
+            text?: string;
+            requirement?: string;
+            file_name?: string;
+            /** Format: byte */
+            data?: string;
+            max_items?: number;
+        };
+        EvalSynthesisAnalysis: {
+            total: number;
+            duplicates: number;
+            boundary_cases: number;
+            exception_cases: number;
+            coverage: {
+                [key: string]: number;
+            };
+            warnings: string[];
+        };
+        EvalPreview: {
+            items: components["schemas"]["EvalItemInput"][];
+            analysis: components["schemas"]["EvalSynthesisAnalysis"];
+        };
+        EvalRunFilter: {
+            project_id: string;
+            agent_id?: string;
+            query?: string;
+            status?: string;
+            task?: string;
+            /** @enum {string} */
+            result?: "succeeded" | "failed" | "canceled" | "timeout";
+            /** Format: date-time */
+            from?: string;
+            /** Format: date-time */
+            to?: string;
+            run_ids?: string[];
+            sample_rate?: number;
+            sample_seed?: string;
+            sample_size?: number;
+            limit?: number;
+        };
+        EvalRunImportInput: {
+            project_id: string;
+            name: string;
+            description?: string;
+            /** @enum {string} */
+            source?: "run_records" | "online_sampling";
+            agent_id?: string;
+            filter: components["schemas"]["EvalRunFilter"];
+            rubric?: components["schemas"]["EvalRubric"];
+        };
+        EvalCaseImportInput: {
+            project_id: string;
+            name: string;
+            description?: string;
+            agent_id?: string;
+            case_ids: string[];
+            rubric?: components["schemas"]["EvalRubric"];
+        };
+        RunEvaluationInput: {
+            agent_id: string;
+            agent_version: number;
+            version?: number;
+            judge_model_id?: string;
+            bindings?: {
+                [key: string]: string;
+            };
+            context_package?: {
+                [key: string]: unknown;
+            };
+            next_agent_id?: string;
+            comparison_of_run_id?: string;
+        };
+        EvalRun: {
+            id: string;
+            project_id: string;
+            eval_set_id: string;
+            eval_set_version_id: string;
+            agent_id: string;
+            agent_version_id: string;
+            judge_model_id: string;
+            judge_model_name: string;
+            status: string;
+            total_count: number;
+            scored_count: number;
+            passed_count: number;
+            system_error_count: number;
+            /** Format: double */
+            score?: number | null;
+            /** Format: double */
+            pass_rate?: number | null;
+            next_agent_id?: string;
+            next_agent_unlocked: boolean;
+            comparison_of_run_id?: string;
+            context_package_json?: string;
+            created_by: string;
+            /** Format: date-time */
+            created_at?: string;
+            /** Format: date-time */
+            completed_at?: string | null;
+        };
+        EvalEvidence: {
+            source_type: string;
+            run_id: string;
+            session_id: string;
+            quote: string;
+            start: number;
+            end: number;
+        };
+        EvalDimensionResult: {
+            key: string;
+            name: string;
+            /** Format: double */
+            score: number;
+            /** Format: double */
+            weight: number;
+            quantile: string;
+            reason: string;
+            evidence: components["schemas"]["EvalEvidence"][];
+        };
+        EvalResult: {
+            id: string;
+            eval_run_id: string;
+            eval_item_id: string;
+            agent_run_id?: string;
+            status: string;
+            /** Format: double */
+            score?: number | null;
+            passed?: boolean | null;
+            reason: string;
+            output_text: string;
+            trace_json?: string;
+            dimensions_json?: string;
+            evidence_json?: string;
+            revision_feedback?: string;
+            assertion_results_json?: string;
+            judge_model_id?: string;
+            judge_model_name?: string;
+            evaluation_prompt?: string;
+            /** Format: date-time */
+            created_at?: string;
+        };
+        EvalResultView: {
+            result: components["schemas"]["EvalResult"];
+            dimensions?: components["schemas"]["EvalDimensionResult"][];
+        };
+        EvalRunView: {
+            run: components["schemas"]["EvalRun"];
+            results: components["schemas"]["EvalResultView"][];
         };
     };
     responses: {
@@ -13280,6 +13657,305 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SkillInfo"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    PreviewEvaluation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EvalPreviewInput"];
+            };
+        };
+        responses: {
+            /** @description 预览与分析 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvalPreview"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    ImportEvaluationRuns: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EvalRunImportInput"];
+            };
+        };
+        responses: {
+            /** @description 已创建 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvalSetView"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    CreateEvaluationFromCases: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EvalCaseImportInput"];
+            };
+        };
+        responses: {
+            /** @description 已创建 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvalSetView"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    ListEvaluationSets: {
+        parameters: {
+            query?: {
+                search?: string;
+                source?: string;
+            };
+            header?: never;
+            path: {
+                projectId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 列表 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvalSet"][];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    CreateEvaluationSet: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateEvalSetInput"];
+            };
+        };
+        responses: {
+            /** @description 已创建 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvalSetView"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    GetEvaluationSet: {
+        parameters: {
+            query?: {
+                version?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 详情 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvalSetView"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    UpdateEvaluationSet: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateEvalSetInput"];
+            };
+        };
+        responses: {
+            /** @description 已保存 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvalSetView"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    ListEvaluationSetVersions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 不可变版本 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvalSetVersion"][];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    PublishEvaluationSetVersion: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 已发布 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvalSetVersion"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    ListEvaluationRuns: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 真实运行结果 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvalRun"][];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    RunEvaluation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunEvaluationInput"];
+            };
+        };
+        responses: {
+            /** @description 已完成评分（可能部分系统错误） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvalRunView"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    GetEvaluationRun: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 运行与逐条评分 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvalRunView"];
                 };
             };
             default: components["responses"]["AgentAPIError"];

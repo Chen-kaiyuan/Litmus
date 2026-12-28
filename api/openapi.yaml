@@ -6228,6 +6228,203 @@ paths:
                 $ref: "#/components/schemas/SkillInfo"
         default:
           $ref: "#/components/responses/AgentAPIError"
+  /api/v1/evaluations/preview:
+    post:
+      tags: [评测]
+      summary: 合成评测条目预览（不落库）
+      operationId: PreviewEvaluation
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EvalPreviewInput" }
+      responses:
+        "200":
+          description: 预览与分析
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EvalPreview" }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+  /api/v1/evaluations/import-runs:
+    post:
+      tags: [评测]
+      summary: 从运行记录筛选或在线采样创建评测集
+      operationId: ImportEvaluationRuns
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EvalRunImportInput" }
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EvalSetView" }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+  /api/v1/evaluations/import-cases:
+    post:
+      tags: [评测]
+      summary: 从用例创建评测集
+      operationId: CreateEvaluationFromCases
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EvalCaseImportInput" }
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EvalSetView" }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+  /api/v1/projects/{projectId}/eval-sets:
+    get:
+      tags: [评测]
+      summary: 评测集列表
+      operationId: ListEvaluationSets
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+        - { name: search, in: query, schema: { type: string } }
+        - { name: source, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: 列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/EvalSet" }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+    post:
+      tags: [评测]
+      summary: 保存评测集草稿
+      operationId: CreateEvaluationSet
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateEvalSetInput" }
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EvalSetView" }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+  /api/v1/eval-sets/{id}:
+    get:
+      tags: [评测]
+      summary: 评测集详情
+      operationId: GetEvaluationSet
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: version, in: query, schema: { type: integer, default: 0 } }
+      responses:
+        "200":
+          description: 详情
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EvalSetView" }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+    patch:
+      tags: [评测]
+      summary: 编辑评测集草稿与 Rubric
+      operationId: UpdateEvaluationSet
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateEvalSetInput" }
+      responses:
+        "200":
+          description: 已保存
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EvalSetView" }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+  /api/v1/eval-sets/{id}/versions:
+    get:
+      tags: [评测]
+      summary: 评测集版本列表
+      operationId: ListEvaluationSetVersions
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: 不可变版本
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/EvalSetVersion" }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+    post:
+      tags: [评测]
+      summary: 发布评测集版本
+      operationId: PublishEvaluationSetVersion
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "201":
+          description: 已发布
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EvalSetVersion" }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+  /api/v1/eval-sets/{id}/runs:
+    get:
+      tags: [评测]
+      summary: 评测运行列表
+      operationId: ListEvaluationRuns
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: 真实运行结果
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/EvalRun" }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+    post:
+      tags: [评测]
+      summary: 使用独立 judge 执行评分
+      operationId: RunEvaluation
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RunEvaluationInput" }
+      responses:
+        "200":
+          description: 已完成评分（可能部分系统错误）
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EvalRunView" }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+  /api/v1/eval-runs/{id}:
+    get:
+      tags: [评测]
+      summary: 评分结果与证据锚点
+      operationId: GetEvaluationRun
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: 运行与逐条评分
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EvalRunView" }
+        default: { $ref: "#/components/responses/AgentAPIError" }
 components:
   responses:
     AgentAPIError:
@@ -10551,6 +10748,263 @@ components:
             $ref: "#/components/schemas/DimensionOption"
 
 # 默认鉴权：两个安全方案任一即可访问（公开接口用 security: [] 显式豁免）
+    EvalItemInput:
+      type: object
+      required: [query]
+      properties:
+        query: { type: string }
+        expected: { type: string }
+        context: { type: string }
+        tags: { type: array, items: { type: string } }
+        source_type: { type: string }
+        source_ref: { type: string }
+        source_session_id: { type: string }
+        source_run_id: { type: string }
+    EvalRubricDimension:
+      type: object
+      required: [key, name, weight, description, prompt]
+      properties:
+        key: { type: string }
+        name: { type: string }
+        weight: { type: number, format: double }
+        description: { type: string }
+        prompt: { type: string }
+    EvalAssertion:
+      type: object
+      required: [name, type, expression]
+      properties:
+        name: { type: string }
+        type: { type: string, enum: [rule, regex, json, code, llm] }
+        expression: { type: string }
+    EvalRubric:
+      type: object
+      properties:
+        dimensions: { type: array, items: { $ref: "#/components/schemas/EvalRubricDimension" } }
+        assertions: { type: array, items: { $ref: "#/components/schemas/EvalAssertion" } }
+    EvalSet:
+      type: object
+      required: [id, project_id, name, source, current_version, rubric_json, created_by]
+      properties:
+        id: { type: string }
+        project_id: { type: string }
+        name: { type: string }
+        description: { type: string }
+        source: { type: string }
+        agent_id: { type: string }
+        current_version: { type: integer }
+        rubric_json: { type: string }
+        created_by: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    EvalItem:
+      allOf:
+        - $ref: "#/components/schemas/EvalItemInput"
+        - type: object
+          required: [id, eval_set_id, version, ordinal, fingerprint]
+          properties:
+            id: { type: string }
+            eval_set_id: { type: string }
+            version: { type: integer }
+            ordinal: { type: integer }
+            tags_json: { type: string }
+            source_artifacts_json: { type: string }
+            fingerprint: { type: string }
+            created_at: { type: string, format: date-time }
+    EvalSetVersion:
+      type: object
+      required: [id, eval_set_id, version, item_count, source_snapshot_json, rubric_json, created_by]
+      properties:
+        id: { type: string }
+        eval_set_id: { type: string }
+        version: { type: integer }
+        item_count: { type: integer }
+        source_snapshot_json: { type: string }
+        rubric_json: { type: string }
+        created_by: { type: string }
+        created_at: { type: string, format: date-time }
+    EvalSetView:
+      type: object
+      required: [set, items, rubric]
+      properties:
+        set: { $ref: "#/components/schemas/EvalSet" }
+        items: { type: array, items: { $ref: "#/components/schemas/EvalItem" } }
+        rubric: { $ref: "#/components/schemas/EvalRubric" }
+    CreateEvalSetInput:
+      type: object
+      required: [project_id, name, source, items]
+      properties:
+        project_id: { type: string }
+        name: { type: string }
+        description: { type: string }
+        source: { type: string, enum: [test_cases, run_records, free_text, file, requirement, online_sampling] }
+        agent_id: { type: string }
+        items: { type: array, items: { $ref: "#/components/schemas/EvalItemInput" } }
+        rubric: { $ref: "#/components/schemas/EvalRubric" }
+    UpdateEvalSetInput:
+      type: object
+      properties:
+        name: { type: string }
+        description: { type: string }
+        items: { type: array, items: { $ref: "#/components/schemas/EvalItemInput" } }
+        rubric: { $ref: "#/components/schemas/EvalRubric" }
+    EvalPreviewInput:
+      type: object
+      required: [source]
+      properties:
+        source: { type: string, enum: [free_text, file, requirement] }
+        text: { type: string }
+        requirement: { type: string }
+        file_name: { type: string }
+        data: { type: string, format: byte }
+        max_items: { type: integer, minimum: 1, maximum: 50 }
+    EvalSynthesisAnalysis:
+      type: object
+      required: [total, duplicates, boundary_cases, exception_cases, coverage, warnings]
+      properties:
+        total: { type: integer }
+        duplicates: { type: integer }
+        boundary_cases: { type: integer }
+        exception_cases: { type: integer }
+        coverage: { type: object, additionalProperties: { type: integer } }
+        warnings: { type: array, items: { type: string } }
+    EvalPreview:
+      type: object
+      required: [items, analysis]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/EvalItemInput" } }
+        analysis: { $ref: "#/components/schemas/EvalSynthesisAnalysis" }
+    EvalRunFilter:
+      type: object
+      required: [project_id]
+      properties:
+        project_id: { type: string }
+        agent_id: { type: string }
+        query: { type: string }
+        status: { type: string }
+        task: { type: string }
+        result: { type: string, enum: [succeeded, failed, canceled, timeout] }
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        run_ids: { type: array, items: { type: string } }
+        sample_rate: { type: number, minimum: 0, maximum: 1 }
+        sample_seed: { type: string }
+        sample_size: { type: integer, minimum: 1, maximum: 50 }
+        limit: { type: integer, minimum: 1, maximum: 50 }
+    EvalRunImportInput:
+      type: object
+      required: [project_id, name, filter]
+      properties:
+        project_id: { type: string }
+        name: { type: string }
+        description: { type: string }
+        source: { type: string, enum: [run_records, online_sampling] }
+        agent_id: { type: string }
+        filter: { $ref: "#/components/schemas/EvalRunFilter" }
+        rubric: { $ref: "#/components/schemas/EvalRubric" }
+    EvalCaseImportInput:
+      type: object
+      required: [project_id, name, case_ids]
+      properties:
+        project_id: { type: string }
+        name: { type: string }
+        description: { type: string }
+        agent_id: { type: string }
+        case_ids: { type: array, items: { type: string } }
+        rubric: { $ref: "#/components/schemas/EvalRubric" }
+    RunEvaluationInput:
+      type: object
+      required: [agent_id, agent_version]
+      properties:
+        agent_id: { type: string }
+        agent_version: { type: integer }
+        version: { type: integer }
+        judge_model_id: { type: string }
+        bindings: { type: object, additionalProperties: { type: string } }
+        context_package: { type: object, additionalProperties: true }
+        next_agent_id: { type: string }
+        comparison_of_run_id: { type: string }
+    EvalRun:
+      type: object
+      required: [id, project_id, eval_set_id, eval_set_version_id, agent_id, agent_version_id, judge_model_id, judge_model_name, status, total_count, scored_count, passed_count, system_error_count, next_agent_unlocked, created_by]
+      properties:
+        id: { type: string }
+        project_id: { type: string }
+        eval_set_id: { type: string }
+        eval_set_version_id: { type: string }
+        agent_id: { type: string }
+        agent_version_id: { type: string }
+        judge_model_id: { type: string }
+        judge_model_name: { type: string }
+        status: { type: string }
+        total_count: { type: integer }
+        scored_count: { type: integer }
+        passed_count: { type: integer }
+        system_error_count: { type: integer }
+        score: { type: number, format: double, nullable: true }
+        pass_rate: { type: number, format: double, nullable: true }
+        next_agent_id: { type: string }
+        next_agent_unlocked: { type: boolean }
+        comparison_of_run_id: { type: string }
+        context_package_json: { type: string }
+        created_by: { type: string }
+        created_at: { type: string, format: date-time }
+        completed_at: { type: string, format: date-time, nullable: true }
+    EvalEvidence:
+      type: object
+      required: [source_type, run_id, session_id, quote, start, end]
+      properties:
+        source_type: { type: string }
+        run_id: { type: string }
+        session_id: { type: string }
+        quote: { type: string }
+        start: { type: integer }
+        end: { type: integer }
+    EvalDimensionResult:
+      type: object
+      required: [key, name, score, weight, quantile, reason, evidence]
+      properties:
+        key: { type: string }
+        name: { type: string }
+        score: { type: number, format: double }
+        weight: { type: number, format: double }
+        quantile: { type: string }
+        reason: { type: string }
+        evidence: { type: array, items: { $ref: "#/components/schemas/EvalEvidence" } }
+    EvalResult:
+      type: object
+      required: [id, eval_run_id, eval_item_id, status, reason, output_text]
+      properties:
+        id: { type: string }
+        eval_run_id: { type: string }
+        eval_item_id: { type: string }
+        agent_run_id: { type: string }
+        status: { type: string }
+        score: { type: number, format: double, nullable: true }
+        passed: { type: boolean, nullable: true }
+        reason: { type: string }
+        output_text: { type: string }
+        trace_json: { type: string }
+        dimensions_json: { type: string }
+        evidence_json: { type: string }
+        revision_feedback: { type: string }
+        assertion_results_json: { type: string }
+        judge_model_id: { type: string }
+        judge_model_name: { type: string }
+        evaluation_prompt: { type: string }
+        created_at: { type: string, format: date-time }
+    EvalResultView:
+      type: object
+      required: [result]
+      properties:
+        result: { $ref: "#/components/schemas/EvalResult" }
+        dimensions: { type: array, items: { $ref: "#/components/schemas/EvalDimensionResult" } }
+    EvalRunView:
+      type: object
+      required: [run, results]
+      properties:
+        run: { $ref: "#/components/schemas/EvalRun" }
+        results: { type: array, items: { $ref: "#/components/schemas/EvalResultView" } }
+
 security:
   - sessionCookie: []
   - personalAccessToken: []
