@@ -196,6 +196,19 @@ func (s *WatchPlanService) Create(actor *Identity, in WatchPlanInput) (*WatchPla
 	return planView(plan), nil
 }
 func (s *WatchPlanService) Update(actor *Identity, id int64, in WatchPlanInput) (*WatchPlanView, error) {
+	if in.ProjectID <= 0 {
+		var existing store.WatchPlan
+		if err := s.db.Where("id = ?", id).First(&existing).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, ErrNotFound
+			}
+			return nil, err
+		}
+		if err := s.authorize(actor, existing.ProjectID); err != nil {
+			return nil, err
+		}
+		in.ProjectID = existing.ProjectID
+	}
 	plan, err := s.getPlan(in.ProjectID, id)
 	if err != nil {
 		return nil, err

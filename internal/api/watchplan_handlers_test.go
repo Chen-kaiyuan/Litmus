@@ -62,20 +62,34 @@ func TestWatchPlanHTTPContractAndExecution(t *testing.T) {
 	if err := json.Unmarshal(created.Body.Bytes(), &plan); err != nil || plan.ID == "" || plan.Name != "night-watch" || plan.AgentID != agentBody.Agent.ID || plan.TestEnvID == "" {
 		t.Fatalf("plan=%+v body=%s err=%v", plan, created.Body.String(), err)
 	}
+	body["name"] = "night-watch-renamed"
+	patched := doSkillJSON(t, router, http.MethodPatch, "/api/v1/watch-plans/"+plan.ID, body, admin)
+	if patched.Code != http.StatusOK {
+		t.Fatalf("patch without project_id=%d %s", patched.Code, patched.Body.String())
+	}
+	var patchBody struct{ ID, Name string }
+	if err := json.Unmarshal(patched.Body.Bytes(), &patchBody); err != nil || patchBody.ID != plan.ID || patchBody.Name != "night-watch-renamed" {
+		t.Fatalf("patch=%s err=%v", patched.Body.String(), err)
+	}
 	listed := doSkillJSON(t, router, http.MethodGet, base, nil, admin)
 	var plans []struct {
 		ID, Name  string
 		AgentID   string `json:"agent_id"`
 		TestEnvID string `json:"test_env_id"`
 	}
-	if err := json.Unmarshal(listed.Body.Bytes(), &plans); err != nil || len(plans) != 1 || plans[0].ID != plan.ID || plans[0].Name != "night-watch" || plans[0].AgentID != agentBody.Agent.ID || plans[0].TestEnvID == "" {
+	if err := json.Unmarshal(listed.Body.Bytes(), &plans); err != nil || len(plans) != 1 || plans[0].ID != plan.ID || plans[0].Name != "night-watch-renamed" || plans[0].AgentID != agentBody.Agent.ID || plans[0].TestEnvID == "" {
 		t.Fatalf("list=%s err=%v", listed.Body.String(), err)
 	}
 	triggered := doSkillJSON(t, router, http.MethodPost, "/api/v1/watch-plans/"+plan.ID+"/trigger", map[string]any{"trigger_type": "webhook", "event_key": "commit-1", "input": map[string]any{"commit": "1"}}, admin)
 	if triggered.Code != http.StatusAccepted {
 		t.Fatalf("trigger=%d %s", triggered.Code, triggered.Body.String())
 	}
-	var run struct{ ID string `json:"id"`; Status string `json:"status"`; AgentSessionID string `json:"agent_session_id"`; AgentRunID string `json:"agent_run_id"` }
+	var run struct {
+		ID             string `json:"id"`
+		Status         string `json:"status"`
+		AgentSessionID string `json:"agent_session_id"`
+		AgentRunID     string `json:"agent_run_id"`
+	}
 	if err := json.Unmarshal(triggered.Body.Bytes(), &run); err != nil || run.ID == "" || run.Status != "running" || run.AgentSessionID == "" || run.AgentRunID == "" {
 		t.Fatalf("run=%+v body=%s err=%v", run, triggered.Body.String(), err)
 	}
