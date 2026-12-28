@@ -185,8 +185,9 @@ func TestAgentPostgresReleaseGate(t *testing.T) {
 	})
 
 	if err := store.Migrate(db); err != nil {
-		t.Fatalf("initial production migration to 31: %v", err)
+		t.Fatalf("initial production migration to 32: %v", err)
 	}
+	runPostgres32Down(t, db)
 	runPostgres31Down(t, db)
 	runPostgres30Down(t, db)
 	runPostgres29Down(t, db)
@@ -196,9 +197,9 @@ func TestAgentPostgresReleaseGate(t *testing.T) {
 	runPostgres25Down(t, db)
 	legacy := seedPostgresLegacyFixture(t, db)
 	if err := store.Migrate(db); err != nil {
-		t.Fatalf("execute production migration path through 000031: %v", err)
+		t.Fatalf("execute production migration path through 000032: %v", err)
 	}
-	assertPostgresVersion(t, db, 31)
+	assertPostgresVersion(t, db, 32)
 	assertPostgresLegacyRow(t, db, legacy)
 	var enabled int64
 	if err := db.Raw("SELECT count(*) FROM projects WHERE case_designer_enabled = TRUE").Scan(&enabled).Error; err != nil {
@@ -648,6 +649,7 @@ func TestAgentPostgresReleaseGate(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	runPostgres32Down(t, db)
 	runPostgres31Down(t, db)
 	runPostgres30Down(t, db)
 	runPostgres29Down(t, db)
@@ -670,11 +672,31 @@ func TestAgentPostgresReleaseGate(t *testing.T) {
 	}
 	assertPostgresCountsEqual(t, beforeDown, snapshotPostgresV1Counts(t, db))
 	if err := store.Migrate(db); err != nil {
-		t.Fatalf("reapply 000031 after down rehearsal: %v", err)
+		t.Fatalf("reapply 000032 after down rehearsal: %v", err)
 	}
-	assertPostgresVersion(t, db, 31)
+	assertPostgresVersion(t, db, 32)
 	assertPostgresCountsEqual(t, beforeDown, snapshotPostgresV1Counts(t, db))
 	assertPostgresLegacyRow(t, db, legacy)
+}
+
+func runPostgres32Down(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	statement, err := migrations.FS.ReadFile("000032_system_audit.down.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec(string(statement)).Error; err != nil {
+			return err
+		}
+		if err := tx.Exec("DELETE FROM schema_migrations").Error; err != nil {
+			return err
+		}
+		return tx.Exec("INSERT INTO schema_migrations (version, dirty) VALUES (31, FALSE)").Error
+	}); err != nil {
+		t.Fatalf("transactional 000032 down: %v", err)
+	}
+	assertPostgresVersion(t, db, 31)
 }
 
 func runPostgres31Down(t *testing.T, db *gorm.DB) {

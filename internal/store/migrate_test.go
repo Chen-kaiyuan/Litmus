@@ -35,6 +35,7 @@ func TestCustomAIModelMigrationPortableSchema(t *testing.T) {
 		{"000030_vault_worker.up.sql", "registration_token_hash TEXT NOT NULL"},
 		{"000031_watchplans.up.sql", "creator_principal_json TEXT NOT NULL"},
 		{"000031_watchplans.up.sql", "evidence_json TEXT NOT NULL"},
+		{"000032_system_audit.up.sql", "request_id TEXT NOT NULL DEFAULT ''"},
 	} {
 		sql, err := migrations.FS.ReadFile(tc.path)
 		if err != nil {
@@ -92,8 +93,8 @@ func TestMigrateSQLite(t *testing.T) {
 	if err := db.Raw("SELECT version FROM schema_migrations").Scan(&version).Error; err != nil {
 		t.Fatalf("读取迁移版本失败: %v", err)
 	}
-	if version != 31 {
-		t.Errorf("迁移版本 = %d, 期望 31", version)
+	if version != 32 {
+		t.Errorf("迁移版本 = %d, 期望 32", version)
 	}
 
 	var mode string
@@ -119,8 +120,8 @@ func TestAgentControlPlaneMigration(t *testing.T) {
 		if err := db.Raw("SELECT version FROM schema_migrations").Scan(&version).Error; err != nil {
 			t.Fatal(err)
 		}
-		if version != 31 {
-			t.Fatalf("迁移版本 = %d, 期望 31", version)
+		if version != 32 {
+			t.Fatalf("迁移版本 = %d, 期望 32", version)
 		}
 		for _, table := range []string{"agents", "agent_versions", "agent_sessions", "agent_runs", "agent_events", "pending_actions", "agent_session_files"} {
 			if !db.Migrator().HasTable(table) {
@@ -240,7 +241,7 @@ func TestAgentControlPlaneMigration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := m.Steps(-6); err != nil {
+		if err := m.Steps(-7); err != nil {
 			t.Fatal(err)
 		}
 		var version int
@@ -635,7 +636,10 @@ func TestMigrateBackfillsProjectCode(t *testing.T) {
 		t.Fatal("code 唯一索引未生效：重复 P01 更新成功")
 	}
 
-	// 先回滚 000031、000030、000029、000028、000027，再回滚 000026、000025。
+	// 先回滚 000032、000031、000030、000029、000028、000027，再回滚 000026、000025。
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("回滚 000032 失败: %v", err)
+	}
 	if err := m.Steps(-1); err != nil {
 		t.Fatalf("回滚 000031 失败: %v", err)
 	}
@@ -795,8 +799,8 @@ func TestIterationMigrationAndSnowflakeIDs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Steps(-3); err != nil {
-		t.Fatalf("回滚 000031 through 000029: %v", err)
+	if err := m.Steps(-4); err != nil {
+		t.Fatalf("回滚 000032 through 000029: %v", err)
 	}
 	for _, table := range []string{"iteration_results", "iteration_rounds", "iteration_tasks"} {
 		if db.Migrator().HasTable(table) {

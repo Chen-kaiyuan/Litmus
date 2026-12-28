@@ -5037,6 +5037,45 @@ paths:
                 $ref: "#/components/schemas/AgentVersionInfo"
         default:
           $ref: "#/components/responses/AgentAPIError"
+  /api/v1/projects/{projectId}/audit/overview:
+    get:
+      operationId: GetAuditOverview
+      tags: [Audit]
+      summary: 项目跨模块运行总览
+      parameters:
+      - $ref: '#/components/parameters/PathProjectId'
+      - {name: from, in: query, required: false, schema: {type: string, format: date-time}}
+      - {name: to, in: query, required: false, schema: {type: string, format: date-time}}
+      responses:
+        '200':
+          description: 运行总览
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AuditOverview'}
+        default:
+          $ref: '#/components/responses/AgentAPIError'
+  /api/v1/projects/{projectId}/audit/events:
+    get:
+      operationId: ListAuditEvents
+      tags: [Audit]
+      summary: 全局搜索项目操作与运行流水
+      parameters:
+      - $ref: '#/components/parameters/PathProjectId'
+      - {name: source, in: query, required: false, schema: {type: string, enum: ['', http, security, agent, watch, evaluation, iteration]}}
+      - {name: status, in: query, required: false, schema: {type: string}}
+      - {name: q, in: query, required: false, schema: {type: string}}
+      - {name: from, in: query, required: false, schema: {type: string, format: date-time}}
+      - {name: to, in: query, required: false, schema: {type: string, format: date-time}}
+      - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
+      - {name: offset, in: query, required: false, schema: {type: integer, minimum: 0, default: 0}}
+      responses:
+        '200':
+          description: 审计事件分页
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AuditEventPage'}
+        default:
+          $ref: '#/components/responses/AgentAPIError'
   /api/v1/projects/{projectId}/watch-plans:
     get:
       tags:
@@ -8213,6 +8252,57 @@ components:
           type: integer
         error_message:
           type: string
+    AuditEvent:
+      type: object
+      required: [id, source, action, resource_type, resource_id, before_summary, after_summary, details, request_id, status, session_id, run_id, occurred_at]
+      properties:
+        id: {type: string}
+        source: {type: string, enum: [http, security, agent, watch, evaluation, iteration]}
+        action: {type: string}
+        actor_id: {type: string}
+        actor_name: {type: string}
+        resource_type: {type: string}
+        resource_id: {type: string}
+        before_summary: {type: string}
+        after_summary: {type: string}
+        details: {type: object, additionalProperties: true}
+        request_id: {type: string}
+        status: {type: string}
+        session_id: {type: string}
+        run_id: {type: string}
+        occurred_at: {type: string, format: date-time}
+    AuditEventPage:
+      type: object
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/AuditEvent'}
+        limit: {type: integer}
+        offset: {type: integer}
+        total: {type: integer, format: int64}
+    AuditOverviewCount:
+      type: object
+      required: [source, succeeded, failed, waiting, rolled_back, total]
+      properties:
+        source: {type: string}
+        succeeded: {type: integer, format: int64}
+        failed: {type: integer, format: int64}
+        waiting: {type: integer, format: int64}
+        rolled_back: {type: integer, format: int64}
+        total: {type: integer, format: int64}
+    AuditOverview:
+      type: object
+      required: [succeeded, failed, waiting, rolled_back, total, by_source]
+      properties:
+        succeeded: {type: integer, format: int64}
+        failed: {type: integer, format: int64}
+        waiting: {type: integer, format: int64}
+        rolled_back: {type: integer, format: int64}
+        total: {type: integer, format: int64}
+        by_source:
+          type: array
+          items: {$ref: '#/components/schemas/AuditOverviewCount'}
     WatchEvidenceInput:
       type: object
       required:

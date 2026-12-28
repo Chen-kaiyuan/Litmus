@@ -1773,6 +1773,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{projectId}/audit/overview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 项目跨模块运行总览 */
+        get: operations["GetAuditOverview"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{projectId}/audit/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 全局搜索项目操作与运行流水 */
+        get: operations["ListAuditEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{projectId}/watch-plans": {
         parameters: {
             query?: never;
@@ -4022,6 +4056,60 @@ export interface components {
             };
             candidate_version?: number;
             error_message?: string;
+        };
+        AuditEvent: {
+            id: string;
+            /** @enum {string} */
+            source: "http" | "security" | "agent" | "watch" | "evaluation" | "iteration";
+            action: string;
+            actor_id?: string;
+            actor_name?: string;
+            resource_type: string;
+            resource_id: string;
+            before_summary: string;
+            after_summary: string;
+            details: {
+                [key: string]: unknown;
+            };
+            request_id: string;
+            status: string;
+            session_id: string;
+            run_id: string;
+            /** Format: date-time */
+            occurred_at: string;
+        };
+        AuditEventPage: {
+            items: components["schemas"]["AuditEvent"][];
+            limit: number;
+            offset: number;
+            /** Format: int64 */
+            total: number;
+        };
+        AuditOverviewCount: {
+            source: string;
+            /** Format: int64 */
+            succeeded: number;
+            /** Format: int64 */
+            failed: number;
+            /** Format: int64 */
+            waiting: number;
+            /** Format: int64 */
+            rolled_back: number;
+            /** Format: int64 */
+            total: number;
+        };
+        AuditOverview: {
+            /** Format: int64 */
+            succeeded: number;
+            /** Format: int64 */
+            failed: number;
+            /** Format: int64 */
+            waiting: number;
+            /** Format: int64 */
+            rolled_back: number;
+            /** Format: int64 */
+            total: number;
+            by_source: components["schemas"]["AuditOverviewCount"][];
         };
         WatchEvidenceInput: {
             evidence: {
@@ -13160,6 +13248,63 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AgentVersionInfo"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    GetAuditOverview: {
+        parameters: {
+            query?: {
+                from?: string;
+                to?: string;
+            };
+            header?: never;
+            path: {
+                projectId: components["parameters"]["PathProjectId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 运行总览 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditOverview"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    ListAuditEvents: {
+        parameters: {
+            query?: {
+                source?: "" | "http" | "security" | "agent" | "watch" | "evaluation" | "iteration";
+                status?: string;
+                q?: string;
+                from?: string;
+                to?: string;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                projectId: components["parameters"]["PathProjectId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 审计事件分页 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditEventPage"];
                 };
             };
             default: components["responses"]["AgentAPIError"];

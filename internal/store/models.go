@@ -97,6 +97,8 @@ type AuditLog struct {
 	Path       string `gorm:"size:512"`
 	Action     string `gorm:"size:64"`
 	StatusCode int
+	ProjectID  *int64
+	RequestID  string `gorm:"size:128;not null;default:''"`
 	IP         string `gorm:"size:64"`
 	UserAgent  string `gorm:"size:512"`
 	CreatedAt  time.Time

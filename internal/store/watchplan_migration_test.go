@@ -22,8 +22,8 @@ func TestWatchPlanMigrationAndSnowflakeIDs(t *testing.T) {
 	if err := db.Raw("SELECT version FROM schema_migrations").Scan(&version).Error; err != nil {
 		t.Fatal(err)
 	}
-	if version != 31 {
-		t.Fatalf("version=%d want 31", version)
+	if version != 32 {
+		t.Fatalf("version=%d want 32", version)
 	}
 	plan := WatchPlan{ProjectID: 1, AgentID: 2, TestEnvID: 3, Name: "night", TriggerType: "cron", ScheduleType: "cron", CronExpression: "0 0 * * *", Timezone: "UTC", WorkerLabelsJSON: "[]", QualityGate: true, CreatedBy: 1, CreatorPrincipalJSON: `{"user_id":1,"source":"web","session_id":"s"}`}
 	if err := db.Create(&plan).Error; err != nil {
@@ -40,7 +40,7 @@ func TestWatchPlanMigrationAndSnowflakeIDs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Steps(-1); err != nil {
+	if err := m.Steps(-2); err != nil {
 		t.Fatal(err)
 	}
 	for _, table := range []string{"watch_runs", "watch_plans"} {
