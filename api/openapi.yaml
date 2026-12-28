@@ -6555,6 +6555,311 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/AgentVersionInfo" }
         default: { $ref: "#/components/responses/AgentAPIError" }
+  /api/v1/projects/{projectId}/vault/secrets:
+    get:
+      summary: 项目 Vault 列表
+      operationId: ListVaultSecrets
+      parameters: [{ $ref: "#/components/parameters/PathProjectId" }]
+      responses:
+        "200":
+          description: 仅返回脱敏凭据
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/VaultSecretView" } }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+      x-litmus-resource: envs
+      x-litmus-scope: read
+    post:
+      summary: 创建 Vault 凭据
+      operationId: CreateVaultSecret
+      parameters: [{ $ref: "#/components/parameters/PathProjectId" }]
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: "#/components/schemas/CreateVaultSecretInput" } }
+      responses:
+        "201":
+          description: 创建成功
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/VaultSecretView" } }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+      x-litmus-resource: envs
+      x-litmus-scope: write
+  /api/v1/vault/secrets/{id}:
+    get:
+      summary: Vault 凭据详情
+      operationId: GetVaultSecret
+      parameters: [{ $ref: "#/components/parameters/IdPathParam" }]
+      responses:
+        "200":
+          description: 脱敏详情
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/VaultSecretView" } }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+      x-litmus-resource: envs
+      x-litmus-scope: read
+    patch:
+      summary: 更新 Vault 元数据
+      operationId: UpdateVaultSecret
+      parameters: [{ $ref: "#/components/parameters/IdPathParam" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                description: { type: string }
+                target_url_patterns: { type: array, items: { type: string } }
+                rotation_interval_days: { type: integer, minimum: 0 }
+      responses:
+        "200":
+          description: 更新成功
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/VaultSecretView" } }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+      x-litmus-resource: envs
+      x-litmus-scope: write
+    delete:
+      summary: 删除 Vault 凭据
+      operationId: DeleteVaultSecret
+      parameters: [{ $ref: "#/components/parameters/IdPathParam" }]
+      responses:
+        "204": { description: 删除成功 }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+      x-litmus-resource: envs
+      x-litmus-scope: write
+  /api/v1/vault/secrets/{id}/rotate:
+    post:
+      summary: 轮换 Vault 明文
+      operationId: RotateVaultSecret
+      parameters: [{ $ref: "#/components/parameters/IdPathParam" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [value]
+              properties: { value: { type: string, minLength: 1, writeOnly: true } }
+      responses:
+        "200":
+          description: 轮换成功
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/VaultSecretView" } }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+      x-litmus-resource: envs
+      x-litmus-scope: write
+  /api/v1/vault/secrets/{id}/inject:
+    post:
+      summary: 测试 Vault 白名单请求注入
+      operationId: InjectVaultSecret
+      parameters: [{ $ref: "#/components/parameters/IdPathParam" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [target_url]
+              properties:
+                target_url: { type: string, format: uri }
+                method: { type: string, default: GET }
+                headers: { type: object, additionalProperties: { type: string } }
+                body: { type: string }
+      responses:
+        "200":
+          description: 仅返回允许状态、请求头名称与版本，不返回明文或完整请求头
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/VaultInjectionView" } }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+      x-litmus-resource: envs
+      x-litmus-scope: read
+  /api/v1/vault/secrets/{id}/grant:
+    put:
+      summary: 设置 Vault 共享授权
+      operationId: SetVaultGrant
+      parameters: [{ $ref: "#/components/parameters/IdPathParam" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_id]
+              properties: { user_id: { type: string, pattern: "^[0-9]+$" } }
+      responses:
+        "200":
+          description: 授权成功
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/VaultSecretView" } }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+      x-litmus-resource: envs
+      x-litmus-scope: write
+    delete:
+      summary: 撤销 Vault 共享授权
+      operationId: DeleteVaultGrant
+      parameters: [{ $ref: "#/components/parameters/IdPathParam" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_id]
+              properties: { user_id: { type: string, pattern: "^[0-9]+$" } }
+      responses:
+        "200":
+          description: 撤销成功
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/VaultSecretView" } }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+      x-litmus-resource: envs
+      x-litmus-scope: write
+  /api/v1/projects/{projectId}/workers:
+    get:
+      summary: Worker 列表
+      operationId: ListWorkers
+      parameters: [{ $ref: "#/components/parameters/PathProjectId" }]
+      responses:
+        "200":
+          description: Worker 列表
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/WorkerView" } }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+      x-litmus-resource: envs
+      x-litmus-scope: read
+    post:
+      summary: 创建 Worker 注册凭据
+      operationId: CreateWorker
+      parameters: [{ $ref: "#/components/parameters/PathProjectId" }]
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: "#/components/schemas/CreateWorkerInput" } }
+      responses:
+        "201":
+          description: 创建成功，仅本次返回注册 Token
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/WorkerView" } }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+      x-litmus-resource: envs
+      x-litmus-scope: write
+  /api/v1/worker/registration:
+    post:
+      summary: Worker 注册
+      operationId: RegisterWorker
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: "#/components/schemas/WorkerRegistrationInput" } }
+      responses:
+        "200":
+          description: 注册成功
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/WorkerView" } }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+  /api/v1/worker/heartbeat:
+    post:
+      summary: Worker 心跳
+      operationId: HeartbeatWorker
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: "#/components/schemas/WorkerHeartbeatInput" } }
+      responses:
+        "200":
+          description: 心跳成功
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/WorkerView" } }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+  /api/v1/workers/{id}:
+    get:
+      summary: Worker 详情
+      operationId: GetWorker
+      parameters: [{ $ref: "#/components/parameters/IdPathParam" }]
+      responses:
+        "200":
+          description: Worker 详情
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/WorkerView" } }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+      x-litmus-resource: envs
+      x-litmus-scope: read
+    patch:
+      summary: 启停 Worker
+      operationId: SetWorkerEnabled
+      parameters: [{ $ref: "#/components/parameters/IdPathParam" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              properties: { enabled: { type: boolean } }
+      responses:
+        "200":
+          description: 状态已更新
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/WorkerView" } }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+      x-litmus-resource: envs
+      x-litmus-scope: write
+  /api/v1/workers/{id}/upgrade:
+    post:
+      summary: 启动 Worker 滚动升级
+      operationId: StartWorkerUpgrade
+      parameters: [{ $ref: "#/components/parameters/IdPathParam" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [target_version]
+              properties: { target_version: { type: string, minLength: 1 } }
+      responses:
+        "200":
+          description: 升级进入 rolling，完成以心跳版本为准
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/WorkerView" } }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+      x-litmus-resource: envs
+      x-litmus-scope: write
+  /api/v1/projects/{projectId}/security-audits:
+    get:
+      summary: 项目安全审计
+      operationId: ListSecurityAudits
+      parameters:
+        - { $ref: "#/components/parameters/PathProjectId" }
+        - { name: resource_type, in: query, schema: { type: string } }
+        - { name: resource_id, in: query, schema: { type: string, pattern: "^[0-9]+$" } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
+      responses:
+        "200":
+          description: 安全审计列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id: { type: string }
+                    project_id: { type: string }
+                    actor_user_id: { type: string }
+                    action: { type: string }
+                    resource_type: { type: string }
+                    resource_id: { type: string }
+                    request_id: { type: string }
+                    details: { type: object, additionalProperties: true }
+                    created_at: { type: string }
+        default: { $ref: "#/components/responses/AgentAPIError" }
+      x-litmus-resource: envs
+      x-litmus-scope: read
 components:
   responses:
     AgentAPIError:
@@ -6592,6 +6897,95 @@ components:
       scheme: bearer
       description: PAT 明文，形如 litmus_<32位随机>；按 scope 鉴权，不能访问全局管理接口或签发新 PAT；已吊销或不存在的令牌一律 401
   schemas:
+    VaultSecretView:
+      type: object
+      properties:
+        id: { type: string }
+        project_id: { type: string }
+        name: { type: string }
+        type: { type: string, enum: [bearer, api_key, header, basic] }
+        scope: { type: string, enum: [private, shared] }
+        description: { type: string }
+        target_url_patterns: { type: array, items: { type: string } }
+        masked_value: { type: string }
+        header_name: { type: string }
+        version: { type: integer }
+        status: { type: string }
+        created_by: { type: string }
+        last_rotated_at: { type: string, nullable: true }
+        rotation_interval_days: { type: integer }
+        next_rotation_at: { type: string, nullable: true }
+        rotation_due: { type: boolean }
+        created_at: { type: string }
+        updated_at: { type: string }
+    VaultInjectionView:
+      type: object
+      properties:
+        secret_id: { type: string }
+        version: { type: integer }
+        allowed: { type: boolean }
+        header_name: { type: string }
+    CreateVaultSecretInput:
+      type: object
+      required: [name, target_url_patterns, value]
+      properties:
+        name: { type: string, minLength: 1 }
+        type: { type: string, enum: [bearer, api_key, header, basic], default: bearer }
+        scope: { type: string, enum: [private, shared], default: private }
+        description: { type: string }
+        target_url_patterns: { type: array, items: { type: string } }
+        value: { type: string, minLength: 1, writeOnly: true }
+        header_name: { type: string }
+        rotation_interval_days: { type: integer, minimum: 0, default: 90 }
+    CreateWorkerInput:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1 }
+        labels: { type: array, items: { type: string } }
+        agent_ids: { type: array, items: { type: string, pattern: "^[0-9]+$" } }
+    WorkerView:
+      type: object
+      properties:
+        id: { type: string }
+        project_id: { type: string }
+        name: { type: string }
+        registration_token: { type: string, description: 仅创建时返回一次 }
+        enabled: { type: boolean }
+        status: { type: string }
+        hostname: { type: string }
+        version: { type: string }
+        environment_info: { type: object, additionalProperties: { type: string } }
+        capabilities: { type: array, items: { type: string } }
+        running_tasks: { type: integer }
+        waiting_tasks: { type: integer }
+        labels: { type: array, items: { type: string } }
+        agent_ids: { type: array, items: { type: string } }
+        upgrade_status: { type: string }
+        upgrade_target_version: { type: string }
+        callback_url: { type: string }
+        last_heartbeat_at: { type: string, nullable: true }
+        created_at: { type: string }
+        updated_at: { type: string }
+    WorkerRegistrationInput:
+      type: object
+      required: [token]
+      properties:
+        token: { type: string, minLength: 1, writeOnly: true }
+        hostname: { type: string }
+        version: { type: string }
+        environment_info: { type: object, additionalProperties: { type: string } }
+        capabilities: { type: array, items: { type: string } }
+        callback_url: { type: string, format: uri }
+    WorkerHeartbeatInput:
+      type: object
+      required: [token]
+      properties:
+        token: { type: string, minLength: 1, writeOnly: true }
+        running_tasks: { type: integer, minimum: 0 }
+        waiting_tasks: { type: integer, minimum: 0 }
+        status: { type: string, enum: [online, idle, executing] }
+        version: { type: string }
     IterationTask:
       type: object
       required: [id, project_id, agent_id, baseline_version_id, eval_set_id, eval_set_version_id, baseline_eval_run_id, judge_model_id, name, optimization_target, input_artifacts, input_artifact_sha256, rubric_snapshot_json, strategy, low_score_threshold, max_rounds, token_budget, tokens_used, status, drift_detected, drift_message, created_by, created_at, updated_at]

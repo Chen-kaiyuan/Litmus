@@ -117,8 +117,8 @@ func TestAgentControlPlaneMigration(t *testing.T) {
 		if err := db.Raw("SELECT version FROM schema_migrations").Scan(&version).Error; err != nil {
 			t.Fatal(err)
 		}
-		if version != 29 {
-			t.Fatalf("迁移版本 = %d, 期望 29", version)
+		if version != 30 {
+			t.Fatalf("迁移版本 = %d, 期望 30", version)
 		}
 		for _, table := range []string{"agents", "agent_versions", "agent_sessions", "agent_runs", "agent_events", "pending_actions", "agent_session_files"} {
 			if !db.Migrator().HasTable(table) {
@@ -238,7 +238,7 @@ func TestAgentControlPlaneMigration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := m.Steps(-4); err != nil {
+		if err := m.Steps(-5); err != nil {
 			t.Fatal(err)
 		}
 		var version int
@@ -790,8 +790,8 @@ func TestIterationMigrationAndSnowflakeIDs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Steps(-1); err != nil {
-		t.Fatalf("回滚 000029: %v", err)
+	if err := m.Steps(-2); err != nil {
+		t.Fatalf("回滚 000030 and 000029: %v", err)
 	}
 	for _, table := range []string{"iteration_results", "iteration_rounds", "iteration_tasks"} {
 		if db.Migrator().HasTable(table) {

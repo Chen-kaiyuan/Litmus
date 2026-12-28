@@ -8,19 +8,22 @@ import (
 
 // VaultSecret stores only ciphertext; plaintext and token material never enter JSON.
 type VaultSecret struct {
-	ID                  int64      `gorm:"primaryKey" json:"id"`
-	ProjectID           int64      `json:"project_id"`
-	Name                string     `json:"name"`
-	Type                string     `gorm:"column:secret_type" json:"type"`
-	Scope               string     `json:"scope"`
-	AllowedPatternsJSON string     `json:"allowed_patterns_json"`
-	Ciphertext          string     `json:"-"`
-	Version             int        `json:"version"`
-	Status              string     `json:"status"`
-	CreatedBy           int64      `json:"created_by"`
-	LastRotatedAt       *time.Time `json:"last_rotated_at"`
-	CreatedAt           time.Time  `json:"created_at"`
-	UpdatedAt           time.Time  `json:"updated_at"`
+	ID                   int64      `gorm:"primaryKey" json:"id"`
+	ProjectID            int64      `json:"project_id"`
+	Name                 string     `json:"name"`
+	Type                 string     `gorm:"column:secret_type" json:"type"`
+	HeaderName           string     `json:"header_name"`
+	Scope                string     `json:"scope"`
+	Description          string     `json:"description"`
+	AllowedPatternsJSON  string     `json:"allowed_patterns_json"`
+	Ciphertext           string     `json:"-"`
+	Version              int        `json:"version"`
+	Status               string     `json:"status"`
+	RotationIntervalDays int        `json:"rotation_interval_days"`
+	CreatedBy            int64      `json:"created_by"`
+	LastRotatedAt        *time.Time `json:"last_rotated_at"`
+	CreatedAt            time.Time  `json:"created_at"`
+	UpdatedAt            time.Time  `json:"updated_at"`
 }
 
 func (v *VaultSecret) BeforeCreate(_ *gorm.DB) error {
@@ -51,11 +54,11 @@ type Worker struct {
 	Name                  string     `json:"name"`
 	Hostname              string     `json:"hostname"`
 	Version               string     `json:"version"`
-	EnvironmentInfoJSON   string     `json:"environment_info_json"`
-	CapabilitiesJSON      string     `json:"capabilities_json"`
+	EnvironmentInfoJSON   string     `json:"-"`
+	CapabilitiesJSON      string     `json:"-"`
 	CallbackURL           string     `json:"callback_url"`
-	LabelsJSON            string     `json:"labels_json"`
-	AgentIDsJSON          string     `json:"agent_ids_json"`
+	LabelsJSON            string     `json:"-"`
+	AgentIDsJSON          string     `json:"-"`
 	RegistrationTokenHash string     `json:"-"`
 	Enabled               bool       `json:"enabled"`
 	Status                string     `json:"status"`

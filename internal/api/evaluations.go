@@ -105,9 +105,16 @@ func evalWriteJSON(c *gin.Context, status int, input any) {
 		switch typed := value.(type) {
 		case map[string]any:
 			for key, child := range typed {
-				if number, ok := child.(json.Number); ok && (key == "id" || strings.HasSuffix(key, "_id")) {
+				if number, ok := child.(json.Number); ok && (key == "id" || key == "created_by" || key == "actor_user_id" || strings.HasSuffix(key, "_id")) {
 					typed[key] = number.String()
 					continue
+				}
+				if values, ok := child.([]any); ok && strings.HasSuffix(key, "_ids") {
+					for index, item := range values {
+						if number, ok := item.(json.Number); ok {
+							values[index] = number.String()
+						}
+					}
 				}
 				stringify(child)
 			}

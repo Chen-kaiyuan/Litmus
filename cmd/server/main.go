@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"io/fs"
@@ -194,6 +196,11 @@ func main() {
 
 	gin.SetMode(gin.ReleaseMode)
 	iterationModelResolver := evaluationJudgeProvider(db, integrationHolders.ModelGateway)
+	vaultKey, err := vaultEncryptionKey()
+	if err != nil {
+		slog.Error("初始化 Vault 密钥失败", "err", err)
+		os.Exit(1)
+	}
 	engine := gin.New()
 	// Audit 位于 Recovery 之外层：panic 被恢复后的 500 也能留审计痕
 	engine.Use(middleware.RequestLogger(), middleware.Audit(db), gin.Recovery())
@@ -207,6 +214,8 @@ func main() {
 		Skills:      service.NewSkillsService(db),
 		Evaluations: service.NewEvaluationService(db, iterationModelResolver),
 		Iterations:  service.NewIterationService(db, iterationModelResolver),
+		Vault:       service.NewVaultService(db, vaultKey),
+		Workers:     service.NewWorkerService(db),
 		Dashboards:  dashboardSvc, JobRoles: jobRoleSvc, Settings: settingsSvc,
 		CodeAnalyses: codeAnalysisSvc, CodeDims: codeDimSvc, LarkAuth: larkAuthSvc,
 		Agents: agentSvc, Sessions: agentSessionSvc, Runs: agentRunSvc, Actions: pendingActionSvc,
@@ -256,6 +265,22 @@ func main() {
 		slog.Error("服务退出", "err", exitErr)
 		os.Exit(1)
 	}
+}
+
+func vaultEncryptionKey() ([]byte, error) {
+	value := strings.TrimSpace(os.Getenv("LITMUS_VAULT_ENCRYPTION_KEY"))
+	if value == "" {
+		// 未配置时保留服务启动能力，Vault 写操作会明确返回 unavailable。
+		return nil, nil
+	}
+	if decoded, err := hex.DecodeString(value); err == nil && len(decoded) == 32 {
+		return decoded, nil
+	}
+	decoded, err := base64.StdEncoding.DecodeString(value)
+	if err != nil || len(decoded) != 32 {
+		return nil, errors.New("LITMUS_VAULT_ENCRYPTION_KEY 必须是 32 字节的 hex 或 base64")
+	}
+	return decoded, nil
 }
 
 // registerStatic 挂载内嵌前端静态资源（web/dist），未命中文件时回退 index.html（SPA 路由）。
