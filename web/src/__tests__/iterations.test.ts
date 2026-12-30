@@ -26,7 +26,7 @@ vi.mock('../api/iterations', () => ({
   applyIterationRound: mocks.apply,
 }))
 vi.mock('../api/agents', () => ({ listAgentCatalog: vi.fn().mockResolvedValue([{ id: '7', name: '生产 Agent', latest_version: 1 }]) }))
-vi.mock('../api/evaluations', () => ({ listEvaluationSets: vi.fn().mockResolvedValue([{ id: '3', name: 'set' }]), listEvaluationRuns: vi.fn().mockResolvedValue([]) }))
+vi.mock('../api/evaluations', () => ({ listEvaluationSets: vi.fn().mockResolvedValue([{ id: '3', name: 'set' }]), listEvaluationRuns: vi.fn().mockResolvedValue([]), getEvaluationRun: vi.fn().mockResolvedValue({ bindings: [] }) }))
 vi.mock('element-plus', async () => {
   const actual = await vi.importActual<typeof import('element-plus')>('element-plus')
   return { ...actual, ElMessage: { success: vi.fn(), error: vi.fn(), warning: vi.fn() }, ElMessageBox: { confirm: vi.fn() } }

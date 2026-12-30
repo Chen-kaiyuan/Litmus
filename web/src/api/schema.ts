@@ -6509,6 +6509,8 @@ export interface components {
             source: string;
             agent_id?: string;
             current_version: number;
+            /** Format: int64 */
+            item_count?: number;
             rubric_json: string;
             created_by: string;
             /** Format: date-time */
@@ -6706,9 +6708,21 @@ export interface components {
             result: components["schemas"]["EvalResult"];
             dimensions?: components["schemas"]["EvalDimensionResult"][];
         };
+        EvalRunBinding: {
+            id: string;
+            eval_run_id: string;
+            eval_item_id: string;
+            session_id: string;
+            agent_run_id: string;
+            session_status: string;
+            output_text: string;
+            /** Format: date-time */
+            created_at: string;
+        };
         EvalRunView: {
             run: components["schemas"]["EvalRun"];
             results: components["schemas"]["EvalResultView"][];
+            bindings: components["schemas"]["EvalRunBinding"][];
         };
     };
     responses: {
