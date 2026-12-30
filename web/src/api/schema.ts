@@ -3576,6 +3576,39 @@ export interface components {
             endpoint: string;
             secret_ref?: string;
         };
+        AgentV21TrendPoint: {
+            /** Format: date */
+            date: string;
+            /** Format: int64 */
+            runs: number;
+        };
+        AgentV21Overview: {
+            agent: {
+                id: string;
+                project_id: string;
+                name: string;
+                kind: string;
+                description: string;
+                enabled: boolean;
+                current_version: number;
+                /** Format: date-time */
+                created_at?: string;
+                /** Format: date-time */
+                updated_at?: string;
+            } & {
+                [key: string]: unknown;
+            };
+            /** Format: double */
+            score: number | null;
+            /** Format: int64 */
+            runs_total: number;
+            /** Format: int64 */
+            runs_7d: number;
+            trend: components["schemas"]["AgentV21TrendPoint"][];
+            tool_count: number;
+            skill_count: number;
+            model_name: string;
+        };
         AgentV21VersionRequest: {
             system_prompt: string;
             /** Format: int64 */
@@ -14159,7 +14192,7 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        [key: string]: unknown;
+                        items: components["schemas"]["AgentV21Overview"][];
                     };
                 };
             };

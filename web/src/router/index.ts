@@ -64,6 +64,12 @@ const router = createRouter({
       meta: { requiresAuth: true },
     },
     {
+      path: '/projects/:projectId/agent-sessions/new',
+      name: 'agent-session-new',
+      component: () => import('@/views/case-designer/SessionListView.vue'),
+      meta: { requiresAuth: true },
+    },
+    {
       path: '/projects/:projectId/agent-sessions/:sessionId',
       name: 'agent-session-detail',
       component: () => import('@/views/case-designer/SessionWorkspaceView.vue'),

@@ -70,6 +70,15 @@ const installingId = ref('')
 const mountForm = reactive({ agentId: '', skillId: '' })
 const mounting = ref(false)
 
+function mountCount(skillID: string): number {
+  return mounts.value.filter((mount) => String(mount.skill_id) === String(skillID)).length
+}
+
+function openMount(skill: Skill): void {
+  mountForm.skillId = skill.id
+  activeTab.value = 'mounts'
+}
+
 watch(projectId, () => void boot(), { immediate: true })
 
 async function boot(): Promise<void> {
@@ -371,7 +380,7 @@ async function installMarket(entry: SkillMarketEntry, version?: number): Promise
         <h1><el-tag size="small">{{ projectsStore.current?.code }}</el-tag> Skills 技能包</h1>
         <p>从知识库提炼的领域检查清单 · 版本化 · 挂载到 Agent（单版本 ≤ 20 MB / 200 文件）</p>
       </div>
-      <el-button v-if="canWrite" type="primary" @click="openEditor()">新建技能包</el-button>
+      <div class="page-actions"><el-button v-if="canWrite" type="primary" @click="router.push(`/projects/${projectId}/knowledge`)">从知识库提炼</el-button><el-button v-if="canWrite" @click="openEditor()">新建技能包</el-button></div>
     </div>
 
     <div class="toolbar">
@@ -388,7 +397,7 @@ async function installMarket(entry: SkillMarketEntry, version?: number): Promise
 
     <el-tabs v-model="activeTab" class="skills-tabs">
       <el-tab-pane label="我的技能包" name="mine">
-        <div v-loading="loading" class="card-grid">
+        <div v-loading="loading" class="card-grid skill-card-grid">
           <el-empty v-if="!loading && skills.length === 0" description="暂无技能包" />
           <el-card v-for="skill in skills" :key="skill.id" shadow="hover" class="skill-card">
             <div class="card-title">
@@ -397,12 +406,13 @@ async function installMarket(entry: SkillMarketEntry, version?: number): Promise
             </div>
             <code class="stable-id">{{ skill.id }}</code>
             <p class="description">{{ skill.description || '暂无简述' }}</p>
-            <p class="meta">当前 v{{ skill.current_version }} · 更新于 {{ formatDateTime(skill.updated_at) }}</p>
+            <p class="meta">当前 v{{ skill.current_version }} · 挂载 {{ mountCount(skill.id) }} · 更新于 {{ formatDateTime(skill.updated_at) }}</p>
             <p v-if="skill.from" class="from">来源：{{ skill.from }}</p>
             <div class="card-actions">
               <el-button size="small" @click="openDetail(skill)">详情</el-button>
               <el-button v-if="canWrite" size="small" type="primary" plain @click="openEditor(skill)">编辑新版本</el-button>
               <el-button size="small" @click="onDownload(skill)">下载</el-button>
+              <el-button v-if="canWrite" size="small" type="primary" @click="openMount(skill)">挂载</el-button>
             </div>
           </el-card>
         </div>
@@ -633,6 +643,10 @@ async function installMarket(entry: SkillMarketEntry, version?: number): Promise
 .search-input { width: 320px; }
 .skills-tabs { padding: 0 16px 16px; background: #fff; border: 1px solid #e5e6eb; border-radius: 6px; }
 .card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; min-height: 120px; }
+.skill-card-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.page-actions { display: flex; gap: 10px; }
+@media (max-width: 1100px) { .skill-card-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 720px) { .skill-card-grid { grid-template-columns: 1fr; } }
 .card-title { justify-content: space-between; }
 .card-title h3 { margin: 0; font-size: 16px; }
 .stable-id { display: block; margin-top: 8px; color: #86909c; font-size: 11px; overflow-wrap: anywhere; }

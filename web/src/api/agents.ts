@@ -15,6 +15,24 @@ export interface AgentCatalogItem {
   current_version: number
   created_at: string
   updated_at: string
+  score?: number | null
+  runs_total?: number
+  runs_7d?: number
+  tool_count?: number
+  skill_count?: number
+  model_name?: string
+  trend?: Array<{ date: string; runs: number }>
+}
+
+export interface AgentOverviewResponse {
+  agent: AgentCatalogItem
+  score?: number | null
+  runs_total?: number
+  runs_7d?: number
+  tool_count?: number
+  skill_count?: number
+  model_name?: string
+  trend?: Array<{ date: string; runs: number }>
 }
 
 export interface AgentMCPConfig {
@@ -74,8 +92,10 @@ export type AgentTrialResult = components['schemas']['AgentV21TrialResponse']
 export async function listAgentCatalog(projectId: string, q = '', includeDisabled = true): Promise<AgentCatalogItem[]> {
   const params = new URLSearchParams({ include_disabled: String(includeDisabled) })
   if (q) params.set('q', q)
-  const response = await request<ListEnvelope<AgentCatalogItem>>('GET', `/projects/${projectId}/agent-catalog?${params.toString()}`)
-  return unwrapItems(response)
+  const response = await request<ListEnvelope<AgentCatalogItem | AgentOverviewResponse>>('GET', `/projects/${projectId}/agent-catalog?${params.toString()}`)
+  return unwrapItems(response).map((item) => 'agent' in item
+    ? { ...item.agent, score: item.score, runs_total: item.runs_total, runs_7d: item.runs_7d, tool_count: item.tool_count, skill_count: item.skill_count, model_name: item.model_name, trend: item.trend }
+    : item)
 }
 
 export function createAgent(projectId: string, body: AgentConfigInput): Promise<AgentDetail> {
