@@ -5784,7 +5784,15 @@ paths:
         - $ref: "#/components/parameters/PathProjectId"
         - {name: kind, in: query, required: false, schema: {type: string}}
       responses:
-        "200": {description: Agent 概览列表, content: {application/json: {schema: {type: object, additionalProperties: true}}}}
+        "200":
+          description: Agent 概览列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: {type: array, items: {$ref: "#/components/schemas/AgentV21Overview"}}
         default: {$ref: "#/components/responses/AgentAPIError"}
     post:
       summary: 新建 Agent 并生成不可变 v1
@@ -7541,6 +7549,39 @@ components:
         name: {type: string}
         endpoint: {type: string}
         secret_ref: {type: string}
+    AgentV21TrendPoint:
+      type: object
+      required: [date, runs]
+      properties:
+        date: {type: string, format: date}
+        runs: {type: integer, format: int64}
+      additionalProperties: false
+    AgentV21Overview:
+      type: object
+      required: [agent, score, runs_total, runs_7d, trend, tool_count, skill_count, model_name]
+      properties:
+        agent:
+          type: object
+          required: [id, project_id, name, kind, description, enabled, current_version]
+          properties:
+            id: {type: string}
+            project_id: {type: string}
+            name: {type: string}
+            kind: {type: string}
+            description: {type: string}
+            enabled: {type: boolean}
+            current_version: {type: integer}
+            created_at: {type: string, format: date-time}
+            updated_at: {type: string, format: date-time}
+          additionalProperties: true
+        score: {type: number, format: double, nullable: true}
+        runs_total: {type: integer, format: int64}
+        runs_7d: {type: integer, format: int64}
+        trend: {type: array, items: {$ref: "#/components/schemas/AgentV21TrendPoint"}}
+        tool_count: {type: integer}
+        skill_count: {type: integer}
+        model_name: {type: string}
+      additionalProperties: false
     AgentV21VersionRequest:
       type: object
       required: [system_prompt, model_id, tool_policies]

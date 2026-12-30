@@ -1,434 +1,71 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { ElMessage } from 'element-plus'
-import { useI18n } from 'vue-i18n'
-import { useRouter } from 'vue-router'
-
-import { errorMessage, getOverview } from '@/api/litmus'
-import type { OverviewResponse, OverviewTodoItem } from '@/api/types'
-import { useAuthStore } from '@/stores/auth'
-import { useHealthStore } from '@/stores/health'
+import { useRoute } from 'vue-router'
+import { listAgentCatalog, type AgentCatalogItem } from '@/api/agents'
+import { listAgentSessions, listPendingActions } from '@/api/caseDesigner'
+import { getIterationRound, listIterationTasks } from '@/api/iterations'
+import { errorMessage } from '@/api/http'
 import { useProjectsStore } from '@/stores/projects'
-import { formatDateTime } from '@/utils/format'
-import { defectSeverityTagType, defectStatusTagType } from '@/utils/defects'
 
-// 工作台首页：全局概览（GET /dashboard/overview 按可见项目聚合）+ 我的待办表格 +
-// 快捷入口 + 最近项目卡片。不引图表库，Element Plus 组件组合（参考 DashboardView 风格）。
-const { t } = useI18n()
-const router = useRouter()
-const auth = useAuthStore()
-const health = useHealthStore()
+const route = useRoute()
 const projects = useProjectsStore()
+const projectId = computed(() => String(route.params.projectId ?? projects.current?.id ?? ''))
+const loading = ref(false)
+const error = ref('')
+const agents = ref<AgentCatalogItem[]>([])
+const sessions = ref<Array<Record<string, unknown>>>([])
+const approvals = ref<Array<Record<string, unknown>>>([])
+const iterationLift = ref<number | null>(null)
+const activeCount = computed(() => sessions.value.filter((item) => ['queued', 'running', 'requires_action', 'waiting_approval'].includes(String(item.status))).length)
+const quality = computed(() => agents.value.filter((item) => item.score !== null && item.score !== undefined).sort((a, b) => Number(b.score) - Number(a.score)))
+const recentSessions = computed(() => sessions.value.slice(0, 6))
 
-const overview = ref<OverviewResponse | null>(null)
-
-const userName = computed(() => {
-  const u = auth.user
-  return u ? u.display_name || u.username : ''
-})
-
-const statusText = computed(() =>
-  t(health.status === 'ok' ? 'home.ok' : health.status === 'error' ? 'home.error' : 'home.unknown'),
-)
-
-const healthTagType = computed(() =>
-  health.status === 'ok' ? 'success' : health.status === 'error' ? 'danger' : 'info',
-)
-
-// 当前日期（长格式：2026年12月4日 星期五）
-const today = new Date().toLocaleDateString('zh-CN', {
-  year: 'numeric',
-  month: 'long',
-  day: 'numeric',
-  weekday: 'long',
-})
-
-const todoItems = computed<OverviewTodoItem[]>(() => overview.value?.my_todo ?? [])
-
-/** 最近项目：activeProjectId 对应项目排首位，最多 6 张 */
-const recentProjects = computed(() => {
-  const list = projects.list
-  const activeId = projects.activeProjectId
-  if (!activeId) return list.slice(0, 6)
-  const first = list.find((p) => p.id === activeId)
-  const rest = list.filter((p) => p.id !== activeId)
-  return first ? [first, ...rest].slice(0, 6) : rest.slice(0, 6)
-})
-
-const hasActiveProject = computed(() => projects.activeProjectId !== null)
-
-onMounted(() => {
-  void health.check()
-  void projects.fetchList() // 已有缓存则复用（store 内防抖）
-  void fetchOverview()
-})
-
-async function fetchOverview(): Promise<void> {
+async function load(): Promise<void> {
+  if (!projectId.value) return
+  loading.value = true; error.value = ''
   try {
-    overview.value = await getOverview()
-  } catch (err) {
-    ElMessage.error(errorMessage(err))
-  }
+    const [agentList, sessionPage, iterationTasks] = await Promise.all([
+      listAgentCatalog(projectId.value), listAgentSessions(projectId.value, { limit: 50 }), listIterationTasks(projectId.value),
+    ])
+    agents.value = agentList
+    sessions.value = sessionPage.items as Array<Record<string, unknown>>
+    const actionLists = await Promise.all(sessionPage.items.slice(0, 20).map(async (item) => {
+      const session = item as unknown as Record<string, unknown>
+      const actions = await listPendingActions(String(session.id))
+      return actions.filter((action) => action.status === 'pending').map((action) => ({ ...action, session_name: session.name ?? session.title ?? session.id, session_id: session.id }))
+    }))
+    approvals.value = actionLists.flat()
+    const month = new Date().toISOString().slice(0, 7)
+    const completed = iterationTasks.filter((task) => String(task.created_at).startsWith(month) && task.best_round_id)
+    const rounds = await Promise.all(completed.map((task) => getIterationRound(String(task.id), String(task.best_round_id)).catch(() => null)))
+    const deltas = rounds.flatMap((round) => {
+      const result = round?.round
+      return result && typeof result.candidate_score === 'number' && typeof result.baseline_score === 'number' ? [result.candidate_score - result.baseline_score] : []
+    })
+    iterationLift.value = deltas.length ? deltas.reduce((sum, value) => sum + value, 0) / deltas.length : null
+  } catch (err) { error.value = errorMessage(err) } finally { loading.value = false }
 }
-
-/** 待办行点击直达缺陷详情 */
-function goDefect(row: OverviewTodoItem): void {
-  void router.push({ name: 'defect-detail', params: { projectId: row.project_id, defectId: row.id } })
-}
-
-/** 进入当前项目用例库；未选项目时跳项目列表（先选项目） */
-function goActiveCases(): void {
-  const id = projects.activeProjectId
-  if (id) void router.push({ name: 'project-cases', params: { projectId: id } })
-  else void router.push({ name: 'projects' })
-}
-
-/** AI 生成用例：生成向导入口在用例库页，跳当前项目用例库 */
-function goAiCases(): void {
-  const id = projects.activeProjectId
-  if (id) void router.push({ name: 'project-cases', params: { projectId: id } })
-}
-
-function goNewDefect(): void {
-  const id = projects.activeProjectId
-  if (id) void router.push({ name: 'project-defects', params: { projectId: id } })
-}
-
-function goNewPlan(): void {
-  const id = projects.activeProjectId
-  if (id) void router.push({ name: 'project-plans', params: { projectId: id } })
-}
-
-function goProjects(): void {
-  void router.push({ name: 'projects' })
-}
-
-function goCases(projectId: string): void {
-  void router.push({ name: 'project-cases', params: { projectId } })
-}
-
-async function onLogout(): Promise<void> {
-  await auth.logout()
-  await router.push({ name: 'login' })
-}
+onMounted(() => void load())
 </script>
 
 <template>
-  <div class="workbench-page">
-    <!-- 顶部条：欢迎 + 身份 + 日期；右侧后端健康 + 退出登录 -->
-    <div class="workbench-head">
-      <div class="head-left">
-        <h1>{{ t('home.welcome', { name: userName }) }}</h1>
-        <el-tag v-if="auth.user?.job_role" size="small" type="info" effect="plain" disable-transitions>
-          {{ auth.user.job_role }}
-        </el-tag>
-        <span class="head-date">{{ today }}</span>
-      </div>
-      <div class="head-right">
-        <el-tooltip :content="t('home.endpoint')" placement="bottom">
-          <el-tag :type="healthTagType" size="small" disable-transitions>{{ statusText }}</el-tag>
-        </el-tooltip>
-        <el-button text @click="onLogout">{{ t('home.logout') }}</el-button>
-      </div>
+  <div class="workbench" v-loading="loading">
+    <header class="workbench-head"><div><h1>工作台</h1><p>{{ projects.current?.name || '当前项目' }} · Agent 测试工作的实时控制面</p></div><span class="sub">评分、审批与提升均来自真实运行数据</span></header>
+    <el-alert v-if="error" :title="error" type="error" :closable="false" />
+    <section class="kpi-grid">
+      <el-card><div class="kpi"><span>活跃会话</span><strong>{{ activeCount }}</strong><small>排队、运行及待审批</small></div></el-card>
+      <el-card><div class="kpi"><span>待我审批</span><strong>{{ approvals.length }}</strong><small>需要人工决定的工具动作</small></div></el-card>
+      <el-card><div class="kpi"><span>测试 Agents</span><strong>{{ agents.length }}</strong><small>{{ agents.filter((agent) => agent.enabled).length }} 个已启用</small></div></el-card>
+      <el-card><div class="kpi"><span>本月自迭代提升</span><strong>{{ iterationLift === null ? '—' : `${iterationLift >= 0 ? '+' : ''}${iterationLift.toFixed(1)}` }}</strong><small>最佳轮次优化前后平均分</small></div></el-card>
+    </section>
+    <div class="workbench-grid">
+      <el-card class="quality-card"><template #header><div class="section-head"><h2>Agent 质量榜</h2><a :href="`/projects/${projectId}/agents`">全部 Agents</a></div></template><div v-for="agent in quality" :key="agent.id" class="quality-row"><div class="quality-name"><span class="agent-dot">{{ agent.name.slice(0, 1) }}</span><div><strong>{{ agent.name }}</strong><small>v{{ agent.current_version }} · {{ agent.runs_total ?? 0 }} 次运行</small></div><b>{{ agent.score }}</b></div><div class="quality-progress" :style="{ '--score': `${agent.score}%` }"><i :style="{ width: `${agent.score}%` }"></i></div></div><el-empty v-if="!quality.length && !loading" description="暂无真实评分" /></el-card>
+      <el-card class="approval-card"><template #header><div class="section-head"><h2>待我审批</h2><span>{{ approvals.length }}</span></div></template><a v-for="action in approvals.slice(0, 6)" :key="String(action.id)" class="approval-row" :href="`/projects/${projectId}/agent-sessions/${action.session_id}`"><div><strong>{{ action.tool_name }}</strong><small>{{ action.session_name }}</small></div><el-tag type="warning">{{ action.action || '审批' }}</el-tag></a><el-empty v-if="!approvals.length && !loading" description="暂无待审批动作" /></el-card>
     </div>
-
-    <!-- 统计卡行：项目 / 用例 / 缺陷（未关闭）/ 测试计划 / 我的待办 -->
-    <div v-loading="!overview" class="stats-grid">
-      <el-card shadow="never" class="stat-card">
-        <div class="stat-value">{{ overview?.projects_count ?? '—' }}</div>
-        <div class="stat-label">{{ t('home.stats.projects') }}</div>
-      </el-card>
-      <el-card shadow="never" class="stat-card">
-        <div class="stat-value">{{ overview?.cases_count ?? '—' }}</div>
-        <div class="stat-label">{{ t('home.stats.cases') }}</div>
-      </el-card>
-      <el-card shadow="never" class="stat-card">
-        <div class="stat-value">{{ overview?.defects_count ?? '—' }}</div>
-        <div class="stat-label">{{ t('home.stats.defects') }}</div>
-        <div class="stat-sub">{{ t('home.stats.defectsOpen', { n: overview?.defects_open_count ?? 0 }) }}</div>
-      </el-card>
-      <el-card shadow="never" class="stat-card">
-        <div class="stat-value">{{ overview?.plans_count ?? '—' }}</div>
-        <div class="stat-label">{{ t('home.stats.plans') }}</div>
-      </el-card>
-      <el-card shadow="never" class="stat-card">
-        <div class="stat-value">{{ todoItems.length }}</div>
-        <div class="stat-label">{{ t('home.stats.todo') }}</div>
-      </el-card>
-    </div>
-
-    <!-- 中部两栏：我的待办表格 + 快捷入口 -->
-    <el-row :gutter="16" class="panel-row">
-      <el-col :xs="24" :md="16">
-        <el-card shadow="never" class="panel-card">
-          <template #header>
-            <div class="card-head">
-              <span>{{ t('home.todo.cardTitle') }}</span>
-              <span class="card-head-extra">{{ t('home.todo.total', { n: todoItems.length }) }}</span>
-            </div>
-          </template>
-          <el-table
-            :data="todoItems"
-            size="small"
-            class="todo-table"
-            row-class-name="todo-row"
-            @row-click="goDefect"
-          >
-            <template #empty>
-              <el-empty :description="t('home.todo.empty')" :image-size="60" />
-            </template>
-            <el-table-column :label="t('home.todo.severity')" width="80">
-              <template #default="{ row }">
-                <el-tag size="small" :type="defectSeverityTagType(row.severity)" disable-transitions>
-                  {{ row.severity }}
-                </el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column :label="t('home.todo.status')" width="100">
-              <template #default="{ row }">
-                <el-tag size="small" :type="defectStatusTagType(row.status)" disable-transitions>
-                  {{ t(`defects.status.${row.status}`) }}
-                </el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column :label="t('home.todo.project')" width="180">
-              <template #default="{ row }">
-                <el-tag size="small" disable-transitions>{{ row.project_code }}</el-tag>
-                <span class="todo-project-name">{{ row.project_name }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column :label="t('home.todo.title')" min-width="200" show-overflow-tooltip>
-              <template #default="{ row }">{{ row.title }}</template>
-            </el-table-column>
-            <el-table-column :label="t('home.todo.updatedAt')" width="160">
-              <template #default="{ row }">{{ formatDateTime(row.updated_at) }}</template>
-            </el-table-column>
-          </el-table>
-        </el-card>
-      </el-col>
-      <el-col :xs="24" :md="8">
-        <el-card shadow="never" class="panel-card">
-          <template #header>{{ t('home.quick.title') }}</template>
-          <div class="quick-list">
-            <el-button type="primary" plain @click="goActiveCases">
-              {{ t('home.quick.cases') }}
-            </el-button>
-            <el-tooltip :disabled="hasActiveProject" :content="t('home.needProject')" placement="top">
-              <span class="quick-item-wrap">
-                <el-button :disabled="!hasActiveProject" @click="goAiCases">
-                  {{ t('home.quick.aiCases') }}
-                </el-button>
-              </span>
-            </el-tooltip>
-            <el-tooltip :disabled="hasActiveProject" :content="t('home.needProject')" placement="top">
-              <span class="quick-item-wrap">
-                <el-button :disabled="!hasActiveProject" @click="goNewDefect">
-                  {{ t('home.quick.newDefect') }}
-                </el-button>
-              </span>
-            </el-tooltip>
-            <el-tooltip :disabled="hasActiveProject" :content="t('home.needProject')" placement="top">
-              <span class="quick-item-wrap">
-                <el-button :disabled="!hasActiveProject" @click="goNewPlan">
-                  {{ t('home.quick.newPlan') }}
-                </el-button>
-              </span>
-            </el-tooltip>
-            <el-button plain @click="goProjects">{{ t('home.quick.projects') }}</el-button>
-          </div>
-        </el-card>
-      </el-col>
-    </el-row>
-
-    <!-- 底部：最近项目卡片网格 -->
-    <el-card shadow="never" class="section-card">
-      <template #header>{{ t('home.recent.title') }}</template>
-      <el-empty
-        v-if="!projects.listLoading && recentProjects.length === 0"
-        :description="t('home.recent.empty')"
-        :image-size="60"
-      />
-      <el-row v-else :gutter="16">
-        <el-col v-for="p in recentProjects" :key="p.id" :xs="12" :sm="8" :md="4">
-          <div class="recent-card">
-            <div class="recent-head">
-              <el-tag size="small" disable-transitions>{{ p.code }}</el-tag>
-            </div>
-            <div class="recent-name">{{ p.name }}</div>
-            <p class="recent-desc">{{ p.description || '—' }}</p>
-            <el-link type="primary" :underline="false" @click="goCases(p.id)">
-              {{ t('home.recent.enter') }} →
-            </el-link>
-          </div>
-        </el-col>
-      </el-row>
-    </el-card>
+    <el-card><template #header><div class="section-head"><h2>最近会话</h2><a :href="`/projects/${projectId}/agent-sessions`">全部会话</a></div></template><div class="session-table"><div class="session-row session-row--head"><span>任务</span><span>Agent</span><span>状态</span><span>消息</span></div><a v-for="session in recentSessions" :key="String(session.id)" class="session-row" :href="`/projects/${projectId}/agent-sessions/${session.id}`"><span>{{ session.name || session.title || session.id }}</span><span>{{ session.agent_name || session.agent_id }}</span><span><el-tag size="small">{{ session.status }}</el-tag></span><span>{{ session.message_count ?? '—' }}</span></a><el-empty v-if="!recentSessions.length && !loading" description="暂无测试会话" /></div></el-card>
   </div>
 </template>
 
 <style scoped>
-.workbench-page {
-  max-width: 1200px;
-  margin: 0 auto;
-}
-
-/* ===== 顶部条 ===== */
-.workbench-head {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 16px;
-}
-
-.head-left {
-  display: flex;
-  gap: 10px;
-  align-items: center;
-  min-width: 0;
-}
-
-.head-left h1 {
-  margin: 0;
-  font-size: 20px;
-  white-space: nowrap;
-}
-
-.head-date {
-  font-size: 13px;
-  color: #86909c;
-  white-space: nowrap;
-}
-
-.head-right {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  white-space: nowrap;
-}
-
-/* ===== 统计卡行（grid 自适应 5 列） ===== */
-.stats-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-  gap: 16px;
-  margin-bottom: 16px;
-  min-height: 100px;
-}
-
-.stat-card {
-  border: 1px solid #e5e6eb;
-  border-radius: 6px;
-}
-
-.stat-card :deep(.el-card__body) {
-  padding: 16px;
-}
-
-.stat-value {
-  font-size: 28px;
-  font-weight: 700;
-  line-height: 1.2;
-}
-
-.stat-label {
-  margin-top: 6px;
-  font-size: 13px;
-  color: #4e5969;
-}
-
-.stat-sub {
-  margin-top: 2px;
-  font-size: 12px;
-  color: #86909c;
-}
-
-/* ===== 中部两栏 ===== */
-.panel-row {
-  margin-bottom: 16px;
-}
-
-.panel-card {
-  border: 1px solid #e5e6eb;
-  border-radius: 6px;
-}
-
-.card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.card-head-extra {
-  font-size: 13px;
-  font-weight: normal;
-  color: #86909c;
-}
-
-.todo-table {
-  width: 100%;
-}
-
-.todo-table :deep(.todo-row) {
-  cursor: pointer;
-}
-
-.todo-project-name {
-  margin-left: 6px;
-  font-size: 13px;
-  color: #4e5969;
-}
-
-/* ===== 快捷入口（纵向按钮组） ===== */
-.quick-list {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.quick-list :deep(.el-button) {
-  width: 100%;
-  margin: 0;
-}
-
-.quick-item-wrap {
-  display: block;
-  width: 100%;
-}
-
-/* ===== 最近项目卡片 ===== */
-.section-card {
-  border: 1px solid #e5e6eb;
-  border-radius: 6px;
-}
-
-.recent-card {
-  padding: 12px;
-  margin-bottom: 16px;
-  background: #f7f8fa;
-  border: 1px solid #e5e6eb;
-  border-radius: 6px;
-}
-
-.recent-head {
-  margin-bottom: 8px;
-}
-
-.recent-name {
-  overflow: hidden;
-  font-size: 15px;
-  font-weight: 600;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.recent-desc {
-  height: 20px;
-  margin: 6px 0 10px;
-  overflow: hidden;
-  font-size: 13px;
-  color: #86909c;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
+.workbench{display:grid;gap:18px;color:#202436}.workbench-head,.section-head,.quality-name,.approval-row{display:flex;align-items:center;justify-content:space-between;gap:12px}.workbench-head h1{margin:0 0 6px;font-size:22px}.workbench-head p,.sub{margin:0;color:#7a8199;font-size:13px}.kpi-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}.kpi{display:grid;gap:7px}.kpi span{font-size:13px;color:#646b80}.kpi strong{font-size:28px;color:#202436}.kpi small{color:#9298aa}.workbench-grid{display:grid;grid-template-columns:1.3fr 1fr;gap:16px}.section-head h2{margin:0;font-size:16px}.section-head a{color:#5566e5;text-decoration:none;font-size:13px}.quality-row{margin:16px 0}.quality-name{justify-content:flex-start}.quality-name>div{display:grid;gap:3px;flex:1}.quality-name small{color:#8a90a3}.quality-name b{color:#5566e5}.agent-dot{display:grid;place-items:center;width:34px;height:34px;border-radius:10px;background:#eef0ff;color:#5566e5}.quality-progress{height:7px;overflow:hidden;border-radius:9px;background:#edf0f6}.quality-progress i{display:block;height:100%;border-radius:inherit;background:#5566e5}.approval-row{padding:12px 0;border-bottom:1px solid #edf0f6;color:#343a50;text-decoration:none}.approval-row>div{display:grid;gap:3px}.approval-row small{color:#8a90a3}.session-table{display:grid}.session-row{display:grid;grid-template-columns:2fr 1fr 1fr .5fr;gap:12px;align-items:center;padding:12px 8px;border-bottom:1px solid #edf0f6;color:#343a50;text-decoration:none}.session-row--head{color:#8a90a3;font-size:12px}@media(max-width:1000px){.kpi-grid{grid-template-columns:repeat(2,1fr)}.workbench-grid{grid-template-columns:1fr}}@media(max-width:620px){.kpi-grid{grid-template-columns:1fr}.session-row{grid-template-columns:1.5fr 1fr 1fr}.session-row>*:last-child{display:none}}
 </style>

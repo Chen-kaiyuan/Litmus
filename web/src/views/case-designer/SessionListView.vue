@@ -101,6 +101,7 @@ async function boot(): Promise<void> {
       && env.projects.some((project) => project.project_id === requestedProjectId),
     )
     versionsByAgent.value = Object.fromEntries(versionEntries)
+    if (route.query.create === '1') openCreate()
   } catch (err) {
     if (isCurrent()) error.value = errorMessage(err)
   } finally {
