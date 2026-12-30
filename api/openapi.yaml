@@ -7611,6 +7611,7 @@ components:
         status: {type: string, enum: [ready, offline, error, maintenance]}
         executor_type: {type: string}
         vault_ref: {type: string}
+        network: {type: array, items: {type: string}, description: 环境快照中的网络白名单主机}
     Error:
       type: object
       required:
@@ -9278,6 +9279,19 @@ components:
           example: 2
         created_by:
           $ref: "#/components/schemas/Id"
+        source:
+          type: string
+          enum: [manual, agent, ai_generation]
+          nullable: true
+        source_agent_id:
+          type: string
+          nullable: true
+        agent_session_id:
+          type: string
+          nullable: true
+        agent_run_id:
+          type: string
+          nullable: true
         created_at:
           type: string
           format: date-time

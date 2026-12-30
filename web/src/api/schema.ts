@@ -3637,6 +3637,8 @@ export interface components {
             status?: "ready" | "offline" | "error" | "maintenance";
             executor_type?: string;
             vault_ref?: string;
+            /** @description 环境快照中的网络白名单主机 */
+            network?: string[];
         };
         Error: {
             /**
@@ -4721,6 +4723,11 @@ export interface components {
              */
             version: number;
             created_by: components["schemas"]["Id"];
+            /** @enum {string|null} */
+            source?: "manual" | "agent" | "ai_generation" | null;
+            source_agent_id?: string | null;
+            agent_session_id?: string | null;
+            agent_run_id?: string | null;
             /**
              * Format: date-time
              * @description 创建时间

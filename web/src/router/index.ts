@@ -8,7 +8,7 @@ const router = createRouter({
   routes: [
     { path: '/', name: 'home', component: HomeView, meta: { requiresAuth: true } },
     { path: '/login', name: 'login', component: () => import('@/views/LoginView.vue') },
-    { path: '/projects', name: 'projects', component: () => import('@/views/ProjectsView.vue'), meta: { requiresAuth: true } },
+    // 项目通过导航内选择器切换，不再暴露 V1 项目管理页面。
     {
       path: '/projects/:projectId/cases',
       name: 'project-cases',
@@ -43,6 +43,12 @@ const router = createRouter({
       path: '/projects/:projectId/audit',
       name: 'project-audit',
       component: () => import('@/views/AuditView.vue'),
+      meta: { requiresAuth: true },
+    },
+    {
+      path: '/projects/:projectId/workers',
+      name: 'project-workers',
+      component: () => import('@/views/WorkersView.vue'),
       meta: { requiresAuth: true },
     },
     {
@@ -82,12 +88,6 @@ const router = createRouter({
       meta: { requiresAuth: true },
     },
     {
-      path: '/projects/:projectId/plans',
-      name: 'project-plans',
-      component: () => import('@/views/PlansView.vue'),
-      meta: { requiresAuth: true },
-    },
-    {
       path: '/projects/:projectId/knowledge',
       name: 'project-knowledge',
       component: () => import('@/views/KnowledgeView.vue'),
@@ -122,36 +122,6 @@ const router = createRouter({
       name: 'project-code-settings',
       component: () => import('@/views/CodeAnalysisSettingsView.vue'),
       meta: { requiresAuth: true, requiresAdmin: true },
-    },
-    {
-      path: '/projects/:projectId/dashboard',
-      name: 'project-dashboard',
-      component: () => import('@/views/DashboardView.vue'),
-      meta: { requiresAuth: true },
-    },
-    {
-      path: '/projects/:projectId/defects',
-      name: 'project-defects',
-      component: () => import('@/views/DefectsView.vue'),
-      meta: { requiresAuth: true },
-    },
-    {
-      path: '/projects/:projectId/defects/:defectId',
-      name: 'defect-detail',
-      component: () => import('@/views/DefectDetailView.vue'),
-      meta: { requiresAuth: true },
-    },
-    {
-      path: '/projects/:projectId/defect-drafts',
-      name: 'project-defect-drafts',
-      component: () => import('@/views/DefectDraftsView.vue'),
-      meta: { requiresAuth: true },
-    },
-    {
-      path: '/projects/:projectId/plans/:planId/execute',
-      name: 'plan-execute',
-      component: () => import('@/views/PlanExecuteView.vue'),
-      meta: { requiresAuth: true },
     },
     {
       path: '/projects/:projectId/settings',

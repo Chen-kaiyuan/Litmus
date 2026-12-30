@@ -16,7 +16,7 @@ func testEnvMap(env store.TestEnv) gin.H {
 		"id": strconv.FormatInt(env.ID, 10), "project_id": strconv.FormatInt(env.ProjectID, 10),
 		"name": env.Name, "type": env.EnvType, "host": env.Host, "port": env.Port,
 		"username": env.Username, "status": env.Status, "executor_type": env.ExecutorType,
-		"vault_ref": env.VaultRef, "archived": env.Archived,
+		"vault_ref": env.VaultRef, "network": env.Network, "archived": env.Archived,
 		"created_by": strconv.FormatInt(env.CreatedBy, 10), "created_at": env.CreatedAt,
 	}
 }
@@ -31,6 +31,9 @@ func testEnvInput(body TestEnvRequest) service.ExecutionEnvInput {
 	}
 	if body.VaultRef != nil {
 		input.VaultRef = *body.VaultRef
+	}
+	if body.Network != nil {
+		input.Network = *body.Network
 	}
 	if body.Type != nil {
 		input.EnvType = *body.Type

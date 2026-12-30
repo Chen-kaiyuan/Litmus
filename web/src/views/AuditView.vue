@@ -37,7 +37,7 @@
         <el-table-column label="资源" min-width="190"><template #default="{ row }">{{ row.resource_type }}<br><span class="muted">{{ row.resource_id || '—' }}</span></template></el-table-column>
         <el-table-column prop="status" label="状态" width="110" />
         <el-table-column prop="request_id" label="请求 ID" min-width="170" show-overflow-tooltip />
-        <el-table-column label="操作" width="80" fixed="right"><template #default="{ row }"><el-button link type="primary" @click="showDetails(row)">详情</el-button></template></el-table-column>
+        <el-table-column label="操作" width="170" fixed="right"><template #default="{ row }"><el-button link type="primary" @click="showDetails(row)">详情</el-button><el-button v-if="auditSessionID(row)" link type="primary" tag="a" :href="`/projects/${projectId}/agent-sessions/${auditSessionID(row)}`">会话回放</el-button></template></el-table-column>
       </el-table>
       <div class="pager"><span>共 {{ page.total }} 条</span><el-button :disabled="filters.offset===0" @click="previous">上一页</el-button><el-button :disabled="filters.offset+filters.limit>=page.total" @click="next">下一页</el-button></div>
     </el-card>
@@ -80,6 +80,10 @@ function reset(): void { Object.assign(filters, { q: '', source: '', status: '',
 function previous(): void { filters.offset = Math.max(0, filters.offset - filters.limit); void load() }
 function next(): void { filters.offset += filters.limit; void load() }
 function showDetails(row: Record<string, unknown>): void { selected.value = row as unknown as AuditEvent; detailsOpen.value = true }
+function auditSessionID(event: Record<string, unknown>): string {
+  const payload = event.payload as Record<string, unknown> | undefined
+  return String(event.agent_session_id ?? payload?.agent_session_id ?? payload?.session_id ?? '')
+}
 function pretty(value: unknown): string { return JSON.stringify(value ?? {}, null, 2) }
 function formatTime(value?: string): string { return value ? new Date(value).toLocaleString() : '—' }
 onMounted(load)

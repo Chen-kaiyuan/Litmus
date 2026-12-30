@@ -21,6 +21,7 @@ type ExecutionEnvInput struct {
 	Status       string
 	ExecutorType string
 	VaultRef     string
+	Network      []string
 	OnlineStatus string
 }
 
@@ -70,6 +71,13 @@ func normalizeExecutionEnvInput(in ExecutionEnvInput) (ExecutionEnvInput, error)
 	if len([]rune(in.Username)) > 128 {
 		return in, fmt.Errorf("%w: 用户名过长", ErrInvalidArgument)
 	}
+	for i, host := range in.Network {
+		host = strings.TrimSpace(host)
+		if host == "" || len(host) > 253 || strings.ContainsAny(host, "\r\n") {
+			return in, fmt.Errorf("%w: 网络白名单非法", ErrInvalidArgument)
+		}
+		in.Network[i] = host
+	}
 	return in, nil
 }
 
@@ -94,7 +102,7 @@ func (s *AgentService) CreateEnv(actor *Identity, in ExecutionEnvInput) (*store.
 	now := s.timestamp()
 	env := store.TestEnv{ID: store.NewID(), ProjectID: in.ProjectID, Name: in.Name, EnvType: in.EnvType, Host: in.Host,
 		Port: in.Port, Username: in.Username, Status: in.Status, ExecutorType: in.ExecutorType,
-		VaultRef: in.VaultRef, OnlineStatus: in.OnlineStatus, CreatedBy: actor.UserID, CreatedAt: now}
+		VaultRef: in.VaultRef, Network: store.ScopeList(in.Network), OnlineStatus: in.OnlineStatus, CreatedBy: actor.UserID, CreatedAt: now}
 	if err := s.db.Create(&env).Error; err != nil {
 		return nil, err
 	}
@@ -141,7 +149,7 @@ func (s *AgentService) UpdateEnv(actor *Identity, envID int64, in ExecutionEnvIn
 		return nil, fmt.Errorf("%w: 环境名称已存在", ErrConflict)
 	}
 	updates := map[string]any{"name": in.Name, "env_type": in.EnvType, "host": in.Host, "port": in.Port,
-		"username": in.Username, "status": in.Status, "executor_type": in.ExecutorType, "vault_ref": in.VaultRef, "online_status": in.OnlineStatus}
+		"username": in.Username, "status": in.Status, "executor_type": in.ExecutorType, "vault_ref": in.VaultRef, "network": store.ScopeList(in.Network), "online_status": in.OnlineStatus}
 	if err := s.db.Model(&store.TestEnv{}).Where("id = ? AND project_id = ?", env.ID, env.ProjectID).Updates(updates).Error; err != nil {
 		return nil, err
 	}

@@ -13,6 +13,7 @@ export interface ExecutionEnv {
   executor_type: string
   capabilities?: Record<string, unknown>
   vault_ref?: string
+  network?: string[]
   archived: boolean
   created_at?: string
   updated_at?: string
@@ -28,6 +29,7 @@ export interface ExecutionEnvInput {
   executor_type: string
   capabilities?: Record<string, unknown>
   vault_ref?: string
+  network?: string[]
 }
 
 export interface ExecutionEnvUsage {

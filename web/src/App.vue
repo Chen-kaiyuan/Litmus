@@ -3,22 +3,21 @@ import { computed, ref, watch, type Component } from 'vue'
 import { useRoute, useRouter, isNavigationFailure, type NavigationFailure } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import {
-  Calendar,
   CollectionTag,
   Connection,
-  DataBoard,
-  Document,
-  Folder,
+  // 复用已注册的通用图标。
+  // 菜单统一使用现有 MagicStick 图标。
+  // V2.1 不再暴露 V1 项目管理入口。
   HomeFilled,
   MagicStick,
-  Monitor,
+  // 保持图标 mock 与现有注册集合一致。
   Reading,
   Setting,
   Switch,
   Tickets,
   Tools,
   User,
-  Warning,
+  // V1 缺陷入口已移除。
 } from '@element-plus/icons-vue'
 
 import { ApiError } from '@/api/http'
@@ -59,7 +58,7 @@ const selectedModule = ref<Module>('workbench')
 // 此 watch 必须先于下方 routeModule 的 immediate watch 注册：首屏直达项目页时，
 // selectedModule 被同步赋值也能入队触发本次拉取
 watch(selectedModule, (m) => {
-  if (m === 'agents' || m === 'testing' || m === 'knowledge' || m === 'code') void projects.fetchList()
+  if (['agents', 'testing', 'knowledge', 'sessions', 'evals'].includes(m)) void projects.fetchList()
 })
 
 // 路由归属模块变化时同步选中模块（immediate 覆盖首屏）
@@ -98,11 +97,11 @@ const userJobRole = computed(() => auth.user?.job_role ?? null)
 /** rail 一级模块（系统设置/个人设置移至 rail 底部独立图标，不在此列） */
 const railModules = computed<Array<{ key: Module; label: string; icon: Component }>>(() => [
   { key: 'workbench', label: t('nav.workbench'), icon: HomeFilled },
-  { key: 'agents', label: 'Agent 工作台', icon: MagicStick },
-  { key: 'testing', label: t('nav.testing'), icon: Tickets },
-  { key: 'pm', label: t('nav.projectManagement'), icon: Folder },
+  { key: 'agents', label: '测试 Agents', icon: MagicStick },
   { key: 'knowledge', label: t('nav.knowledge'), icon: Reading },
-  { key: 'code', label: t('nav.code'), icon: MagicStick },
+  { key: 'testing', label: '用例库', icon: Tickets },
+  { key: 'sessions', label: '测试会话', icon: Switch },
+  { key: 'evals', label: '评测中心', icon: MagicStick },
 ])
 
 /** 点击 rail：切换模块；testing/knowledge/code 有记忆项目则直达（用例库/知识库/代码分析），
@@ -116,7 +115,7 @@ async function onRailClick(m: Module): Promise<void> {
         selectedModule.value = m
         return
       }
-      path = `/projects/${id}/dashboard`
+      path = `/projects/${id}/agents`
       break
     }
     case 'testing': {
@@ -128,6 +127,18 @@ async function onRailClick(m: Module): Promise<void> {
       path = `/projects/${id}/cases`
       break
     }
+    case 'sessions': {
+      const id = projects.activeProjectId
+      if (!id) { selectedModule.value = m; return }
+      path = `/projects/${id}/agent-sessions`
+      break
+    }
+    case 'evals': {
+      const id = projects.activeProjectId
+      if (!id) { selectedModule.value = m; return }
+      path = `/projects/${id}/evaluations`
+      break
+    }
     case 'knowledge': {
       const id = projects.activeProjectId
       if (!id) {
@@ -137,23 +148,11 @@ async function onRailClick(m: Module): Promise<void> {
       path = `/projects/${id}/knowledge`
       break
     }
-    case 'code': {
-      const id = projects.activeProjectId
-      if (!id) {
-        selectedModule.value = m
-        return
-      }
-      path = `/projects/${id}/code/analyses`
-      break
-    }
     case 'workbench':
       path = '/'
       break
-    case 'pm':
-      path = '/projects'
-      break
     case 'system':
-      path = '/users'
+      path = projects.activeProjectId ? `/projects/${projects.activeProjectId}/vault` : '/users'
       break
     case 'profile':
       path = '/settings'
@@ -169,41 +168,34 @@ async function onRailClick(m: Module): Promise<void> {
 const projectMenu = computed(() => {
   if (selectedModule.value === 'agents') {
     return [
-      { section: 'dashboard', label: '概览', icon: MagicStick },
       { section: 'agents', label: 'Agents', icon: MagicStick },
       { section: 'skills', label: 'Skills', icon: MagicStick },
-      { section: 'evaluations', label: '评测', icon: MagicStick },
+      { section: 'execution-envs', label: '执行环境', icon: MagicStick },
+    ]
+  }
+  if (selectedModule.value === 'knowledge') {
+    return [{ section: 'knowledge', label: t('nav.projectKnowledge'), icon: Reading }]
+  }
+  if (selectedModule.value === 'sessions') {
+    return [
+      { section: 'agent-sessions', label: '测试会话', icon: Switch },
+      { section: 'watch-plans', label: '值守任务', icon: MagicStick },
+    ]
+  }
+  if (selectedModule.value === 'evals') {
+    return [
+      { section: 'evaluations', label: '评测中心', icon: MagicStick },
       { section: 'iterations', label: '自迭代', icon: MagicStick },
-      { section: 'watch-plans', label: '值守', icon: MagicStick },
+    ]
+  }
+  if (selectedModule.value === 'system') {
+    return [
+      { section: 'workers', label: 'Workers', icon: MagicStick },
       { section: 'vault', label: 'Vault', icon: MagicStick },
       { section: 'audit', label: '审计', icon: MagicStick },
     ]
   }
-  if (selectedModule.value === 'knowledge') {
-    return [
-      { section: 'knowledge', label: t('nav.projectKnowledge'), icon: Reading },
-      { section: 'skills', label: 'Skills 技能包', icon: MagicStick },
-    ]
-  }
-  if (selectedModule.value === 'code') {
-    // section 直接带子路径（code/analyses 等），模板 index 拼路由即得三级路径
-    const items: Array<{ section: string; label: string; icon: Component }> = [
-      { section: 'code/analyses', label: t('nav.projectCodeAnalyses'), icon: MagicStick },
-      { section: 'code/reports', label: t('nav.projectCodeReports'), icon: Document },
-    ]
-    if (auth.user?.is_admin) {
-      items.push({ section: 'code/settings', label: t('nav.projectCodeSettings'), icon: Setting })
-    }
-    return items
-  }
-  const items: Array<{ section: string; label: string; icon: Component }> = [
-    { section: 'cases', label: t('nav.projectCases'), icon: Document },
-    { section: 'plans', label: t('nav.projectPlans'), icon: Calendar },
-    { section: 'execution-envs', label: '执行环境', icon: Monitor },
-    { section: 'defects', label: t('nav.projectDefects'), icon: Warning },
-    { section: 'dashboard', label: t('nav.projectDashboard'), icon: DataBoard },
-  ]
-  return items
+  return [{ section: 'cases', label: t('nav.projectCases'), icon: MagicStick }]
 })
 
 /** 非测试/知识库模块的二级菜单（testing 与 knowledge 模块由项目切换器 + 项目菜单单独渲染） */
@@ -211,11 +203,6 @@ const subnavItems = computed(() => {
   switch (selectedModule.value) {
     case 'workbench':
       return [{ path: '/', label: t('nav.home'), icon: HomeFilled }]
-    case 'pm':
-      return [
-        { path: '/projects', label: t('nav.projectList'), icon: Folder },
-        { path: '/envs', label: t('nav.envManage'), icon: Monitor },
-      ]
     case 'system':
       return [
         { path: '/users', label: t('nav.users'), icon: User },
@@ -242,49 +229,39 @@ const SECTION_MAP: Record<string, string> = {
   agents: 'agents',
   'agent-sessions': 'agent-sessions',
   'execution-envs': 'execution-envs',
-  plans: 'plans',
-  defects: 'defects',
-  'defect-drafts': 'defects',
   knowledge: 'knowledge',
   skills: 'skills',
   code: 'code',
-  dashboard: 'dashboard',
   evaluations: 'evaluations',
   iterations: 'iterations',
   'watch-plans': 'watch-plans',
+  workers: 'workers',
   vault: 'vault',
   audit: 'audit',
   settings: 'settings',
 }
 
-/** code 模块菜单段（analyses/reports）；settings 段虽与项目设置重名但 code 模块内
- *  路由第 4 段恒为 code，pageTitle/activeIndex 均按子段区分 */
-const CODE_SUBS = ['analyses', 'reports', 'settings']
+/** V2.1 路由 section 与菜单一一对应。 */
 
 function routeSection(): string {
   if (!inProject.value) return ''
   return SECTION_MAP[route.path.split('/')[3] ?? ''] ?? ''
 }
 
-/** code 模块当前子段（analyses/reports/settings；未知段回落 analyses） */
-function routeCodeSub(): string {
-  const sub = route.path.split('/')[4] ?? ''
-  return CODE_SUBS.includes(sub) ? sub : 'analyses'
-}
+/** 当前项目路由直接映射到对应模块菜单。 */
 
 /** 当前激活菜单项（el-menu router 模式高亮；项目子页归入所属一级菜单，code 模块按
  *  子段精确到三级菜单项，报告详情页高亮 reports 项） */
 const activeIndex = computed(() => {
   if (!inProject.value) return route.path
   const section = routeSection()
-  if (section === 'code') return `/projects/${projectId.value}/code/${routeCodeSub()}`
   return section ? `/projects/${projectId.value}/${section}` : route.path
 })
 
 /** 切换项目时可直接保持的业务 section（settings 等管理页回落用例库；
  *  knowledge 在列纯防御——testing 模块下路由 section 不可能为 knowledge；
  *  code 模块由 switchTargetSection 锚定，不在此列） */
-const KEEPABLE_SECTIONS = new Set(['cases', 'plans', 'defects', 'knowledge', 'dashboard', 'agents', 'skills', 'evaluations', 'iterations', 'watch-plans', 'vault', 'audit'])
+const KEEPABLE_SECTIONS = new Set(['cases', 'knowledge', 'agents', 'agent-sessions', 'execution-envs', 'skills', 'evaluations', 'iterations', 'watch-plans', 'workers', 'vault', 'audit'])
 
 /** 切换/选中项目：knowledge 模块锚定固定落知识库页；其余可保持 section 保持，否则回落到用例库 */
 function onSwitchProject(newId: string): void {
@@ -308,7 +285,6 @@ const pageTitle = computed(() => {
   if (!inProject.value) {
     const titles: Record<string, string> = {
       '/': t('nav.home'),
-      '/projects': t('nav.projectList'),
       '/envs': t('nav.envManage'),
       '/users': t('nav.users'),
       '/job-roles': t('nav.jobRoles'),
@@ -321,27 +297,18 @@ const pageTitle = computed(() => {
   }
   const labels: Record<string, string> = {
     cases: t('nav.projectCases'),
-    agents: 'Agent 管理',
-    'agent-sessions': 'Agent 会话',
+    agents: '测试 Agents',
+    'agent-sessions': '测试会话',
+    'execution-envs': '执行环境',
+    workers: '执行器节点',
     evaluations: '评测与 Rubric',
     iterations: '自迭代',
     vault: '安全与 Worker',
     audit: '系统审计',
     'watch-plans': '值守计划',
-    plans: t('nav.projectPlans'),
-    defects: t('nav.projectDefects'),
     knowledge: t('nav.projectKnowledge'),
     skills: 'Skills 技能包',
-    dashboard: t('nav.projectDashboard'),
     settings: t('nav.projectSettings'),
-  }
-  if (routeSection() === 'code') {
-    const codeLabels: Record<string, string> = {
-      analyses: t('nav.projectCodeAnalyses'),
-      reports: t('nav.projectCodeReports'),
-      settings: t('nav.projectCodeSettings'),
-    }
-    return codeLabels[routeCodeSub()] ?? ''
   }
   return labels[routeSection()] ?? ''
 })
@@ -392,7 +359,7 @@ async function onLogout(): Promise<void> {
 
     <el-aside class="subnav" width="200px">
       <!-- testing / knowledge / code 模块共用：项目切换器 + 项目菜单 + 未选项目时的选择面板 -->
-      <template v-if="selectedModule === 'agents' || selectedModule === 'testing' || selectedModule === 'knowledge' || selectedModule === 'code'">
+      <template v-if="['agents', 'testing', 'knowledge', 'sessions', 'evals', 'system'].includes(selectedModule)">
         <div class="subnav-head">
           <el-select
             class="project-switcher"
@@ -444,7 +411,7 @@ async function onLogout(): Promise<void> {
           </el-scrollbar>
           <div v-if="!projects.listLoading && !projects.list.length" class="picker-empty">
             <p>{{ t('nav.noProjectTip') }}</p>
-            <RouterLink to="/projects">{{ t('nav.projectList') }}</RouterLink>
+            <span>请从上方项目列表选择项目</span>
           </div>
         </div>
       </template>

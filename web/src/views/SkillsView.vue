@@ -87,7 +87,7 @@ async function boot(): Promise<void> {
     await projectsStore.fetchCurrent(projectId.value)
   } catch (err) {
     ElMessage.error(errorMessage(err))
-    await router.replace({ name: 'projects' })
+    await router.replace({ name: 'home' })
     return
   }
   await Promise.all([refreshSkills(), refreshMarket(), refreshMounts()])

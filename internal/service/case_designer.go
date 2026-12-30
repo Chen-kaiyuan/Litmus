@@ -17,6 +17,7 @@ import (
 )
 
 type CaseProvenance struct {
+	AgentID         int64
 	SessionID       int64
 	RunID           int64
 	PendingActionID int64
@@ -550,7 +551,7 @@ func (s *CaseDesignerService) ExecuteApprovedCreate(ctx context.Context, actionI
 				return err
 			}
 			input.Steps = normalizeSteps(input.Steps)
-			value, err := createCaseInTx(tx, requester, &project, input, &CaseProvenance{SessionID: session.ID, RunID: run.ID, PendingActionID: action.ID})
+			value, err := createCaseInTx(tx, requester, &project, input, &CaseProvenance{AgentID: session.AgentID, SessionID: session.ID, RunID: run.ID, PendingActionID: action.ID})
 			if err != nil {
 				return err
 			}

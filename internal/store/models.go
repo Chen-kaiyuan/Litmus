@@ -236,6 +236,7 @@ type TestCase struct {
 	Steps                 StepList
 	Version               int
 	Source                *string
+	SourceAgentID         *int64
 	AgentSessionID        *int64
 	AgentRunID            *int64
 	OriginPendingActionID *int64

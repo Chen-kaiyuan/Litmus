@@ -53,7 +53,7 @@ async function boot(): Promise<void> {
   } catch (err) {
     // 不存在：后端 404，回项目列表
     ElMessage.error(errorMessage(err))
-    await router.replace({ name: 'projects' })
+    await router.replace({ name: 'home' })
     return
   }
   try {
@@ -134,13 +134,7 @@ function openSearchCase(item: KnowledgeSearchResult): void {
   caseEditorVisible.value = true
 }
 
-function openSearchDefect(item: KnowledgeSearchResult): void {
-  void router.push({
-    name: 'defect-detail',
-    params: { projectId: projectId.value, defectId: item.id },
-  })
-}
-
+// 缺陷仍参与三源检索，但 V1 缺陷页面已下线，不再提供跳转入口。
 function goCases(): void {
   void router.push({ name: 'project-cases', params: { projectId: projectId.value } })
 }
@@ -209,7 +203,7 @@ function goCases(): void {
                 <el-tag size="small" type="danger" disable-transitions>{{ t('knowledge.search.defect') }}</el-tag>
                 <span class="group-count">{{ defectResults.length }}</span>
               </div>
-              <div v-for="item in defectResults" :key="item.id" class="result-row" @click="openSearchDefect(item)">
+              <div v-for="item in defectResults" :key="item.id" class="result-row">
                 <div class="result-title">{{ item.title }}</div>
                 <div class="result-snippet">{{ item.snippet }}</div>
               </div>

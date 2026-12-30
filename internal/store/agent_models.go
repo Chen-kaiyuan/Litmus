@@ -210,6 +210,7 @@ type TestEnv struct {
 	Status       string    `json:"status"`
 	ExecutorType string    `json:"executor_type"`
 	VaultRef     string    `json:"vault_ref"`
+	Network      ScopeList `gorm:"serializer:json" json:"network"`
 	OnlineStatus string    `json:"online_status"`
 	Archived     bool      `json:"archived"`
 	CreatedBy    int64     `json:"created_by"`
@@ -217,3 +218,13 @@ type TestEnv struct {
 }
 
 func (TestEnv) TableName() string { return "test_envs" }
+
+func (e *TestEnv) BeforeCreate(tx *gorm.DB) error {
+	if e.ID == 0 {
+		e.ID = NewID()
+	}
+	if e.Network == nil {
+		e.Network = ScopeList{}
+	}
+	return nil
+}

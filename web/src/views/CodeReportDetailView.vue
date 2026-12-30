@@ -75,7 +75,7 @@ async function boot(): Promise<void> {
   } catch (err) {
     // 不存在：后端 404，回报告列表
     ElMessage.error(errorMessage(err))
-    await router.replace({ name: 'projects' })
+    await router.replace({ name: 'home' })
     return
   }
   await fetchDetail()

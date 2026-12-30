@@ -86,7 +86,7 @@ func createCaseAs(t *testing.T, engine *gin.Engine, who *http.Cookie, projectID,
 
 // m4Fixture 用户夹具（每个用例独立服务实例，用户名可重复）。
 // 身份权限制（MR-12 项目成员制退役）：项目由管理员创建；pm/tst/dev/vw/out 均为普通用户
-//（job_role 未配置 = 默认全开），业务数据读写不再按成员区分。
+// （job_role 未配置 = 默认全开），业务数据读写不再按成员区分。
 func m4Fixture(t *testing.T) (engine *gin.Engine, pm, tster, dev, viewer, outsider *http.Cookie, project ProjectInfo) {
 	t.Helper()
 	engine, _ = newTestServer(t)
@@ -820,5 +820,14 @@ func TestDeleteCase(t *testing.T) {
 	db.Model(&store.TestPlanItem{}).Where("plan_id = ?", int64(plan.Id)).Pluck("snapshot", &snap)
 	if !strings.Contains(snap, "账号锁定") {
 		t.Fatalf("计划项快照内容异常: %q", snap)
+	}
+}
+
+func TestCaseInfoPreservesApprovedAgentProvenance(t *testing.T) {
+	source := "agent"
+	agentID, sessionID, runID := int64(801), int64(901), int64(902)
+	info := caseInfoOf(&store.TestCase{Source: &source, SourceAgentID: &agentID, AgentSessionID: &sessionID, AgentRunID: &runID})
+	if info.Source == nil || *info.Source != CaseInfoSourceAgent || info.SourceAgentId == nil || *info.SourceAgentId != "801" || info.AgentSessionId == nil || *info.AgentSessionId != "901" || info.AgentRunId == nil || *info.AgentRunId != "902" {
+		t.Fatalf("approved case provenance was lost: %+v", info)
 	}
 }
