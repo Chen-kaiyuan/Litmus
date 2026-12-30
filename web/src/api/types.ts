@@ -98,6 +98,10 @@ export interface CaseInfo {
   steps: CaseStep[]
   version: number
   created_by: string
+  source?: string | null
+  source_agent_id?: string | null
+  agent_session_id?: string | null
+  agent_run_id?: string | null
   created_at: string
   updated_at: string
 }

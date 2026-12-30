@@ -26,15 +26,15 @@ func TestEnvV21CRUDArchiveUsageAndIsolation(t *testing.T) {
 	s, project, model := newAgentServiceFixture(t)
 	db := s.db
 	actor := agentAdminIdentity()
-	created, err := s.CreateEnv(actor, ExecutionEnvInput{ProjectID: project.ID, Name: "staging-ssh", EnvType: "ssh", Host: "10.0.0.8", Port: 22, Status: "ready", ExecutorType: "ssh", VaultRef: "vault/litmus/staging", OnlineStatus: "online"})
+	created, err := s.CreateEnv(actor, ExecutionEnvInput{ProjectID: project.ID, Name: "staging-ssh", EnvType: "ssh", Host: "10.0.0.8", Port: 22, Status: "ready", ExecutorType: "ssh", VaultRef: "vault/litmus/staging", Network: []string{"api.example.com"}, OnlineStatus: "online"})
 	if err != nil {
 		t.Fatalf("CreateEnv: %v", err)
 	}
-	if created.Archived || created.VaultRef == "" {
+	if created.Archived || created.VaultRef == "" || len(created.Network) != 1 || created.Network[0] != "api.example.com" {
 		t.Fatalf("unexpected env: %+v", created)
 	}
-	updated, err := s.UpdateEnv(actor, created.ID, ExecutionEnvInput{ProjectID: project.ID, Name: "staging-ssh-2", EnvType: "ssh", Host: "10.0.0.9", Port: 2222, Status: "ready", ExecutorType: "ssh", VaultRef: "vault/litmus/staging-2", OnlineStatus: "offline"})
-	if err != nil || updated.Name != "staging-ssh-2" || updated.Port != 2222 {
+	updated, err := s.UpdateEnv(actor, created.ID, ExecutionEnvInput{ProjectID: project.ID, Name: "staging-ssh-2", EnvType: "ssh", Host: "10.0.0.9", Port: 2222, Status: "ready", ExecutorType: "ssh", VaultRef: "vault/litmus/staging-2", Network: []string{"grid.example.com"}, OnlineStatus: "offline"})
+	if err != nil || updated.Name != "staging-ssh-2" || updated.Port != 2222 || len(updated.Network) != 1 || updated.Network[0] != "grid.example.com" {
 		t.Fatalf("UpdateEnv: %+v %v", updated, err)
 	}
 	other := agentAdminIdentity()

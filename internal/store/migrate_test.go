@@ -94,8 +94,8 @@ func TestMigrateSQLite(t *testing.T) {
 	if err := db.Raw("SELECT version FROM schema_migrations").Scan(&version).Error; err != nil {
 		t.Fatalf("读取迁移版本失败: %v", err)
 	}
-	if version != 33 {
-		t.Errorf("迁移版本 = %d, 期望 33", version)
+	if version != 35 {
+		t.Errorf("迁移版本 = %d, 期望 35", version)
 	}
 
 	var mode string
@@ -121,8 +121,8 @@ func TestAgentControlPlaneMigration(t *testing.T) {
 		if err := db.Raw("SELECT version FROM schema_migrations").Scan(&version).Error; err != nil {
 			t.Fatal(err)
 		}
-		if version != 33 {
-			t.Fatalf("迁移版本 = %d, 期望 33", version)
+		if version != 35 {
+			t.Fatalf("迁移版本 = %d, 期望 35", version)
 		}
 		for _, table := range []string{"agents", "agent_versions", "agent_sessions", "agent_runs", "agent_events", "pending_actions", "agent_session_files", "agent_session_instructions"} {
 			if !db.Migrator().HasTable(table) {
@@ -242,7 +242,7 @@ func TestAgentControlPlaneMigration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := m.Steps(-8); err != nil {
+		if err := m.Steps(-10); err != nil {
 			t.Fatal(err)
 		}
 		var version int
@@ -637,7 +637,10 @@ func TestMigrateBackfillsProjectCode(t *testing.T) {
 		t.Fatal("code 唯一索引未生效：重复 P01 更新成功")
 	}
 
-	// 先回滚 000033、000032、000031、000030、000029、000028、000027，再回滚 000026、000025。
+	// 先回滚 000035、000034，再按既有顺序回滚 000033 及更早迁移。
+	if err := m.Steps(-2); err != nil {
+		t.Fatalf("回滚 000035、000034 失败: %v", err)
+	}
 	if err := m.Steps(-1); err != nil {
 		t.Fatalf("回滚 000033 失败: %v", err)
 	}
@@ -803,8 +806,8 @@ func TestIterationMigrationAndSnowflakeIDs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Steps(-5); err != nil {
-		t.Fatalf("回滚 000033 through 000029: %v", err)
+	if err := m.Steps(-7); err != nil {
+		t.Fatalf("回滚 000035 through 000029: %v", err)
 	}
 	for _, table := range []string{"iteration_results", "iteration_rounds", "iteration_tasks"} {
 		if db.Migrator().HasTable(table) {

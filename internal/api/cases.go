@@ -14,12 +14,31 @@ import (
 // 读=任意项目成员；写/删=project_manager+tester），handler 只做参数解析与错误映射。
 
 func caseInfoOf(tc *store.TestCase) CaseInfo {
+	var source *CaseInfoSource
+	if tc.Source != nil && *tc.Source != "" {
+		value := CaseInfoSource(*tc.Source)
+		source = &value
+	}
+	var sourceAgentID, agentSessionID, agentRunID *string
+	if tc.SourceAgentID != nil {
+		value := store.ID(*tc.SourceAgentID).String()
+		sourceAgentID = &value
+	}
+	if tc.AgentSessionID != nil {
+		value := store.ID(*tc.AgentSessionID).String()
+		agentSessionID = &value
+	}
+	if tc.AgentRunID != nil {
+		value := store.ID(*tc.AgentRunID).String()
+		agentRunID = &value
+	}
 	return CaseInfo{
 		Id: store.ID(tc.ID), ProjectId: store.ID(tc.ProjectID), ModuleId: store.ID(tc.ModuleID),
 		CaseNo: tc.CaseNo, Title: tc.Title, Precondition: tc.Precondition,
 		Priority: CasePriority(tc.Priority), Tags: []string(tc.Tags), Requirement: tc.Requirement,
-		Steps:     tc.Steps, // []CaseStep 与 store.StepList 底层同型（CaseStep 即 store.CaseStep 别名）
-		Version:   tc.Version,
+		Steps:   tc.Steps, // []CaseStep 与 store.StepList 底层同型（CaseStep 即 store.CaseStep 别名）
+		Version: tc.Version, Source: source, SourceAgentId: sourceAgentID,
+		AgentSessionId: agentSessionID, AgentRunId: agentRunID,
 		CreatedBy: store.ID(tc.CreatedBy), CreatedAt: tc.CreatedAt, UpdatedAt: tc.UpdatedAt,
 	}
 }

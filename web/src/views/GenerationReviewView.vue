@@ -46,7 +46,7 @@ async function boot(): Promise<void> {
     await projectsStore.fetchCurrent(projectId.value)
   } catch (err) {
     ElMessage.error(errorMessage(err))
-    await router.replace({ name: 'projects' })
+    await router.replace({ name: 'home' })
     return
   }
   // 模块树（草稿归属选择）+ 用户名（创建人展示）

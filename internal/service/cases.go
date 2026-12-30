@@ -144,6 +144,7 @@ func createCaseInTx(tx *gorm.DB, id *Identity, project *store.Project, in CaseIn
 	if provenance != nil {
 		source := "case_designer"
 		c.Source = &source
+		c.SourceAgentID = &provenance.AgentID
 		c.AgentSessionID = &provenance.SessionID
 		c.AgentRunID = &provenance.RunID
 		c.OriginPendingActionID = &provenance.PendingActionID

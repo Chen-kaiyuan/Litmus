@@ -21,6 +21,18 @@ const route = useRoute()
 const router = useRouter()
 const projectsStore = useProjectsStore()
 const casesStore = useCasesStore()
+const selectedGroup = ref('')
+const caseGroups = [
+  { label: '自动化接口', children: ['REST', 'GraphQL', 'RPC'] },
+  { label: 'Web UI', children: ['Chrome', 'Safari', '移动端 Web'] },
+  { label: '移动 App', children: ['Android', 'iOS', 'HarmonyOS'] },
+  { label: '性能', children: ['负载', '压力', '稳定性'] },
+]
+const visibleCases = computed(() => {
+  if (!selectedGroup.value) return casesStore.cases
+  const keyword = selectedGroup.value.toLowerCase()
+  return casesStore.cases.filter((item) => `${item.title} ${item.tags.join(' ')} ${item.requirement}`.toLowerCase().includes(keyword))
+})
 
 const projectId = computed(() => String(route.params.projectId ?? ''))
 
@@ -44,7 +56,7 @@ async function boot(): Promise<void> {
   } catch (err) {
     // 不存在：后端 404，回项目列表
     ElMessage.error(errorMessage(err))
-    await router.replace({ name: 'projects' })
+    await router.replace({ name: 'home' })
     return
   }
   try {
@@ -115,20 +127,8 @@ function onSaved(_case: CaseInfo): void {
   void casesStore.fetchCases()
 }
 
-function goPlans(): void {
-  void router.push({ name: 'project-plans', params: { projectId: projectId.value } })
-}
-
-function goDefects(): void {
-  void router.push({ name: 'project-defects', params: { projectId: projectId.value } })
-}
-
 function goKnowledge(): void {
   void router.push({ name: 'project-knowledge', params: { projectId: projectId.value } })
-}
-
-function goDashboard(): void {
-  void router.push({ name: 'project-dashboard', params: { projectId: projectId.value } })
 }
 </script>
 
@@ -146,6 +146,7 @@ function goDashboard(): void {
 
     <div class="cases-layout">
       <aside class="cases-aside">
+        <el-card class="case-module-tree"><template #header><strong>测试模块</strong></template><el-tree :data="caseGroups" node-key="label" :props="{ label: 'label', children: 'children' }" default-expand-all highlight-current @node-click="(node: { label: string }) => { selectedGroup = selectedGroup === node.label ? '' : node.label }" /></el-card>
         <ModuleTreePanel />
       </aside>
       <section class="cases-main">
@@ -169,10 +170,7 @@ function goDashboard(): void {
             <el-option v-for="p in PRIORITIES" :key="p" :label="p" :value="p" />
           </el-select>
           <span class="toolbar-spacer" />
-          <el-button plain @click="goPlans">{{ t('plans.entry') }}</el-button>
-          <el-button plain @click="goDefects">{{ t('defects.entry') }}</el-button>
           <el-button plain @click="goKnowledge">{{ t('knowledge.entry') }}</el-button>
-          <el-button plain @click="goDashboard">{{ t('dashboard.entry') }}</el-button>
           <el-button plain @click="historyVisible = true">{{ t('generations.entry.history') }}</el-button>
           <el-button
             type="primary"
@@ -192,7 +190,7 @@ function goDashboard(): void {
         </div>
 
         <el-table
-          :data="casesStore.cases"
+          :data="visibleCases"
           v-loading="casesStore.casesLoading"
           :empty-text="t('cases.list.empty')"
           class="cases-table"
@@ -204,6 +202,9 @@ function goDashboard(): void {
             <template #default="{ row }">
               <el-tag size="small" :type="priorityTagType(row.priority)" disable-transitions>{{ row.priority }}</el-tag>
             </template>
+          </el-table-column>
+          <el-table-column label="来源 Agent · 人工" min-width="180">
+            <template #default="{ row }"><div v-if="row.source === 'agent' || row.source === 'case_designer' || row.source_agent_id" class="case-source"><span>Agent</span><a v-if="row.agent_session_id" :href="`/projects/${projectId}/agent-sessions/${row.agent_session_id}`" @click.stop>来源会话</a><span v-else>已采纳</span></div><span v-else>人工</span></template>
           </el-table-column>
           <el-table-column :label="t('cases.editor.updatedAt')" width="170">
             <template #default="{ row }">{{ formatDateTime(row.updated_at) }}</template>
@@ -282,6 +283,10 @@ function goDashboard(): void {
   width: 260px;
 }
 
+.case-module-tree { margin-bottom: 12px; }
+.case-module-tree :deep(.el-card__body) { padding: 8px; }
+.case-source { display: flex; align-items: center; gap: 8px; }
+.case-source a { color: var(--primary, #5566e5); text-decoration: none; }
 .cases-main {
   flex: 1;
   min-width: 0;

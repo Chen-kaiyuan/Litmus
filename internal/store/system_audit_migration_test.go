@@ -31,7 +31,7 @@ func TestSystemAuditMigrationPreservesLegacyRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Steps(-2); err != nil {
+	if err := m.Steps(-4); err != nil {
 		t.Fatal(err)
 	}
 	for _, column := range []string{"project_id", "request_id"} {

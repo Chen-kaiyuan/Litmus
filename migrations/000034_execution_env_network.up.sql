@@ -1,0 +1,1 @@
+ALTER TABLE test_envs ADD COLUMN network TEXT NOT NULL DEFAULT '[]';

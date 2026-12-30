@@ -28,8 +28,8 @@ func TestEvaluationMigrationPortableAndReversible(t *testing.T) {
 	if err := db.Raw("SELECT version FROM schema_migrations").Scan(&version).Error; err != nil {
 		t.Fatal(err)
 	}
-	if version != 33 {
-		t.Fatalf("version=%d want 33", version)
+	if version != 35 {
+		t.Fatalf("version=%d want 35", version)
 	}
 	for _, table := range []string{"eval_sets", "eval_set_versions", "eval_items", "eval_runs", "eval_results"} {
 		if !db.Migrator().HasTable(table) {
@@ -40,7 +40,7 @@ func TestEvaluationMigrationPortableAndReversible(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Steps(-5); err != nil {
+	if err := m.Steps(-7); err != nil {
 		t.Fatalf("down 000033 through 000029: %v", err)
 	}
 	if err := m.Migrate(27); err != nil {
