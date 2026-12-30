@@ -162,7 +162,7 @@ func newCaseDesignerAPIFixture(t *testing.T, scripts []modelgateway.Script) *cas
 	agentEngine := gin.New()
 	srv := &Server{
 		Auth: auth, Users: service.NewUserService(db), Projects: projects, Modules: modules, Cases: cases,
-		Agents: service.NewAgentService(db), Sessions: service.NewAgentSessionService(db), Runs: runs,
+		Agents: service.NewAgentService(db), Sessions: service.NewAgentSessionService(db), Runs: runs, Instructions: service.NewAgentInstructionService(db),
 		Actions: actions, Files: files, CaseDesigner: designer, AgentEvents: events,
 	}
 	RegisterHandlersWithOptions(agentEngine, srv, GinServerOptions{Middlewares: []MiddlewareFunc{MiddlewareFunc(middleware.Auth(auth))}})

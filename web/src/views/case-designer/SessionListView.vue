@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 
 import {
   createAgentSession,
@@ -12,6 +12,7 @@ import type {
   Agent,
   AgentSession,
   AgentSessionListItem,
+  AgentSessionStatus,
   AgentVersion,
   CreateAgentSessionRequest,
 } from '@/api/caseDesigner'
@@ -20,7 +21,6 @@ import { getEnv } from '@/api/litmus'
 import type { EnvInfo } from '@/api/types'
 import { useEnvsStore } from '@/stores/envs'
 import { useProjectsStore } from '@/stores/projects'
-import { caseDesignerEnabledForProject } from '@/utils/nav'
 
 import SessionCreateDialog from '@/components/case-designer/SessionCreateDialog.vue'
 import VersionPinPanel from '@/components/case-designer/VersionPinPanel.vue'
@@ -29,6 +29,9 @@ interface SessionRow {
   id: string
   kind: 'agent' | 'legacy'
   name: string
+  agentName: string
+  model: string
+  messageCount: number | null
   status: string
   agentVersion: number | null
   version: AgentVersion | null
@@ -38,13 +41,11 @@ interface SessionRow {
 }
 
 const route = useRoute()
+const router = useRouter()
 const projects = useProjectsStore()
 const envsStore = useEnvsStore()
 const projectId = computed(() => String(route.params.projectId ?? ''))
-const caseDesignerEnabled = computed(() =>
-  caseDesignerEnabledForProject(projects.current, projectId.value),
-)
-const canWrite = computed(() => caseDesignerEnabled.value && projects.canWriteCases)
+const canWrite = computed(() => projects.canWriteCases)
 
 const items = ref<AgentSessionListItem[]>([])
 const total = ref(0)
@@ -56,10 +57,13 @@ const error = ref('')
 const createVisible = ref(false)
 const creating = ref(false)
 const createError = ref('')
+const statusFilter = ref<AgentSessionStatus | ''>('')
+const search = ref('')
 
 let bootEpoch = 0
 
 watch(projectId, () => void boot(), { immediate: true })
+watch(statusFilter, () => void boot())
 
 async function boot(): Promise<void> {
   const epoch = ++bootEpoch
@@ -76,7 +80,7 @@ async function boot(): Promise<void> {
 
   try {
     const [sessionResponse, agentList] = await Promise.all([
-      listAgentSessions(requestedProjectId, { include_legacy: true, limit: 100 }),
+      listAgentSessions(requestedProjectId, { include_legacy: true, status: statusFilter.value || undefined, limit: 100 }),
       listAgents(requestedProjectId),
       envsStore.fetchEnvs(),
     ])
@@ -133,6 +137,9 @@ const rows = computed<SessionRow[]>(() => items.value.map((item) => {
       id: item.id,
       kind: 'legacy',
       name: legacyName(item),
+      agentName: 'Legacy',
+      model: '—',
+      messageCount: null,
       status: item.status,
       agentVersion: null,
       version: null,
@@ -148,7 +155,10 @@ const rows = computed<SessionRow[]>(() => items.value.map((item) => {
   return {
     id: item.id,
     kind: 'agent',
-    name: agents.value.find((agent) => agent.id === item.agent_id)?.name ?? item.agent_id,
+    name: item.title,
+    agentName: item.agent_name,
+    model: item.model,
+    messageCount: item.message_count,
     status: item.status,
     agentVersion: item.agent_version,
     version,
@@ -161,6 +171,13 @@ const rows = computed<SessionRow[]>(() => items.value.map((item) => {
     legacyHref: '',
   }
 }))
+
+const filteredRows = computed<SessionRow[]>(() => {
+  const keyword = search.value.trim().toLowerCase()
+  if (!keyword) return rows.value
+  return rows.value.filter((row) => [row.name, row.agentName, row.model, row.status, row.id]
+    .some((value) => String(value).toLowerCase().includes(keyword)))
+})
 
 function openCreate(): void {
   if (!canWrite.value) return
@@ -177,6 +194,7 @@ async function submitCreate(request: CreateAgentSessionRequest): Promise<void> {
     items.value = [created, ...items.value]
     total.value += 1
     createVisible.value = false
+    await router.push(`/projects/${projectId.value}/agent-sessions/${created.id}`)
   } catch (err) {
     createError.value = errorMessage(err)
   } finally {
@@ -196,53 +214,55 @@ async function submitCreate(request: CreateAgentSessionRequest): Promise<void> {
     </header>
 
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
-    <el-alert
-      v-else-if="!caseDesignerEnabled"
-      title="当前项目未启用 Case Designer，会话历史仅供只读查看"
-      type="info"
-      :closable="false"
-    />
+    <div class="session-toolbar">
+      <div class="status-filters" aria-label="会话状态筛选">
+        <button
+          v-for="item in [{ value: '', label: '全部' }, { value: 'running', label: '运行中' }, { value: 'requires_action', label: '待审批' }, { value: 'completed', label: '已完成' }, { value: 'failed', label: '失败' }, { value: 'cancelled', label: '已打断' }]"
+          :key="item.value"
+          type="button"
+          class="status-filter"
+          :class="{ active: statusFilter === item.value }"
+          :data-testid="`status-${item.value || 'all'}`"
+          @click="statusFilter = item.value as AgentSessionStatus | ''"
+        >{{ item.label }}</button>
+      </div>
+      <el-input v-model="search" clearable data-testid="session-search" placeholder="搜索标题、Agent、模型或会话 ID" />
+    </div>
 
     <div v-loading="loading" class="session-list">
-      <article
-        v-for="row in rows"
-        :key="row.id"
-        class="session-row"
-        :class="`session-row--${row.kind}`"
-        :data-testid="row.kind === 'legacy' ? 'legacy-session' : `agent-session-${row.id}`"
-      >
-        <template v-if="row.kind === 'agent'">
-          <header class="session-row-header">
-            <div>
-              <h2>{{ row.name }}</h2>
+      <table class="session-table">
+        <thead><tr><th>标题</th><th>Agent</th><th>模型</th><th>消息数</th><th>状态</th><th>操作</th></tr></thead>
+        <tbody>
+          <tr
+            v-for="row in filteredRows"
+            :key="row.id"
+            class="session-row"
+            :class="`session-row--${row.kind}`"
+            :data-testid="row.kind === 'legacy' ? 'legacy-session' : `agent-session-${row.id}`"
+          >
+            <td>
+              <a v-if="row.kind === 'legacy'" :href="row.legacyHref" class="session-title">{{ row.name }}</a>
+              <a v-else :href="`/projects/${projectId}/agent-sessions/${row.id}`" class="session-title">{{ row.name }}</a>
               <div class="session-id">{{ row.id }}</div>
-            </div>
-            <el-tag>v{{ row.agentVersion }}</el-tag>
-            <el-tag type="info">{{ row.status }}</el-tag>
-          </header>
-          <details class="session-pin-details">
-            <summary>
-              钉版 v{{ row.agentVersion }} · 环境 SHA {{ row.envSnapshotSha256 || '无' }}
-            </summary>
-            <VersionPinPanel
-              :version="row.version"
-              :env-snapshot="row.envSnapshot"
-              :env-snapshot-sha256="row.envSnapshotSha256"
-            />
-          </details>
-        </template>
-        <template v-else>
-          <div class="legacy-row-content">
-            <a :href="row.legacyHref">{{ row.name }}</a>
-            <span class="session-id">{{ row.id }}</span>
-            <el-tag type="info">{{ row.status }}</el-tag>
-            <span>Legacy 只读</span>
-          </div>
-        </template>
-      </article>
-      <p v-if="!loading && rows.length === 0" class="empty">暂无会话</p>
+              <details v-if="row.kind === 'agent'" class="session-pin-details">
+                <summary>钉版 v{{ row.agentVersion }} · 环境 SHA {{ row.envSnapshotSha256 || '无' }}</summary>
+                <VersionPinPanel :version="row.version" :env-snapshot="row.envSnapshot" :env-snapshot-sha256="row.envSnapshotSha256" />
+              </details>
+            </td>
+            <td>{{ row.agentName }}</td>
+            <td>{{ row.model }}</td>
+            <td>{{ row.messageCount ?? '—' }}</td>
+            <td><el-tag type="info">{{ row.status }}</el-tag></td>
+            <td>
+              <a v-if="row.kind === 'legacy'" :href="row.legacyHref">查看</a>
+              <a v-else :href="`/projects/${projectId}/agent-sessions/${row.id}`">进入会话</a>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <p v-if="!loading && filteredRows.length === 0" class="empty">暂无匹配会话</p>
     </div>
-    <div class="total">共 {{ total }} 条</div>
+    <div class="total">显示 {{ filteredRows.length }} 条 / 共 {{ total }} 条</div>
 
     <SessionCreateDialog
       v-model="createVisible"
@@ -290,11 +310,27 @@ async function submitCreate(request: CreateAgentSessionRequest): Promise<void> {
   min-height: 80px;
 }
 
+.session-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.status-filters { display: flex; flex-wrap: wrap; gap: 6px; }
+.status-filter { padding: 6px 12px; border: 1px solid var(--border); border-radius: 999px; color: var(--text-muted); background: var(--panel); cursor: pointer; }
+.status-filter.active { color: #fff; border-color: var(--primary); background: var(--primary); }
+.session-toolbar :deep(.el-input) { width: min(340px, 100%); }
+.session-table { width: 100%; border-collapse: collapse; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); }
+.session-table th, .session-table td { padding: 13px 14px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+.session-table th { color: var(--text-muted); background: var(--bg); font-size: 12px; font-weight: 600; }
+.session-table tbody tr:last-child td { border-bottom: 0; }
+.session-title { color: var(--text); font-weight: 600; text-decoration: none; }
+.session-title:hover { color: var(--primary); }
+
 .session-row {
-  padding: 16px;
   background: var(--el-bg-color);
-  border: 1px solid var(--el-border-color-light);
-  border-radius: 8px;
 }
 
 .session-row-header > div {

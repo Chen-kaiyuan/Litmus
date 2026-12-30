@@ -2082,6 +2082,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/agent-sessions/{sessionId}/instructions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sessionId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        /** 查询 Session 补充指令队列与交付状态 */
+        get: operations["ListSessionInstructions"];
+        put?: never;
+        /**
+         * 为当前活跃 Run 排队补充指令
+         * @description 指令按提交顺序持久化，并在工具结果后或下一模型请求前安全点注入；client_request_id 保证幂等
+         */
+        post: operations["QueueSessionInstruction"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/agent-sessions/{sessionId}/events": {
         parameters: {
             query?: never;
@@ -4128,6 +4151,13 @@ export interface components {
             agent_id: components["schemas"]["Id"];
             agent_version_id: components["schemas"]["Id"];
             agent_version: number;
+            agent_name: string;
+            /** @description 首条用户消息的安全摘要；无消息时为 Agent 会话 */
+            title: string;
+            /** @description 钉版模型的非敏感显示名 */
+            model: string;
+            /** @description 用户输入与助手消息的持久事件总数（兼容 user.input/user.message 与 assistant.message/agent.message） */
+            message_count: number;
             /** @description 创建时固定的 Skill ID 与不可变版本引用；不含正文或秘密 */
             skill_snapshot: components["schemas"]["SkillSnapshotEntry"][];
             /** @description 创建时选择的环境 ID（未选择为 null） */
@@ -4257,6 +4287,34 @@ export interface components {
             started_at: string | null;
             /** Format: date-time */
             finished_at: string | null;
+        };
+        QueueSessionInstructionRequest: {
+            input: string;
+            client_request_id: string;
+        };
+        SessionInstructionInfo: {
+            id: components["schemas"]["Id"];
+            session_id: components["schemas"]["Id"];
+            run_id: components["schemas"]["Id"];
+            client_request_id: string;
+            input: string;
+            /** @enum {string} */
+            status: "queued" | "injected" | "delivered" | "cancelled";
+            created_by: components["schemas"]["Id"];
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            injected_at: string | null;
+            /** Format: date-time */
+            delivered_at: string | null;
+            /** Format: date-time */
+            cancelled_at: string | null;
+        };
+        SessionInstructionListResponse: {
+            items: components["schemas"]["SessionInstructionInfo"][];
+            total: number;
+            limit: number;
+            offset: number;
         };
         /** @description 已提交持久语义事件；seq 在 Session 内连续且唯一，SSE id 使用此序号。assistant.delta 不使用本结构 */
         AgentEventInfo: {
@@ -13782,6 +13840,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RunInfo"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    ListSessionInstructions: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                sessionId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 指令分页列表 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionInstructionListResponse"];
+                };
+            };
+            default: components["responses"]["AgentAPIError"];
+        };
+    };
+    QueueSessionInstruction: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sessionId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["QueueSessionInstructionRequest"];
+            };
+        };
+        responses: {
+            /** @description 指令已排队或返回原幂等结果 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionInstructionInfo"];
                 };
             };
             default: components["responses"]["AgentAPIError"];

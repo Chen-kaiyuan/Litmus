@@ -43,15 +43,16 @@ type CaseExecutor interface {
 }
 
 type RunnerConfig struct {
-	DB         *gorm.DB
-	Gateways   GatewayResolver
-	Identities IdentityResolver
-	Tools      *ToolRegistry
-	Actions    *service.PendingActionService
-	Cases      CaseExecutor
-	Events     *service.AgentEventService
-	Runs       *service.AgentRunService
-	OwnerID    string
+	DB           *gorm.DB
+	Gateways     GatewayResolver
+	Identities   IdentityResolver
+	Tools        *ToolRegistry
+	Actions      *service.PendingActionService
+	Cases        CaseExecutor
+	Events       *service.AgentEventService
+	Runs         *service.AgentRunService
+	Instructions *service.AgentInstructionService
+	OwnerID      string
 }
 
 func NewRunner(config RunnerConfig) (*Runner, error) {
@@ -59,29 +60,42 @@ func NewRunner(config RunnerConfig) (*Runner, error) {
 		config.Actions == nil || config.Cases == nil || config.Events == nil || config.Runs == nil {
 		return nil, fmt.Errorf("%w: Runner 依赖未完整装配", service.ErrInvalidArgument)
 	}
+	if config.Instructions == nil {
+		config.Instructions = service.NewAgentInstructionService(config.DB)
+	}
 	return &Runner{
 		db: config.DB, gateways: config.Gateways, identities: config.Identities, tools: config.Tools,
-		actions: config.Actions, cases: config.Cases, events: config.Events, runs: config.Runs,
+		actions: config.Actions, cases: config.Cases, events: config.Events, runs: config.Runs, instructions: config.Instructions,
 		owner: config.OwnerID, cancels: make(map[int64]context.CancelFunc),
 	}, nil
 }
 
 type Runner struct {
-	db         *gorm.DB
-	gateways   GatewayResolver
-	identities IdentityResolver
-	tools      *ToolRegistry
-	actions    *service.PendingActionService
-	cases      CaseExecutor
-	events     *service.AgentEventService
-	runs       *service.AgentRunService
-	wg         sync.WaitGroup
-	mu         sync.Mutex
-	cancels    map[int64]context.CancelFunc
+	db           *gorm.DB
+	gateways     GatewayResolver
+	identities   IdentityResolver
+	tools        *ToolRegistry
+	actions      *service.PendingActionService
+	cases        CaseExecutor
+	events       *service.AgentEventService
+	runs         *service.AgentRunService
+	instructions *service.AgentInstructionService
+	wg           sync.WaitGroup
+	mu           sync.Mutex
+	cancels      map[int64]context.CancelFunc
 
 	owner            string
 	closed           bool
 	dispatcherCancel context.CancelFunc
+}
+
+func (r *Runner) instructionService() *service.AgentInstructionService {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.instructions == nil {
+		r.instructions = service.NewAgentInstructionService(r.db)
+	}
+	return r.instructions
 }
 
 func (r *Runner) ownerID() string {

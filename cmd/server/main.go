@@ -221,7 +221,7 @@ func main() {
 		Audit:       service.NewAuditService(db),
 		Dashboards:  dashboardSvc, JobRoles: jobRoleSvc, Settings: settingsSvc,
 		CodeAnalyses: codeAnalysisSvc, CodeDims: codeDimSvc, LarkAuth: larkAuthSvc,
-		Agents: agentSvc, Sessions: agentSessionSvc, Runs: agentRunSvc, Actions: pendingActionSvc,
+		Agents: agentSvc, Sessions: agentSessionSvc, Runs: agentRunSvc, Instructions: service.NewAgentInstructionService(db), Actions: pendingActionSvc,
 		Files: sessionFileSvc, CaseDesigner: caseDesignerSvc, AgentEvents: agentEventSvc,
 		OnActionDecided: runner.NotifyDecided, OnRunCancel: runner.CancelRun, OnRunCreated: onRunCreated,
 	}, api.GinServerOptions{

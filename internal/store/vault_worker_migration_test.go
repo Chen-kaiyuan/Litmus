@@ -50,7 +50,7 @@ func TestVaultWorkerMigrationAndSnowflakeIDs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Steps(-3); err != nil {
+	if err := m.Steps(-4); err != nil {
 		t.Fatal(err)
 	}
 	for _, table := range []string{"vault_secrets", "vault_secret_grants", "workers", "security_audit_logs"} {

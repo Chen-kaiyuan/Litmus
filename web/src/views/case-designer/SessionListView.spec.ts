@@ -203,6 +203,10 @@ function session(overrides: Partial<AgentSession> = {}): AgentSession {
     agent_id: 'agent-1',
     agent_version_id: 'version-1',
     agent_version: 1,
+    agent_name: 'Case Designer',
+    title: '登录测试会话',
+    model: 'GLM-5.4',
+    message_count: 2,
     skill_snapshot: [],
     env_id: 'env-1',
     env_snapshot: [
@@ -645,16 +649,16 @@ describe('Agent Session 合并列表与钉版创建', () => {
       .toEqual(['', 'env-b'])
   })
 
-  it('仅在 current 与路由项目匹配时采用 Case Designer 开关', async () => {
+  it('通用会话不受 Case Designer 项目开关限制，并随路由项目重新加载', async () => {
     const container = await mountView(false)
     const hasCreateButton = () => Array.from(container.querySelectorAll('button')).some((item) =>
       item.textContent === '新建 Session',
     )
-    expect(hasCreateButton()).toBe(false)
+    expect(hasCreateButton()).toBe(true)
 
     useProjectsStore().current = project(true, 'p2')
     await flush()
-    expect(hasCreateButton()).toBe(false)
+    expect(hasCreateButton()).toBe(true)
 
     route.params.projectId = 'p2'
     route.path = '/projects/p2/agent-sessions'
@@ -662,12 +666,34 @@ describe('Agent Session 合并列表与钉版创建', () => {
     expect(hasCreateButton()).toBe(true)
   })
 
-  it('项目开关关闭时不显示新建按钮，但 Legacy 历史入口仍只读可用', async () => {
+  it('项目开关关闭时仍可新建通用会话，Legacy 历史入口保持只读', async () => {
     vi.mocked(listAgentSessions).mockResolvedValue({ items: [legacyGeneration()], total: 1 })
     const container = await mountView(false)
 
-    expect(Array.from(container.querySelectorAll('button')).some((item) => item.textContent === '新建 Session')).toBe(false)
+    expect(Array.from(container.querySelectorAll('button')).some((item) => item.textContent === '新建 Session')).toBe(true)
     expect(container.querySelector<HTMLAnchorElement>('a[href="/projects/p1/generations/7"]')?.textContent).toContain('旧生成 7')
     expect(createAgentSession).not.toHaveBeenCalled()
+  })
+
+  it('提供状态 chips、搜索和包含真实摘要的会话表格', async () => {
+    vi.mocked(listAgentSessions).mockResolvedValue({
+      items: [session(), session({ id: 'session-boundary', title: '边界用例会话', agent_name: '通用 Agent', model: 'GLM-5.4', status: 'completed', message_count: 8 })],
+      total: 2,
+    })
+    const container = await mountView(true)
+    expect(container.querySelector('.session-table')?.textContent).toContain('GLM-5.4')
+    expect(container.querySelector('.session-table')?.textContent).toContain('通用 Agent')
+    expect(container.querySelector('.session-table')?.textContent).toContain('8')
+
+    container.querySelector<HTMLButtonElement>('[data-testid="status-running"]')!.click()
+    await flush()
+    expect(vi.mocked(listAgentSessions).mock.calls.at(-1)?.[1]).toMatchObject({ status: 'running' })
+
+    const search = container.querySelector<HTMLInputElement>('[data-testid="session-search"]')!
+    search.value = '边界'
+    search.dispatchEvent(new Event('input'))
+    await flush()
+    expect(container.querySelectorAll('.session-row--agent')).toHaveLength(1)
+    expect(container.querySelector('.session-row--agent')?.textContent).toContain('边界用例会话')
   })
 })

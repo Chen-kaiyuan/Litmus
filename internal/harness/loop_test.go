@@ -273,7 +273,7 @@ func TestLoopProposePlanApprovalThenCreateCase(t *testing.T) {
 	f := newHarnessFixture(t, []modelgateway.Script{
 		harnessToolScript(modelgateway.ToolCall{ID: "plan-call", Name: "propose_plan", Arguments: json.RawMessage(`{"steps":[{"title":"step"}]}`)}),
 		harnessToolScript(modelgateway.ToolCall{ID: "create-call", Name: "create_case", Arguments: json.RawMessage(`{"title":"批准后创建","project_id":"1"}`)}),
-		harnessTextScript("创建完成"),
+		{Events: []modelgateway.StreamEvent{{Type: modelgateway.StreamTextDelta, Text: "创建完成"}, {Type: modelgateway.StreamUsage, Usage: &modelgateway.Usage{InputTokens: 5, OutputTokens: 2, TotalTokens: 7}}}},
 	})
 	run := f.newRun(t, "计划审批创建", false)
 	if err := f.runner.Run(context.Background(), run.ID); err != nil {
@@ -294,6 +294,10 @@ func TestLoopProposePlanApprovalThenCreateCase(t *testing.T) {
 	if create.Status != "pending" || f.currentRun(t, run.ID).Status != "waiting_approval" || harnessCountCases(t, f.db) != 0 {
 		t.Fatalf("创建未进入二次暂停: action=%+v run=%+v", create, f.currentRun(t, run.ID))
 	}
+	instructions := service.NewAgentInstructionService(f.db)
+	if _, err := instructions.Queue(f.actor, f.session.ID, service.QueueAgentInstructionInput{Input: "批准后补充边界场景", ClientRequestID: "e2e-follow-up-001"}); err != nil {
+		t.Fatalf("queue follow-up during approval: %v", err)
+	}
 	f.approve(t, &create)
 	if err := f.runner.ResumeDecided(create.ID); err != nil {
 		t.Fatalf("恢复创建: %v", err)
@@ -312,6 +316,48 @@ func TestLoopProposePlanApprovalThenCreateCase(t *testing.T) {
 		!harnessRequestHasToolResult(requests[2], "create-call", "批准后创建") {
 		t.Fatalf("批准工具结果未按序送回模型: %+v", requests)
 	}
+	var queued store.AgentSessionInstruction
+	if err := f.db.Where("run_id = ? AND client_request_id = ?", run.ID, "e2e-follow-up-001").First(&queued).Error; err != nil {
+		t.Fatal(err)
+	}
+	if queued.Status != "delivered" {
+		t.Fatalf("follow-up status=%q, want delivered", queued.Status)
+	}
+	replayed, err := f.events.Replay(f.actor, f.session.ID, 0, 1000)
+	if err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	for index, event := range replayed {
+		if event.Seq != int64(index+1) {
+			t.Fatalf("non-contiguous replay at %d: seq=%d", index, event.Seq)
+		}
+	}
+	for _, eventType := range []string{"tool.requested", "tool.completed", "approval.requested", "instruction.injected", "usage.updated", "run.succeeded"} {
+		found := false
+		for _, event := range replayed {
+			found = found || event.Type == eventType
+		}
+		if !found {
+			t.Errorf("replay missing %s", eventType)
+		}
+	}
+	var created store.TestCase
+	if err := f.db.Where("origin_pending_action_id = ?", create.ID).First(&created).Error; err != nil {
+		t.Fatal(err)
+	}
+	if created.Source == nil {
+		t.Fatal("case source is nil")
+	}
+	if *created.Source != "agent" {
+		t.Fatalf("case source mismatch: got=%q, want agent", *created.Source)
+	}
+	if created.AgentSessionID == nil || *created.AgentSessionID != f.session.ID {
+		t.Fatalf("case session provenance mismatch: got=%v want=%d", created.AgentSessionID, f.session.ID)
+	}
+	if created.AgentRunID == nil || *created.AgentRunID != run.ID {
+		t.Fatalf("case run provenance mismatch: got=%v want=%d", created.AgentRunID, run.ID)
+	}
+	// 产物编目由独立 session-files 测试覆盖；正式用例只保留来源，不重复伪造文件。
 }
 
 func TestRunnerMultiApprovalResumeWaitsForAllResults(t *testing.T) {

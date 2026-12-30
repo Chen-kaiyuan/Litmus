@@ -17,14 +17,15 @@ import (
 )
 
 type loopState struct {
-	runner    *Runner
-	run       *store.AgentRun
-	session   *store.AgentSession
-	version   *store.AgentVersion
-	actor     *service.Identity
-	principal service.PrincipalRef
-	runtime   modelgateway.ResolvedRuntime
-	steps     int
+	runner                *Runner
+	run                   *store.AgentRun
+	session               *store.AgentSession
+	version               *store.AgentVersion
+	actor                 *service.Identity
+	principal             service.PrincipalRef
+	runtime               modelgateway.ResolvedRuntime
+	steps                 int
+	pendingInstructionIDs []int64
 }
 
 type assistantEventPayload struct {
@@ -37,6 +38,20 @@ type toolEventPayload struct {
 	ToolName   string                  `json:"tool_name"`
 	ActionID   int64                   `json:"action_id,omitempty"`
 	Result     modelgateway.ToolResult `json:"result"`
+}
+
+type toolRequestEventPayload struct {
+	ToolCallID string          `json:"tool_call_id"`
+	ToolName   string          `json:"tool_name"`
+	Args       json.RawMessage `json:"args"`
+}
+
+type usageEventPayload struct {
+	InputTokens       int64 `json:"input_tokens"`
+	OutputTokens      int64 `json:"output_tokens"`
+	TotalTokens       int64 `json:"total_tokens"`
+	DeltaInputTokens  int64 `json:"delta_input_tokens"`
+	DeltaOutputTokens int64 `json:"delta_output_tokens"`
 }
 
 type runInput struct {
@@ -72,6 +87,17 @@ func (s *loopState) execute(ctx context.Context) error {
 		}
 		if s.version.MaxSteps > 0 && s.steps >= s.version.MaxSteps {
 			return errBudgetExceeded
+		}
+		s.pendingInstructionIDs = nil
+		for {
+			instruction, err := s.runner.instructionService().InjectNext(s.run.ID, s.run.FencingToken)
+			if err != nil {
+				return err
+			}
+			if instruction == nil {
+				break
+			}
+			s.pendingInstructionIDs = append(s.pendingInstructionIDs, instruction.ID)
 		}
 		messages, err := s.rebuildMessages(ctx)
 		if err != nil {
@@ -120,6 +146,10 @@ func (s *loopState) execute(ctx context.Context) error {
 		if err := s.persistAssistant(text.String(), calls, usage); err != nil {
 			return err
 		}
+		if err := s.runner.instructionService().MarkDelivered(s.run.ID, s.run.FencingToken, s.pendingInstructionIDs); err != nil {
+			return err
+		}
+		s.pendingInstructionIDs = nil
 		s.steps++
 		if s.version.MaxInputTokens > 0 && s.run.InputTokens > int64(s.version.MaxInputTokens) {
 			return errBudgetExceeded
@@ -135,6 +165,13 @@ func (s *loopState) execute(ctx context.Context) error {
 			return errWaitingApproval
 		}
 		if len(calls) == 0 {
+			instruction, err := s.runner.instructionService().InjectNext(s.run.ID, s.run.FencingToken)
+			if err != nil {
+				return err
+			}
+			if instruction != nil {
+				continue
+			}
 			return nil
 		}
 	}
@@ -440,6 +477,14 @@ func (s *loopState) rebuildMessages(ctx context.Context) ([]modelgateway.Message
 					Role: modelgateway.RoleUser, Content: []modelgateway.ContentPart{{Type: "text", Text: input.Input}},
 				})
 			}
+		case "instruction.injected":
+			var payload struct {
+				Input string `json:"input"`
+			}
+			if err := json.Unmarshal([]byte(event.PayloadJSON), &payload); err != nil {
+				return nil, fmt.Errorf("重建补充指令: %w", err)
+			}
+			messages = append(messages, modelgateway.Message{Role: modelgateway.RoleUser, Content: []modelgateway.ContentPart{{Type: "text", Text: payload.Input}}})
 		case "assistant.message":
 			var payload assistantEventPayload
 			if err := json.Unmarshal([]byte(event.PayloadJSON), &payload); err != nil {
@@ -506,7 +551,7 @@ func (s *loopState) persistAssistant(text string, calls []modelgateway.ToolCall,
 	if text != "" {
 		content = append(content, modelgateway.ContentPart{Type: "text", Text: text})
 	}
-	var committed *store.AgentEvent
+	var committed, usageCommitted *store.AgentEvent
 	err := s.runner.db.Transaction(func(tx *gorm.DB) error {
 		if err := validateRunForEvent(tx, s.run); err != nil {
 			return err
@@ -528,6 +573,9 @@ func (s *loopState) persistAssistant(text string, calls []modelgateway.ToolCall,
 			SessionID: s.session.ID, RunID: &runID, Type: "assistant.message",
 			Payload: assistantEventPayload{Content: content, ToolCalls: calls},
 		})
+		if err == nil && (usage.InputTokens != 0 || usage.OutputTokens != 0 || usage.TotalTokens != 0) {
+			usageCommitted, err = s.appendUsageEvent(tx, usage, inputTokens, outputTokens)
+		}
 		if err == nil {
 			s.run.InputTokens = inputTokens
 			s.run.OutputTokens = outputTokens
@@ -536,12 +584,16 @@ func (s *loopState) persistAssistant(text string, calls []modelgateway.ToolCall,
 	})
 	if err == nil {
 		s.runner.events.PublishCommitted(committed)
+		if usageCommitted != nil {
+			s.runner.events.PublishCommitted(usageCommitted)
+		}
 	}
 	return err
 }
 
 func (s *loopState) persistUsage(usage modelgateway.Usage) error {
-	return s.runner.db.Transaction(func(tx *gorm.DB) error {
+	var committed *store.AgentEvent
+	err := s.runner.db.Transaction(func(tx *gorm.DB) error {
 		if err := validateRunForEvent(tx, s.run); err != nil {
 			return err
 		}
@@ -556,9 +608,25 @@ func (s *loopState) persistUsage(usage modelgateway.Usage) error {
 		if result.RowsAffected != 1 {
 			return service.ErrConflict
 		}
-		s.run.InputTokens = inputTokens
-		s.run.OutputTokens = outputTokens
-		return nil
+		var err error
+		committed, err = s.appendUsageEvent(tx, usage, inputTokens, outputTokens)
+		if err == nil {
+			s.run.InputTokens = inputTokens
+			s.run.OutputTokens = outputTokens
+		}
+		return err
+	})
+	if err == nil {
+		s.runner.events.PublishCommitted(committed)
+	}
+	return err
+}
+
+func (s *loopState) appendUsageEvent(tx *gorm.DB, usage modelgateway.Usage, inputTokens, outputTokens int64) (*store.AgentEvent, error) {
+	runID := s.run.ID
+	return s.runner.events.Append(tx, service.AppendEventInput{
+		SessionID: s.session.ID, RunID: &runID, Type: "usage.updated",
+		Payload: usageEventPayload{InputTokens: inputTokens, OutputTokens: outputTokens, TotalTokens: inputTokens + outputTokens, DeltaInputTokens: int64(usage.InputTokens), DeltaOutputTokens: int64(usage.OutputTokens)},
 	})
 }
 
@@ -586,6 +654,36 @@ func (s *loopState) appendToolEvent(eventType string, call modelgateway.ToolCall
 	return err
 }
 
+func (s *loopState) appendToolRequest(call modelgateway.ToolCall) error {
+	var existing []store.AgentEvent
+	if err := s.runner.db.Where("run_id = ? AND type = ?", s.run.ID, "tool.requested").Find(&existing).Error; err != nil {
+		return err
+	}
+	for _, event := range existing {
+		var payload toolRequestEventPayload
+		if json.Unmarshal([]byte(event.PayloadJSON), &payload) == nil && payload.ToolCallID == call.ID {
+			return nil
+		}
+	}
+	var committed *store.AgentEvent
+	err := s.runner.db.Transaction(func(tx *gorm.DB) error {
+		if err := validateRunForEvent(tx, s.run); err != nil {
+			return err
+		}
+		runID := s.run.ID
+		var err error
+		committed, err = s.runner.events.Append(tx, service.AppendEventInput{
+			SessionID: s.session.ID, RunID: &runID, Type: "tool.requested",
+			Payload: toolRequestEventPayload{ToolCallID: call.ID, ToolName: call.Name, Args: call.Arguments},
+		})
+		return err
+	})
+	if err == nil {
+		s.runner.events.PublishCommitted(committed)
+	}
+	return err
+}
+
 func (s *loopState) policy(name string) service.ToolPolicy {
 	policy := s.runner.tools.Policy(name)
 	var pinned map[string]service.ToolPolicy
@@ -601,6 +699,9 @@ func (s *loopState) processToolCalls(ctx context.Context, calls []modelgateway.T
 	paused := false
 	for _, call := range calls {
 		if err := s.validateActive(ctx); err != nil {
+			return false, err
+		}
+		if err := s.appendToolRequest(call); err != nil {
 			return false, err
 		}
 		if call.Name == "propose_plan" || call.Name == "create_case" {

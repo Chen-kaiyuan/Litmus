@@ -558,6 +558,12 @@ func TestCaseDesignerListAgentSessionsLegacyAndStatusFilter(t *testing.T) {
 			if item["status"] != "completed" {
 				t.Fatalf("Agent Session status=%v, want completed", item["status"])
 			}
+			if item["agent_name"] != "Case Designer" || item["title"] == "" || item["model"] == "" {
+				t.Fatalf("工作台列表缺少 Agent/标题/模型摘要: %+v", item)
+			}
+			if count, ok := item["message_count"].(float64); !ok || count < 1 {
+				t.Fatalf("工作台列表缺少真实消息数: %+v", item)
+			}
 		}
 	}
 	if !foundAgent {
