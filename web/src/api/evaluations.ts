@@ -13,6 +13,7 @@ export type RunEvaluationInput = components['schemas']['RunEvaluationInput']
 export type EvalRun = components['schemas']['EvalRun']
 export type EvalResult = components['schemas']['EvalResult']
 export type EvalDimensionResult = components['schemas']['EvalDimensionResult']
+export type EvalRunBinding = components['schemas']['EvalRunBinding']
 
 export interface EvalSetView {
   set: EvalSet
@@ -35,6 +36,7 @@ export interface EvalRunView {
     next_agent_unlocked?: boolean
   }
   results: EvalResultView[]
+  bindings: EvalRunBinding[]
 }
 
 export async function listEvaluationSets(projectId: string, search = '', source = ''): Promise<EvalSet[]> {

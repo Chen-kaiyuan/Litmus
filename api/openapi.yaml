@@ -12115,6 +12115,7 @@ components:
         source: { type: string }
         agent_id: { type: string }
         current_version: { type: integer }
+        item_count: { type: integer, format: int64 }
         rubric_json: { type: string }
         created_by: { type: string }
         created_at: { type: string, format: date-time }
@@ -12321,12 +12322,25 @@ components:
       properties:
         result: { $ref: "#/components/schemas/EvalResult" }
         dimensions: { type: array, items: { $ref: "#/components/schemas/EvalDimensionResult" } }
+    EvalRunBinding:
+      type: object
+      required: [id, eval_run_id, eval_item_id, session_id, agent_run_id, session_status, output_text, created_at]
+      properties:
+        id: { type: string }
+        eval_run_id: { type: string }
+        eval_item_id: { type: string }
+        session_id: { type: string }
+        agent_run_id: { type: string }
+        session_status: { type: string }
+        output_text: { type: string }
+        created_at: { type: string, format: date-time }
     EvalRunView:
       type: object
-      required: [run, results]
+      required: [run, results, bindings]
       properties:
         run: { $ref: "#/components/schemas/EvalRun" }
         results: { type: array, items: { $ref: "#/components/schemas/EvalResultView" } }
+        bindings: { type: array, items: { $ref: "#/components/schemas/EvalRunBinding" } }
 
 security:
   - sessionCookie: []

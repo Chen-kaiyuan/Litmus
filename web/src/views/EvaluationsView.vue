@@ -31,6 +31,8 @@ const activeTab = ref('data')
 const preview = ref<EvalPreview | null>(null)
 const synthesisFile = ref<UploadFile | null>(null)
 const submitting = ref(false)
+const sourceDialogVisible = ref(false)
+const sourceMode = ref<'jsonl' | 'json' | 'ai' | 'session'>('json')
 
 const createForm = reactive({ name: '', description: '', text: '' })
 const editForm = reactive({ name: '', description: '' })
@@ -71,18 +73,29 @@ async function openSet(row: EvalSet | EvalSetView, tab = 'data'): Promise<void> 
   } catch (err) { ElMessage.error(errorMessage(err)) }
 }
 
-async function createFreeTextSet(): Promise<void> {
+// 粘贴 JSON / 文件 / AI 均进入统一预览确认流程，不再绕过分析直接入库。
+function openSource(mode: 'jsonl' | 'json' | 'ai' | 'session'): void {
+  sourceMode.value = mode
+  sourceDialogVisible.value = true
+  if (mode === 'jsonl') synth.source = 'file'
+  if (mode === 'ai') synth.source = 'requirement'
+}
+
+async function createJSONSet(): Promise<void> {
   if (!createForm.name.trim()) { ElMessage.warning('请输入评测集名称'); return }
-  submitting.value = true
   try {
-    const items = createForm.text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
-      .map((query) => ({ query, source_type: 'free_text' }))
-    const created = await createEvaluationSet(projectId.value, {
-      name: createForm.name.trim(), description: createForm.description, source: 'free_text', items,
+    const raw = createForm.text.trim()
+    const parsed: unknown = raw.startsWith('[') ? JSON.parse(raw) : raw.split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line))
+    if (!Array.isArray(parsed) || !parsed.length) throw new Error('至少提供一条 JSON/JSONL 条目')
+    const items = parsed.map((entry, index) => {
+      if (!entry || typeof entry !== 'object') throw new Error(`第 ${index + 1} 条不是对象`)
+      const row = entry as Record<string, unknown>
+      return { ...row, query: String(row.query ?? row.input ?? ''), expected: String(row.expected ?? ''), source_type: 'free_text' }
     })
-    createForm.name = ''; createForm.description = ''; createForm.text = ''
+    const created = await createEvaluationSet(projectId.value, { name: createForm.name.trim(), description: createForm.description, source: 'free_text', items })
+    sourceDialogVisible.value = false
     await loadSets(); await openSet(created)
-  } catch (err) { ElMessage.error(errorMessage(err)) } finally { submitting.value = false }
+  } catch (err) { ElMessage.error(errorMessage(err)) }
 }
 
 async function saveEdit(): Promise<void> {
@@ -147,6 +160,7 @@ async function confirmSynthesis(): Promise<void> {
       analysis: preview.value.analysis, items: preview.value.items,
     })
     preview.value = null; synth.text = ''; synthesisFile.value = null
+    sourceDialogVisible.value = false
     await loadSets(); await openSet(created)
   } catch (err) { ElMessage.error(errorMessage(err)) }
 }
@@ -163,6 +177,7 @@ async function importOnlineRuns(): Promise<void> {
         sample_rate: sample.sample_rate, sample_seed: sample.sample_seed, limit: sample.limit,
       },
     })
+    sourceDialogVisible.value = false
     await loadSets(); await openSet(created)
   } catch (err) { ElMessage.error(errorMessage(err)) }
 }
@@ -210,32 +225,14 @@ onMounted(() => { void loadSets() })
 
 <template>
   <div class="page-container evaluation-page">
-    <div class="page-header"><div><h2>评测集与 Rubric</h2><p>真实运行采样、合成分析与独立 Judge 四维评分</p></div><el-tag type="info">权重 35 / 25 / 25 / 15</el-tag></div>
+    <div class="page-header"><div><h1>评测中心</h1><p>评测集 + Rubric + 自迭代：用测试方法论打磨测试 Agent</p></div><div class="page-actions"><el-button :disabled="!canWrite" @click="openSource('jsonl')">上传 JSONL</el-button><el-button :disabled="!canWrite" @click="openSource('json')">粘贴 JSON</el-button><el-button :disabled="!canWrite" type="primary" @click="openSource('ai')">AI 生成</el-button><el-button :disabled="!canWrite" @click="openSource('session')">从 Session 导入</el-button></div></div>
+    <div class="eval-set-grid" v-loading="loading">
+      <el-card v-for="set in sets" :key="set.id" class="eval-set-card" shadow="hover" @click="openSet(set)"><div class="card-header"><h3>{{ set.name }}</h3><el-tag>{{ set.item_count }} 条</el-tag></div><p>{{ set.description || '暂无描述' }}</p><dl><div><dt>输入 / 期望</dt><dd>Query / Expected</dd></div><div><dt>Agent / Rubric</dt><dd>独立 Judge · 四维评分</dd></div><div><dt>更新时间</dt><dd>{{ set.updated_at }}</dd></div></dl><el-button text type="primary">查看条目</el-button></el-card>
+      <el-empty v-if="!sets.length && !loading" description="暂无评测集" />
+    </div>
+    <div class="eval-overview-grid"><el-card><template #header><strong>Rubric 规则</strong></template><el-table :data="sets" size="small" @row-click="openSet($event, 'rules')"><el-table-column prop="name" label="评测集" min-width="160" /><el-table-column label="维度"><template #default>功能完成度 / 软件工程 / 测试设计 / 上下文理解</template></el-table-column><el-table-column label="Judge"><template #default>独立模型</template></el-table-column><el-table-column prop="current_version" label="版本" width="70" /></el-table></el-card><el-card><template #header><strong>评测任务</strong></template><el-table :data="runs" size="small"><el-table-column label="Agent"><template #default="scope">{{ agents.find((agent) => String(agent.id) === String(scope.row.agent_id))?.name ?? scope.row.agent_id }}</template></el-table-column><el-table-column prop="agent_version" label="版本" width="60" /><el-table-column prop="eval_set_version" label="评测集" width="70" /><el-table-column prop="score" label="得分" width="70" /><el-table-column label="通过" width="90"><template #default="scope">{{ scope.row.passed_count ?? 0 }}/{{ scope.row.scored_count ?? 0 }}</template></el-table-column><el-table-column prop="status" label="状态" width="100" /></el-table><el-empty v-if="!runs.length" description="选择评测集查看任务" /></el-card></div>
     <el-row :gutter="16">
-      <el-col :span="7">
-        <el-card shadow="never">
-          <template #header><div class="card-header"><span>评测集</span><el-button text @click="loadSets">刷新</el-button></div></template>
-          <el-input v-model="search" placeholder="搜索名称" clearable @change="loadSets" />
-          <el-select v-model="sourceFilter" placeholder="全部来源" clearable class="full" @change="loadSets">
-            <el-option label="自由文本" value="free_text" /><el-option label="需求合成" value="requirement" />
-            <el-option label="文件合成" value="file" /><el-option label="运行记录" value="run_records" />
-            <el-option label="在线采样" value="online_sampling" /><el-option label="用例集" value="test_cases" />
-          </el-select>
-          <el-table v-loading="loading" :data="sets" size="small" @row-click="openSet($event)">
-            <el-table-column prop="name" label="名称" min-width="120" />
-            <el-table-column prop="current_version" label="版本" width="58" />
-            <el-table-column prop="source" label="来源" width="100" />
-          </el-table>
-          <el-divider />
-          <el-form label-position="top" size="small">
-            <el-form-item label="新建自由文本评测集"><el-input v-model="createForm.name" placeholder="名称" /></el-form-item>
-            <el-input v-model="createForm.description" placeholder="描述" class="field" />
-            <el-input v-model="createForm.text" type="textarea" :rows="4" placeholder="每行一个测试查询" class="field" />
-            <el-button type="primary" :disabled="!canWrite" :loading="submitting" @click="createFreeTextSet">创建</el-button>
-          </el-form>
-        </el-card>
-      </el-col>
-      <el-col :span="17">
+      <el-col :span="24">
         <el-empty v-if="!selected" description="选择评测集，或从左侧创建" />
         <el-card v-else shadow="never" class="detail-card">
           <template #header><div class="card-header"><strong>{{ selected.set.name }}</strong><span>v{{ selected.set.current_version }} · {{ selected.set.source }}</span></div></template>
@@ -307,6 +304,7 @@ onMounted(() => { void loadSets() })
               </el-form>
               <el-table :data="runs" size="small" class="field"><el-table-column prop="id" label="Run" min-width="150" /><el-table-column prop="status" label="状态" width="90" /><el-table-column prop="score" label="总分" width="80" /><el-table-column prop="next_agent_unlocked" label="解锁" width="70" /><el-table-column label="操作"><template #default="scope"><el-button text @click="showRun(scope.row.id)">结果与证据</el-button></template></el-table-column></el-table>
               <template v-if="activeRun">
+                <div class="run-session-links"><el-button v-for="binding in activeRun.bindings.filter((item) => item.session_id)" :key="binding.session_id" size="small" type="primary" plain tag="a" :href="`/projects/${projectId}/agent-sessions/${binding.session_id}`">会话回放 · {{ binding.eval_item_id }}</el-button></div>
                 <el-alert class="field" :type="activeRun.run.status === 'succeeded' ? 'success' : 'warning'" :closable="false" :title="`状态 ${activeRun.run.status}；总分 ${activeRun.run.score ?? 'null'}；通过 ${activeRun.run.passed_count ?? 0}/${activeRun.run.scored_count ?? 0}；系统错误 ${activeRun.run.system_error_count ?? 0}`" />
                 <el-card v-for="entry in activeRun.results" :key="entry.result.id" shadow="never" class="field">
                   <div class="card-header"><strong>条目 {{ entry.result.eval_item_id }} · {{ entry.result.score ?? 'null' }} 分</strong><el-tag :type="entry.result.passed ? 'success' : 'danger'">{{ entry.result.passed == null ? '未评分' : entry.result.passed ? '通过' : '失败' }}</el-tag></div>
@@ -321,6 +319,11 @@ onMounted(() => { void loadSets() })
         </el-card>
       </el-col>
     </el-row>
+    <el-dialog v-model="sourceDialogVisible" :title="sourceMode === 'jsonl' ? '上传 JSONL' : sourceMode === 'json' ? '粘贴 JSON' : sourceMode === 'ai' ? 'AI 生成评测集' : '从 Session 导入'" width="680px">
+      <template v-if="sourceMode === 'json'"><el-input v-model="createForm.name" placeholder="评测集名称" class="field" /><el-input v-model="createForm.description" placeholder="描述" class="field" /><el-input v-model="createForm.text" type="textarea" :rows="8" placeholder='[{"query":"输入","expected":"期望"}]，或每行一个 JSON 对象' class="field" /><el-button type="primary" @click="createJSONSet">校验并创建</el-button></template>
+      <template v-else-if="sourceMode === 'jsonl' || sourceMode === 'ai'"><el-input v-model="synth.name" placeholder="确认入库后的评测集名称" class="field" /><el-input v-if="sourceMode === 'ai'" v-model="synth.text" type="textarea" :rows="7" placeholder="输入需求，生成边界与异常条目" class="field" /><el-upload v-else v-model:file-list="synthesisFileList" :auto-upload="false" :limit="1" :on-change="(file: UploadFile) => synthesisFile = file" class="field"><el-button>选择 JSONL / JSON / Office / Markdown 文件</el-button></el-upload><el-button type="primary" :loading="submitting" @click="synthesize">生成预览与覆盖率分析</el-button><template v-if="preview"><el-alert class="field" type="success" :closable="false" :title="`边界 ${preview.analysis?.boundary_cases ?? 0} · 异常 ${preview.analysis?.exception_cases ?? 0} · 重复 ${preview.analysis?.duplicates ?? 0}`" /><el-table :data="preview.items" size="small" max-height="280"><el-table-column prop="query" label="Query" /><el-table-column prop="expected" label="Expected" /></el-table><el-button type="success" class="field" @click="confirmSynthesis">预览确认入库</el-button></template></template>
+      <template v-else><el-input v-model="sample.name" placeholder="采样评测集名称" class="field" /><el-select v-model="sample.agent_id" clearable placeholder="Agent" class="field"><el-option v-for="agent in agents" :key="agent.id" :label="agent.name" :value="String(agent.id)" /></el-select><el-input v-model="sample.task" placeholder="任务关键词" class="field" /><el-select v-model="sample.result" clearable placeholder="运行结果" class="field"><el-option label="成功" value="succeeded" /><el-option label="失败" value="failed" /></el-select><el-date-picker v-model="sample.from" type="datetime" value-format="YYYY-MM-DDTHH:mm:ssZ" placeholder="开始时间" /><el-date-picker v-model="sample.to" type="datetime" value-format="YYYY-MM-DDTHH:mm:ssZ" placeholder="结束时间" /><div class="field"><span>采样率</span><el-input-number v-model="sample.sample_rate" :min="0" :max="1" :step="0.1" /><span> 最大条目</span><el-input-number v-model="sample.limit" :min="1" :max="50" /></div><el-button type="primary" @click="importOnlineRuns">筛选并采样真实 Session</el-button></template>
+    </el-dialog>
   </div>
 </template>
 
@@ -338,4 +341,21 @@ export default {
 .card-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .detail-card { min-height: 640px; }
 .output { max-height: 220px; overflow: auto; white-space: pre-wrap; background: var(--el-fill-color-light); padding: 12px; border-radius: 6px; }
+.evaluation-page { display: grid; gap: 18px; }
+.page-header, .card-header, .page-actions, .run-session-links { display: flex; align-items: center; gap: 10px; }
+.page-header, .card-header { justify-content: space-between; }
+.page-header h1 { margin: 0 0 6px; font-size: 22px; }
+.page-header p { margin: 0; color: var(--muted, #7a8199); }
+.eval-set-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.eval-set-card { cursor: pointer; }
+.eval-set-card h3 { margin: 0; }
+.eval-set-card p { color: #646b80; min-height: 40px; }
+.eval-set-card dl { display: grid; gap: 8px; font-size: 12px; }
+.eval-set-card dl div { display: flex; justify-content: space-between; gap: 8px; }
+.eval-set-card dt { color: #8a90a3; }
+.eval-set-card dd { margin: 0; text-align: right; }
+.eval-overview-grid { display: grid; grid-template-columns: 1fr 1.2fr; gap: 16px; }
+.run-session-links { flex-wrap: wrap; margin-bottom: 12px; }
+@media (max-width: 1100px) { .eval-set-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .eval-overview-grid { grid-template-columns: 1fr; } }
+@media (max-width: 720px) { .eval-set-grid { grid-template-columns: 1fr; } .page-header { align-items: flex-start; flex-direction: column; } }
 </style>

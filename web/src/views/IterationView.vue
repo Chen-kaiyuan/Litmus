@@ -42,7 +42,10 @@
       </el-tab-pane>
       <el-tab-pane label="优化" name="optimize" :disabled="!selectedRound">
         <template v-if="selectedRound">
+          <div class="iteration-stepper"><div class="iteration-step"><span>基线</span><strong>{{ displayScore(selectedRound.round.baseline_score) }}</strong><el-tag size="small">Baseline</el-tag></div><button v-for="round in rounds" :key="round.id" class="iteration-step" :class="{ active: round.id === selectedRound.round.id }" @click="openRound(round)"><span>第 {{ round.round_no }} 轮</span><strong>{{ displayScore(round.candidate_score) }}</strong><el-tag size="small" :type="round.status === 'accepted' ? 'success' : 'danger'">{{ round.status === 'accepted' ? '接受' : '拒绝' }}</el-tag></button></div>
+          <div class="toolbar"><div class="run-session-links"><el-button v-for="binding in baselineRunView?.bindings.filter((item) => item.session_id) ?? []" :key="binding.session_id" size="small" tag="a" :href="`/projects/${projectId}/agent-sessions/${binding.session_id}`">会话回放 · 基线条目 {{ binding.eval_item_id }}</el-button></div></div>
           <div class="toolbar"><el-tag :type="selectedRound.round.status === 'accepted' ? 'success' : 'warning'">{{ selectedRound.round.status }}</el-tag><el-button v-if="selectedRound.round.status === 'accepted' && !selectedTask?.applied_agent_version_id" type="primary" @click="applyRound">人工应用并发布新版本</el-button></div>
+          <div class="dimension-compare"><div v-for="dimension in selectedRound.dimension_comparison" :key="dimension.key" class="dimension-compare__row"><div><strong>{{ dimension.name }}</strong><span>基线 {{ displayScore(dimension.baseline) }} → 候选 {{ displayScore(dimension.candidate) }}</span></div><div class="compare-track"><i class="baseline" :style="{ width: `${dimension.baseline ?? 0}%` }"></i><i class="candidate" :style="{ width: `${dimension.candidate ?? 0}%` }"></i></div></div></div>
           <el-table :data="selectedRound.dimension_comparison" border>
             <el-table-column prop="name" label="维度" min-width="150" />
             <el-table-column label="基线" width="100"><template #default="{ row }">{{ displayScore(row.baseline) }}</template></el-table-column>
@@ -50,12 +53,13 @@
             <el-table-column label="变化" width="100"><template #default="{ row }">{{ row.delta == null ? '—' : row.delta.toFixed(2) }}</template></el-table-column>
             <el-table-column label="回退" width="90"><template #default="{ row }"><el-tag v-if="row.regressed" type="danger">回退</el-tag><span v-else>否</span></template></el-table-column>
           </el-table>
-          <el-card class="candidate-card"><template #header>候选 Prompt</template><pre>{{ selectedRound.round.candidate_prompt }}</pre></el-card>
+          <el-card class="candidate-card"><template #header>候选变更 diff</template><pre>{{ selectedRound.round.candidate_prompt }}</pre></el-card>
           <el-collapse><el-collapse-item title="候选配置 JSON" name="config"><pre>{{ selectedRound.round.candidate_config_json }}</pre></el-collapse-item></el-collapse>
         </template>
       </el-tab-pane>
       <el-tab-pane label="复盘" name="review" :disabled="!selectedRound">
         <template v-if="selectedRound">
+          <el-card class="diagnosis-card"><template #header><strong>低分诊断（LLM）</strong></template><p v-if="!selectedRound.diagnosis.length" class="muted">本轮没有低分维度</p></el-card>
           <el-table :data="selectedRound.diagnosis" border><el-table-column prop="dimension" label="失败维度" width="190" /><el-table-column prop="reason" label="进入修订的反馈" /></el-table>
           <el-card v-for="result in selectedRound.results" :key="result.id" class="result-card">
             <template #header><span>条目 {{ result.eval_item_id }} · {{ result.status }} · {{ displayScore(result.score) }}</span></template>
@@ -118,7 +122,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { useRoute } from 'vue-router'
 import { useProjectsStore } from '@/stores/projects'
 import { listAgentCatalog, type AgentCatalogItem } from '../api/agents'
-import { listEvaluationRuns, listEvaluationSets, type EvalRun, type EvalSet } from '../api/evaluations'
+import { getEvaluationRun, listEvaluationRuns, listEvaluationSets, type EvalRun, type EvalRunView, type EvalSet } from '../api/evaluations'
 import { applyIterationRound, checkIterationDrift, createIterationTask, getIterationRound, getIterationTask, listIterationTasks, runIterationRound, type CreateIterationTaskInput, type IterationResult, type IterationRound, type IterationRoundView, type IterationTask } from '../api/iterations'
 import type { components } from '../api/schema'
 
@@ -134,6 +138,7 @@ const selectedRound = ref<IterationRoundView | null>(null)
 const agents = ref<AgentCatalogItem[]>([])
 const evalSets = ref<EvalSet[]>([])
 const evalRuns = ref<EvalRun[]>([])
+const baselineRunView = ref<EvalRunView | null>(null)
 const loading = ref(false)
 const saving = ref(false)
 const createOpen = ref(false)
@@ -173,6 +178,7 @@ async function selectTask(task: IterationTask | null): Promise<void> {
   try {
     const detail = await getIterationTask(task.id)
     selectedTask.value = detail.task
+    baselineRunView.value = await Promise.resolve(getEvaluationRun(detail.task.baseline_eval_run_id)).catch(() => null)
     rounds.value = detail.rounds || []
     driftArtifacts.value = detail.task.input_artifacts
     selectedRound.value = null
@@ -249,5 +255,18 @@ pre,.sandbox-output { white-space:pre-wrap; word-break:break-word; font-family:u
 .error-text { color:var(--el-color-danger); }
 .round-form { margin-top:16px; }
 .settings-form { max-width:850px; }
+.iteration-stepper { display:flex; gap:10px; overflow-x:auto; margin-bottom:16px; }
+.iteration-step { min-width:140px; display:grid; gap:6px; padding:12px; border:1px solid #e1e5ef; border-radius:10px; background:#fff; color:#343a50; text-align:left; }
+.iteration-step.active { border-color:#5566e5; box-shadow:0 0 0 2px #5566e51a; }
+.iteration-step strong { font-size:22px; }
+.dimension-compare { display:grid; gap:14px; margin:16px 0; }
+.dimension-compare__row>div:first-child { display:flex; justify-content:space-between; gap:12px; margin-bottom:6px; }
+.dimension-compare__row span { color:#7a8199; font-size:12px; }
+.compare-track { position:relative; height:12px; border-radius:8px; background:#edf0f6; }
+.compare-track i { position:absolute; left:0; height:5px; border-radius:6px; }
+.compare-track .baseline { top:0; background:#a9b0c4; }
+.compare-track .candidate { bottom:0; background:#5566e5; }
+.diagnosis-card { margin-bottom:12px; }
+.run-session-links { display:flex; flex-wrap:wrap; gap:8px; }
 @media (max-width:1000px) { .overview-grid { grid-template-columns:1fr; } }
 </style>
