@@ -219,10 +219,7 @@ func (s *Server) CreateAgentRun(c *gin.Context, sessionID Id) {
 		return
 	}
 	actor := middleware.GetIdentity(c)
-	if err := s.CaseDesigner.AssertNewRunEnabled(actor, int64(sessionID)); err != nil {
-		respondAgentError(c, s, err)
-		return
-	}
+	// 通用 Run 仅依赖 Session 的项目授权与持久化钉版，不再检查 Case Designer 开关。
 	in := service.CreateAgentRunInput{SessionID: int64(sessionID), Input: req.Input, DryRun: req.DryRun, ClientRequestID: req.ClientRequestId}
 	if req.RevisionOfActionId != nil {
 		id := int64(*req.RevisionOfActionId)

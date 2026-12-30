@@ -316,13 +316,10 @@ func (s *AgentService) CreateAgent(actor *Identity, in AgentInput) (*store.Agent
 		CreatedAt: now, UpdatedAt: now,
 	}
 	err = s.db.Transaction(func(tx *gorm.DB) error {
-		project, err := loadAgentProject(tx, in.ProjectID)
-		if err != nil {
+		if _, err := loadAgentProject(tx, in.ProjectID); err != nil {
 			return err
 		}
-		if !project.CaseDesignerEnabled {
-			return fmt.Errorf("%w: 项目未启用 Case Designer", ErrConflict)
-		}
+		// Agent catalog is shared by universal sessions.
 		v1, err := buildAgentVersion(tx, agent.ProjectID, agent.ID, 1, actor.UserID, versionInput, now)
 		if err != nil {
 			return err

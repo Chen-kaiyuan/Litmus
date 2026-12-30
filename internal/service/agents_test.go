@@ -282,8 +282,8 @@ func TestAgentAuthorizationAndProjectSwitch(t *testing.T) {
 	}
 	disabledInput := newInput()
 	disabledInput.Name = "开关关闭"
-	if _, err := svc.CreateAgent(agentAdminIdentity(), disabledInput); !errors.Is(err, ErrConflict) {
-		t.Fatalf("项目开关关闭 err=%v, want ErrConflict", err)
+	if universal, err := svc.CreateAgent(agentAdminIdentity(), disabledInput); err != nil || universal.Kind != "case_designer" {
+		t.Fatalf("通用 Agent 不应受 Case Designer 开关限制: agent=%+v err=%v", universal, err)
 	}
 	missing := newInput()
 	missing.ProjectID = store.NewID()

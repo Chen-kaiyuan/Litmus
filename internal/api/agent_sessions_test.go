@@ -331,25 +331,29 @@ func TestCaseDesignerCancelClosesApprovedUnexecutedAction(t *testing.T) {
 	}
 }
 
-func TestCaseDesignerProjectSwitchStopsNewRunsAndSessionsButKeepsHistory(t *testing.T) {
+func TestUniversalSessionIgnoresCaseDesignerSwitchAndKeepsHistory(t *testing.T) {
 	f, session, _, _ := caseDesignerPendingPlanFixture(t)
 	w := doJSON(t, f.engine, http.MethodPatch, fmt.Sprintf("/api/v1/projects/%d", f.project.Id), `{"case_designer_enabled":false}`, cookieHeader(f.admin))
 	if w.Code != http.StatusOK {
 		t.Fatalf("关闭开关状态=%d body=%s", w.Code, w.Body.String())
 	}
-	body := fmt.Sprintf(`{"client_request_id":"disabled-run","input":"不允许","dry_run":false}`)
-	w = doJSON(t, f.engine, http.MethodPost, fmt.Sprintf("/api/v1/agent-sessions/%d/runs", session.Id), body, cookieHeader(f.admin))
-	if w.Code != http.StatusConflict {
-		t.Fatalf("关闭后新 Run 状态=%d body=%s", w.Code, w.Body.String())
-	}
 	var storedSession store.AgentSession
 	if err := f.db.First(&storedSession, int64(session.Id)).Error; err != nil {
 		t.Fatal(err)
 	}
-	body = fmt.Sprintf(`{"agent_id":"%d","client_request_id":"disabled-session","prd_source":"none"}`, storedSession.AgentID)
+	body := fmt.Sprintf(`{"agent_id":"%d","client_request_id":"disabled-session","prd_source":"none"}`, storedSession.AgentID)
 	w = doJSON(t, f.engine, http.MethodPost, fmt.Sprintf("/api/v1/projects/%d/agent-sessions", f.project.Id), body, cookieHeader(f.admin))
-	if w.Code != http.StatusConflict {
-		t.Fatalf("关闭后新 Session 状态=%d body=%s", w.Code, w.Body.String())
+	if w.Code != http.StatusCreated {
+		t.Fatalf("通用 Session 不应受 Case Designer 开关限制: %d %s", w.Code, w.Body.String())
+	}
+	var universalSession AgentSessionInfo
+	if err := json.Unmarshal(w.Body.Bytes(), &universalSession); err != nil {
+		t.Fatal(err)
+	}
+	body = `{"client_request_id":"disabled-run","input":"通用运行","dry_run":false}`
+	w = doJSON(t, f.engine, http.MethodPost, fmt.Sprintf("/api/v1/agent-sessions/%d/runs", universalSession.Id), body, cookieHeader(f.admin))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("通用 Run 不应受 Case Designer 开关限制: %d %s", w.Code, w.Body.String())
 	}
 	w = doJSON(t, f.engine, http.MethodGet, fmt.Sprintf("/api/v1/agent-sessions/%d", session.Id), "", cookieHeader(f.admin))
 	if w.Code != http.StatusOK {

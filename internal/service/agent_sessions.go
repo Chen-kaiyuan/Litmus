@@ -331,8 +331,7 @@ func (s *AgentSessionService) Create(actor *Identity, in CreateAgentSessionInput
 		if err != nil {
 			return fmt.Errorf("查询 Session Agent: %w", err)
 		}
-		project, err := loadAgentProject(tx, agent.ProjectID)
-		if err != nil {
+		if _, err := loadAgentProject(tx, agent.ProjectID); err != nil {
 			return err
 		}
 		existing, err := loadAgentSessionByRequest(tx, agent.ProjectID, actor.UserID, in.ClientRequestID)
@@ -346,9 +345,7 @@ func (s *AgentSessionService) Create(actor *Identity, in CreateAgentSessionInput
 		if !agent.Enabled {
 			return fmt.Errorf("%w: Agent 已停用，仅历史会话可继续使用", ErrConflict)
 		}
-		if !project.CaseDesignerEnabled {
-			return fmt.Errorf("%w: 项目未启用 Case Designer", ErrConflict)
-		}
+		// 通用会话可关联任意已启用 Agent，不再受 Case Designer 功能开关限制。
 		if in.TestEnvID != nil {
 			var env store.TestEnv
 			if err := tx.Where("id = ? AND project_id = ?", *in.TestEnvID, agent.ProjectID).First(&env).Error; err != nil {
