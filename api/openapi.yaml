@@ -5475,6 +5475,53 @@ paths:
                 $ref: "#/components/schemas/RunInfo"
         default:
           $ref: "#/components/responses/AgentAPIError"
+  /api/v1/agent-sessions/{sessionId}/instructions:
+    parameters:
+      - name: sessionId
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/Id"
+    post:
+      operationId: QueueSessionInstruction
+      summary: 为当前活跃 Run 排队补充指令
+      description: 指令按提交顺序持久化，并在工具结果后或下一模型请求前安全点注入；client_request_id 保证幂等
+      tags: ["Case Designer"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/QueueSessionInstructionRequest"
+      responses:
+        "200":
+          description: 指令已排队或返回原幂等结果
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionInstructionInfo"
+        default:
+          $ref: "#/components/responses/AgentAPIError"
+    get:
+      operationId: ListSessionInstructions
+      summary: 查询 Session 补充指令队列与交付状态
+      tags: ["Case Designer"]
+      parameters:
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 200, default: 50}
+        - name: offset
+          in: query
+          schema: {type: integer, minimum: 0, default: 0}
+      responses:
+        "200":
+          description: 指令分页列表
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionInstructionListResponse"
+        default:
+          $ref: "#/components/responses/AgentAPIError"
   /api/v1/agent-sessions/{sessionId}/events:
     parameters:
       - name: sessionId
@@ -8312,7 +8359,7 @@ components:
     AgentSessionInfo:
       type: object
       description: 钉版 Session 安全视图；source=agent 可用于列表联合判别，只含 PRD/Design 引用、上下文与环境快照摘要及非敏感元数据
-      required: [id, source, project_id, agent_id, agent_version_id, agent_version, skill_snapshot, env_id, env_snapshot, env_snapshot_sha256, prd_source, prd_ref, design_ref, context_snapshotted, context_snapshot_sha256, status, active_run_id, last_run_id, last_seq, created_by, created_at, updated_at]
+      required: [id, source, project_id, agent_id, agent_version_id, agent_version, agent_name, title, model, message_count, skill_snapshot, env_id, env_snapshot, env_snapshot_sha256, prd_source, prd_ref, design_ref, context_snapshotted, context_snapshot_sha256, status, active_run_id, last_run_id, last_seq, created_by, created_at, updated_at]
       properties:
         id:
           $ref: "#/components/schemas/Id"
@@ -8329,6 +8376,18 @@ components:
         agent_version:
           type: integer
           minimum: 1
+        agent_name:
+          type: string
+        title:
+          type: string
+          description: 首条用户消息的安全摘要；无消息时为 Agent 会话
+        model:
+          type: string
+          description: 钉版模型的非敏感显示名
+        message_count:
+          type: integer
+          minimum: 0
+          description: 用户输入与助手消息的持久事件总数（兼容 user.input/user.message 与 assistant.message/agent.message）
         skill_snapshot:
           type: array
           description: 创建时固定的 Skill ID 与不可变版本引用；不含正文或秘密
@@ -8570,6 +8629,37 @@ components:
           type: string
           format: date-time
           nullable: true
+    QueueSessionInstructionRequest:
+      type: object
+      required: [input, client_request_id]
+      properties:
+        input: {type: string, minLength: 1, maxLength: 65536}
+        client_request_id: {type: string, minLength: 8, maxLength: 128}
+    SessionInstructionInfo:
+      type: object
+      required: [id, session_id, run_id, client_request_id, input, status, created_by, created_at, injected_at, delivered_at, cancelled_at]
+      properties:
+        id: {$ref: "#/components/schemas/Id"}
+        session_id: {$ref: "#/components/schemas/Id"}
+        run_id: {$ref: "#/components/schemas/Id"}
+        client_request_id: {type: string}
+        input: {type: string}
+        status: {type: string, enum: [queued, injected, delivered, cancelled]}
+        created_by: {$ref: "#/components/schemas/Id"}
+        created_at: {type: string, format: date-time}
+        injected_at: {type: string, format: date-time, nullable: true}
+        delivered_at: {type: string, format: date-time, nullable: true}
+        cancelled_at: {type: string, format: date-time, nullable: true}
+    SessionInstructionListResponse:
+      type: object
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/SessionInstructionInfo"}
+        total: {type: integer, minimum: 0}
+        limit: {type: integer, minimum: 1, maximum: 200}
+        offset: {type: integer, minimum: 0}
     AgentEventInfo:
       type: object
       description: 已提交持久语义事件；seq 在 Session 内连续且唯一，SSE id 使用此序号。assistant.delta 不使用本结构

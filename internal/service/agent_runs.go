@@ -484,6 +484,9 @@ func (s *AgentRunService) Cancel(actor *Identity, sessionID int64) error {
 		}); err != nil {
 			return err
 		}
+		if err := NewAgentInstructionService(s.db).CancelForRun(tx, run.ID); err != nil {
+			return err
+		}
 		return s.supersedeUnexecutedActions(tx, session.ID, run.ID, "run_cancel_requested", &committed)
 	})
 	if err != nil {

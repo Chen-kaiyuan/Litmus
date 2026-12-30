@@ -21,6 +21,7 @@ type Server struct {
 	Agents          *service.AgentService
 	Sessions        *service.AgentSessionService
 	Runs            *service.AgentRunService
+	Instructions    *service.AgentInstructionService
 	Actions         *service.PendingActionService
 	Files           *service.SessionFileService
 	CaseDesigner    *service.CaseDesignerService

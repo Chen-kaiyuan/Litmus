@@ -19,6 +19,9 @@ export type PendingAction = components['schemas']['PendingActionInfo']
 export type PendingActionDecisionRequest = components['schemas']['PendingActionDecisionRequest']
 export type CaseDraft = components['schemas']['CaseDraftView']
 export type SessionFile = components['schemas']['SessionFileInfo']
+export type SessionInstruction = components['schemas']['SessionInstructionInfo']
+export type SessionInstructionListResponse = components['schemas']['SessionInstructionListResponse']
+export type QueueSessionInstructionRequest = components['schemas']['QueueSessionInstructionRequest']
 
 export interface AgentSessionListQuery {
   include_legacy?: boolean
@@ -110,6 +113,17 @@ export function listCaseDrafts(sessionId: string): Promise<CaseDraft[]> {
 
 export function decideCaseDraft(actionId: string, body: PendingActionDecisionRequest): Promise<CaseDraft> {
   return request<CaseDraft>('POST', `/case-drafts/${actionId}/decisions`, { body })
+}
+
+export function queueSessionInstruction(
+  sessionId: string,
+  body: QueueSessionInstructionRequest,
+): Promise<SessionInstruction> {
+  return request<SessionInstruction>('POST', `/agent-sessions/${sessionId}/instructions`, { body })
+}
+
+export function listSessionInstructions(sessionId: string): Promise<SessionInstructionListResponse> {
+  return request<SessionInstructionListResponse>('GET', `/agent-sessions/${sessionId}/instructions?limit=200&offset=0`)
 }
 
 export function listSessionFiles(sessionId: string): Promise<SessionFile[]> {

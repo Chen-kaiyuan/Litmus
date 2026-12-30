@@ -36,6 +36,7 @@ func TestCustomAIModelMigrationPortableSchema(t *testing.T) {
 		{"000031_watchplans.up.sql", "creator_principal_json TEXT NOT NULL"},
 		{"000031_watchplans.up.sql", "evidence_json TEXT NOT NULL"},
 		{"000032_system_audit.up.sql", "request_id TEXT NOT NULL DEFAULT ''"},
+		{"000033_session_instructions.up.sql", "input TEXT NOT NULL"},
 	} {
 		sql, err := migrations.FS.ReadFile(tc.path)
 		if err != nil {
@@ -93,8 +94,8 @@ func TestMigrateSQLite(t *testing.T) {
 	if err := db.Raw("SELECT version FROM schema_migrations").Scan(&version).Error; err != nil {
 		t.Fatalf("读取迁移版本失败: %v", err)
 	}
-	if version != 32 {
-		t.Errorf("迁移版本 = %d, 期望 32", version)
+	if version != 33 {
+		t.Errorf("迁移版本 = %d, 期望 33", version)
 	}
 
 	var mode string
@@ -120,10 +121,10 @@ func TestAgentControlPlaneMigration(t *testing.T) {
 		if err := db.Raw("SELECT version FROM schema_migrations").Scan(&version).Error; err != nil {
 			t.Fatal(err)
 		}
-		if version != 32 {
-			t.Fatalf("迁移版本 = %d, 期望 32", version)
+		if version != 33 {
+			t.Fatalf("迁移版本 = %d, 期望 33", version)
 		}
-		for _, table := range []string{"agents", "agent_versions", "agent_sessions", "agent_runs", "agent_events", "pending_actions", "agent_session_files"} {
+		for _, table := range []string{"agents", "agent_versions", "agent_sessions", "agent_runs", "agent_events", "pending_actions", "agent_session_files", "agent_session_instructions"} {
 			if !db.Migrator().HasTable(table) {
 				t.Errorf("000025 后 %s 表应存在", table)
 			}
@@ -241,7 +242,7 @@ func TestAgentControlPlaneMigration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := m.Steps(-7); err != nil {
+		if err := m.Steps(-8); err != nil {
 			t.Fatal(err)
 		}
 		var version int
@@ -251,7 +252,7 @@ func TestAgentControlPlaneMigration(t *testing.T) {
 		if version != 25 {
 			t.Fatalf("回滚版本 = %d, 期望 25", version)
 		}
-		for _, table := range []string{"skills", "skill_versions", "agent_skill_mounts", "skill_market_entries", "skill_market_versions"} {
+		for _, table := range []string{"agent_session_instructions", "skills", "skill_versions", "agent_skill_mounts", "skill_market_entries", "skill_market_versions"} {
 			if db.Migrator().HasTable(table) {
 				t.Errorf("回滚 000026 后 %s 表应删除", table)
 			}
@@ -636,7 +637,10 @@ func TestMigrateBackfillsProjectCode(t *testing.T) {
 		t.Fatal("code 唯一索引未生效：重复 P01 更新成功")
 	}
 
-	// 先回滚 000032、000031、000030、000029、000028、000027，再回滚 000026、000025。
+	// 先回滚 000033、000032、000031、000030、000029、000028、000027，再回滚 000026、000025。
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("回滚 000033 失败: %v", err)
+	}
 	if err := m.Steps(-1); err != nil {
 		t.Fatalf("回滚 000032 失败: %v", err)
 	}
@@ -671,7 +675,7 @@ func TestMigrateBackfillsProjectCode(t *testing.T) {
 	if err := m.Steps(-1); err != nil {
 		t.Fatalf("回滚 000026 失败: %v", err)
 	}
-	for _, table := range []string{"skills", "skill_versions", "agent_skill_mounts", "skill_market_entries", "skill_market_versions"} {
+	for _, table := range []string{"agent_session_instructions", "skills", "skill_versions", "agent_skill_mounts", "skill_market_entries", "skill_market_versions"} {
 		if db.Migrator().HasTable(table) {
 			t.Fatalf("回滚 000026 后 %s 表应已删除", table)
 		}
@@ -679,7 +683,7 @@ func TestMigrateBackfillsProjectCode(t *testing.T) {
 	if err := m.Steps(-1); err != nil {
 		t.Fatalf("回滚 000025 失败: %v", err)
 	}
-	for _, table := range []string{"agents", "agent_versions", "agent_sessions", "agent_runs", "agent_events", "pending_actions", "agent_session_files"} {
+	for _, table := range []string{"agents", "agent_versions", "agent_sessions", "agent_runs", "agent_events", "pending_actions", "agent_session_files", "agent_session_instructions"} {
 		if db.Migrator().HasTable(table) {
 			t.Fatalf("回滚 000025 后 %s 表应已删除", table)
 		}
@@ -799,8 +803,8 @@ func TestIterationMigrationAndSnowflakeIDs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Steps(-4); err != nil {
-		t.Fatalf("回滚 000032 through 000029: %v", err)
+	if err := m.Steps(-5); err != nil {
+		t.Fatalf("回滚 000033 through 000029: %v", err)
 	}
 	for _, table := range []string{"iteration_results", "iteration_rounds", "iteration_tasks"} {
 		if db.Migrator().HasTable(table) {

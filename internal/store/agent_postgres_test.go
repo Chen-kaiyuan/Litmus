@@ -25,6 +25,7 @@ var postgresControlTables = []string{
 	"agent_session_files", "pending_actions", "agent_events", "agent_runs",
 	"agent_sessions", "agent_versions", "agents",
 }
+var postgresSessionInstructionTables = []string{"agent_session_instructions"}
 
 var postgresSkillTables = []string{
 	"agent_skill_mounts", "skill_versions", "skills", "skill_market_versions", "skill_market_entries",
@@ -185,8 +186,9 @@ func TestAgentPostgresReleaseGate(t *testing.T) {
 	})
 
 	if err := store.Migrate(db); err != nil {
-		t.Fatalf("initial production migration to 32: %v", err)
+		t.Fatalf("initial production migration to 33: %v", err)
 	}
+	runPostgres33Down(t, db)
 	runPostgres32Down(t, db)
 	runPostgres31Down(t, db)
 	runPostgres30Down(t, db)
@@ -197,9 +199,9 @@ func TestAgentPostgresReleaseGate(t *testing.T) {
 	runPostgres25Down(t, db)
 	legacy := seedPostgresLegacyFixture(t, db)
 	if err := store.Migrate(db); err != nil {
-		t.Fatalf("execute production migration path through 000032: %v", err)
+		t.Fatalf("execute production migration path through 000033: %v", err)
 	}
-	assertPostgresVersion(t, db, 32)
+	assertPostgresVersion(t, db, 33)
 	assertPostgresLegacyRow(t, db, legacy)
 	var enabled int64
 	if err := db.Raw("SELECT count(*) FROM projects WHERE case_designer_enabled = TRUE").Scan(&enabled).Error; err != nil {
@@ -620,7 +622,7 @@ func TestAgentPostgresReleaseGate(t *testing.T) {
 		assertPostgresNoBusinessWrites(t, db, fixture.project.ID)
 	})
 
-	for _, table := range postgresControlTables {
+	for _, table := range append(append([]string{}, postgresControlTables...), postgresSessionInstructionTables...) {
 		if err := db.Exec("DELETE FROM " + quotePostgresIdentifier(table)).Error; err != nil {
 			t.Fatalf("empty V2 data before destructive rehearsal: %s: %v", table, err)
 		}
@@ -649,6 +651,7 @@ func TestAgentPostgresReleaseGate(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	runPostgres33Down(t, db)
 	runPostgres32Down(t, db)
 	runPostgres31Down(t, db)
 	runPostgres30Down(t, db)
@@ -672,11 +675,31 @@ func TestAgentPostgresReleaseGate(t *testing.T) {
 	}
 	assertPostgresCountsEqual(t, beforeDown, snapshotPostgresV1Counts(t, db))
 	if err := store.Migrate(db); err != nil {
-		t.Fatalf("reapply 000032 after down rehearsal: %v", err)
+		t.Fatalf("reapply 000033 after down rehearsal: %v", err)
 	}
-	assertPostgresVersion(t, db, 32)
+	assertPostgresVersion(t, db, 33)
 	assertPostgresCountsEqual(t, beforeDown, snapshotPostgresV1Counts(t, db))
 	assertPostgresLegacyRow(t, db, legacy)
+}
+
+func runPostgres33Down(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	statement, err := migrations.FS.ReadFile("000033_session_instructions.down.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec(string(statement)).Error; err != nil {
+			return err
+		}
+		if err := tx.Exec("DELETE FROM schema_migrations").Error; err != nil {
+			return err
+		}
+		return tx.Exec("INSERT INTO schema_migrations (version, dirty) VALUES (32, FALSE)").Error
+	}); err != nil {
+		t.Fatalf("transactional 000033 down: %v", err)
+	}
+	assertPostgresVersion(t, db, 32)
 }
 
 func runPostgres32Down(t *testing.T, db *gorm.DB) {
@@ -1223,13 +1246,14 @@ func assertPostgresVersion(t *testing.T, db *gorm.DB, want int) {
 
 func snapshotPostgresV1Counts(t *testing.T, db *gorm.DB) map[string]int64 {
 	t.Helper()
+	controlTables := append(append([]string{}, postgresControlTables...), postgresSessionInstructionTables...)
 	var tables []string
 	if err := db.Raw(`SELECT relations.relname FROM pg_catalog.pg_class AS relations
 		JOIN pg_catalog.pg_namespace AS namespaces ON namespaces.oid = relations.relnamespace
 		WHERE namespaces.nspname = current_schema() AND relations.relkind IN ('r', 'p')
 		AND relations.relname <> 'schema_migrations' AND relations.relname <> 'test_envs'
 		AND relations.relname NOT IN ? AND relations.relname NOT IN ? AND relations.relname NOT IN ? AND relations.relname NOT IN ? AND relations.relname NOT IN ? AND relations.relname NOT IN ?
-		ORDER BY relations.relname`, postgresControlTables, postgresSkillTables, postgresEvaluationTables, postgresIterationTables, postgresVaultWorkerTables, postgresWatchPlanTables).Scan(&tables).Error; err != nil {
+		ORDER BY relations.relname`, controlTables, postgresSkillTables, postgresEvaluationTables, postgresIterationTables, postgresVaultWorkerTables, postgresWatchPlanTables).Scan(&tables).Error; err != nil {
 		t.Fatal(err)
 	}
 	counts := make(map[string]int64, len(tables))

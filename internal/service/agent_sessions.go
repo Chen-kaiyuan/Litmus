@@ -51,6 +51,10 @@ type AgentSessionView struct {
 	AgentID            int64                          `json:"agent_id"`
 	AgentVersionID     int64                          `json:"agent_version_id"`
 	AgentVersion       int                            `json:"agent_version"`
+	AgentName          string                         `json:"agent_name"`
+	Title              string                         `json:"title"`
+	Model              string                         `json:"model"`
+	MessageCount       int64                          `json:"message_count"`
 	SkillSnapshot      []AgentSessionSkillEntry       `json:"skill_snapshot"`
 	EnvID              *int64                         `json:"env_id"`
 	TestEnvID          *int64                         `json:"test_env_id"`
@@ -251,7 +255,7 @@ func buildAgentSessionSkillSnapshot(tx *gorm.DB, projectID, agentID int64) (stri
 
 func buildAgentSessionView(tx *gorm.DB, row *store.AgentSession) (*AgentSessionView, error) {
 	var version store.AgentVersion
-	if err := tx.Select("id", "version").Where("id = ? AND agent_id = ?", row.AgentVersionID, row.AgentID).Take(&version).Error; err != nil {
+	if err := tx.Select("id", "version", "model_id").Where("id = ? AND agent_id = ?", row.AgentVersionID, row.AgentID).Take(&version).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound
 		}
@@ -265,6 +269,38 @@ func buildAgentSessionView(tx *gorm.DB, row *store.AgentSession) (*AgentSessionV
 		ContextSnapshotted: row.ContextSHA256 != "", ContextSHA256: row.ContextSHA256,
 		Status: row.Status, LastRunID: row.LatestRunID, LastSeq: row.LastSeq,
 		CreatedBy: row.CreatedBy, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
+	}
+	var agent store.Agent
+	if err := tx.Select("name").First(&agent, row.AgentID).Error; err != nil {
+		return nil, fmt.Errorf("读取 Session Agent 摘要: %w", err)
+	}
+	view.AgentName = agent.Name
+	view.Title = agent.Name + " 会话"
+	var model store.AIModel
+	if err := tx.Select("display_name", "model_id").First(&model, version.ModelID).Error; err != nil {
+		return nil, fmt.Errorf("读取 Session 模型摘要: %w", err)
+	}
+	view.Model = model.DisplayName
+	if view.Model == "" {
+		view.Model = model.ModelID
+	}
+	if err := tx.Model(&store.AgentEvent{}).Where("session_id = ? AND type IN ?", row.ID, []string{"user.input", "assistant.message", "user.message", "agent.message"}).Count(&view.MessageCount).Error; err != nil {
+		return nil, fmt.Errorf("统计 Session 消息数: %w", err)
+	}
+	var firstUser store.AgentEvent
+	if err := tx.Select("payload_json").Where("session_id = ? AND type IN ?", row.ID, []string{"user.input", "user.message"}).Order("seq ASC").First(&firstUser).Error; err == nil {
+		var payload struct {
+			Content string `json:"content"`
+		}
+		if json.Unmarshal([]byte(firstUser.PayloadJSON), &payload) == nil && strings.TrimSpace(payload.Content) != "" {
+			title := []rune(strings.TrimSpace(payload.Content))
+			if len(title) > 80 {
+				title = append(title[:80], '…')
+			}
+			view.Title = string(title)
+		}
+	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, fmt.Errorf("读取 Session 标题: %w", err)
 	}
 	if row.LatestRunID != nil && containsAgentRunStatus(agentRunActiveStatuses, row.Status) {
 		var run store.AgentRun
@@ -331,8 +367,7 @@ func (s *AgentSessionService) Create(actor *Identity, in CreateAgentSessionInput
 		if err != nil {
 			return fmt.Errorf("查询 Session Agent: %w", err)
 		}
-		project, err := loadAgentProject(tx, agent.ProjectID)
-		if err != nil {
+		if _, err := loadAgentProject(tx, agent.ProjectID); err != nil {
 			return err
 		}
 		existing, err := loadAgentSessionByRequest(tx, agent.ProjectID, actor.UserID, in.ClientRequestID)
@@ -346,9 +381,7 @@ func (s *AgentSessionService) Create(actor *Identity, in CreateAgentSessionInput
 		if !agent.Enabled {
 			return fmt.Errorf("%w: Agent 已停用，仅历史会话可继续使用", ErrConflict)
 		}
-		if !project.CaseDesignerEnabled {
-			return fmt.Errorf("%w: 项目未启用 Case Designer", ErrConflict)
-		}
+		// 通用会话可关联任意已启用 Agent，不再受 Case Designer 功能开关限制。
 		if in.TestEnvID != nil {
 			var env store.TestEnv
 			if err := tx.Where("id = ? AND project_id = ?", *in.TestEnvID, agent.ProjectID).First(&env).Error; err != nil {
