@@ -53,7 +53,6 @@ export interface AgentVersionInfo {
   version: number
   system_prompt: string
   model_id: string
-  temperature?: number
   context_tokens: number
   max_steps: number
   max_input_tokens: number
@@ -77,7 +76,6 @@ export interface AgentConfigInput {
   description: string
   system_prompt: string
   model_id: string
-  temperature?: number
   context_tokens: number
   max_steps: number
   max_input_tokens: number

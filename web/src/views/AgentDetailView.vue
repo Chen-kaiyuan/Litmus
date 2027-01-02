@@ -17,7 +17,6 @@ import { listSkillMounts, listSkills, mountSkill, unmountSkill, type Skill, type
 import ProtoIcon from '@/components/ProtoIcon.vue'
 import { useProjectsStore } from '@/stores/projects'
 
-interface EditableAgentConfig extends AgentConfigInput { temperature: number }
 interface SessionRow { id: string; agent_id?: string; title?: string; name?: string; status?: string; created_at?: string }
 interface RubricRow extends EvalRubricDimension { setName: string }
 interface EvaluationRow extends EvalRun { setName: string }
@@ -48,8 +47,8 @@ const diffFrom = ref(1)
 const diffTo = ref(2)
 const diff = ref<AgentDiff | null>(null)
 const mcpStatus = ref('')
-const config = reactive<EditableAgentConfig>({
-  name: '', kind: 'code_reviewer', description: '', system_prompt: '', model_id: '', temperature: 0.7,
+const config = reactive<AgentConfigInput>({
+  name: '', kind: 'code_reviewer', description: '', system_prompt: '', model_id: '',
   context_tokens: 16000, max_steps: 10, max_input_tokens: 12000, max_output_tokens: 4000,
   tool_policies: {}, skill_ids: [], rag: { top_k: 5, document_ids: [] }, mcp: [],
 })
@@ -98,7 +97,7 @@ function resetConfig(value: AgentDetail): void {
   Object.assign(config, {
     name: value.agent.name, kind: value.agent.kind, description: value.agent.description ?? '',
     system_prompt: value.version.system_prompt, model_id: value.version.model_id,
-    temperature: value.version.temperature ?? 0.7, context_tokens: value.version.context_tokens,
+    context_tokens: value.version.context_tokens,
     max_steps: value.version.max_steps, max_input_tokens: value.version.max_input_tokens,
     max_output_tokens: value.version.max_output_tokens,
     tool_policies: { ...value.version.tool_policies }, skill_ids: [...value.version.skill_ids],
@@ -236,7 +235,6 @@ onMounted(load)
         <div>
           <div class="card" style="margin-bottom:16px"><div class="ch">模型与提示词</div><div class="cb">
             <label class="sm mut">模型</label><select v-model="config.model_id" class="tx" style="margin:6px 0 12px"><option v-for="model in models" :key="model.id" :value="String(model.id)">{{ model.name }}</option></select>
-            <label class="sm mut">Temperature</label><input v-model.number="config.temperature" class="tx" type="number" min="0" max="2" step="0.1" style="margin:6px 0 12px">
             <label class="sm mut">System Prompt</label><textarea v-model="config.system_prompt" class="tx mono" rows="12" data-test="agent-prompt" style="margin-top:6px" />
             <button class="btn p" type="button" data-test="save-agent-version" :disabled="!canWrite || saving" style="margin-top:12px" @click="saveVersion"><ProtoIcon name="check" :size="14" /> 保存为新版本</button>
           </div></div>

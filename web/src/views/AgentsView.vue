@@ -19,7 +19,7 @@ const dialogVisible = ref(false)
 const saving = ref(false)
 const createForm = reactive<AgentConfigInput>({
   name: '', kind: 'code_reviewer', description: '', system_prompt: '', model_id: '1',
-  temperature: 0.7, context_tokens: 16000, max_steps: 10, max_input_tokens: 12000,
+  context_tokens: 16000, max_steps: 10, max_input_tokens: 12000,
   max_output_tokens: 4000, tool_policies: {}, skill_ids: [], rag: { top_k: 5, document_ids: [] }, mcp: [],
 })
 const kindOptions = [
@@ -54,7 +54,7 @@ function openCreate(template = false): void {
   Object.assign(createForm, {
     name: template ? 'Case Designer' : '', kind: template ? 'test_designer' : 'code_reviewer',
     description: template ? '从需求生成评审就绪的测试用例' : '', system_prompt: '', model_id: 1,
-    temperature: 0.7, context_tokens: 16000, max_steps: 10, max_input_tokens: 12000,
+    context_tokens: 16000, max_steps: 10, max_input_tokens: 12000,
     max_output_tokens: 4000, tool_policies: {}, skill_ids: [], rag: { top_k: 5, document_ids: [] }, mcp: [],
   })
   dialogVisible.value = true
