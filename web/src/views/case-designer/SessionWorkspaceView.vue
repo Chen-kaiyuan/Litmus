@@ -48,7 +48,10 @@ let epoch = 0
 
 const activeRunId = computed(() => session.value?.active_run_id ?? '')
 const canInterrupt = computed(() => Boolean(activeRunId.value) && ['queued', 'running', 'requires_action', 'waiting_approval'].includes(session.value?.status ?? ''))
-const orderedEvents = computed(() => events.value.filter((event) => event.type !== 'action.pending').sort((a, b) => a.seq - b.seq))
+const orderedEvents = computed(() => {
+  const list = events.value.filter((event) => event.type !== 'action.pending').sort((a, b) => a.seq - b.seq)
+  return list.filter((event) => !(event.type === 'tool.result' && list.some((call) => call.type === 'tool.call' && toolName(call) === toolName(event))))
+})
 const eventStreamTypes = ['agent_event', 'user.input', 'message.user', 'assistant.message', 'tool.call', 'tool.result', 'action.pending', 'run.completed', 'usage']
 
 function statusLabel(status?: string): string {
@@ -103,6 +106,10 @@ function toolBody(event: AgentEvent): string {
   const payload = eventPayload(event)
   const value = event.type === 'tool.result' ? (payload.result ?? payload.content ?? payload) : (payload.args ?? payload)
   return typeof value === 'string' ? value : JSON.stringify(value, null, 2)
+}
+
+function toolResult(event: AgentEvent): AgentEvent | undefined {
+  return events.value.find((candidate) => candidate.type === 'tool.result' && toolName(candidate) === toolName(event) && candidate.seq >= event.seq)
 }
 
 function usageValue(event: AgentEvent, key: string): string {
@@ -283,8 +290,8 @@ onUnmounted(() => { epoch += 1; closeStream() })
               <div><div class="n">{{ lastSeq }}</div><div class="l">事件</div></div>
             </div>
             <div v-else-if="eventKind(event) === 'tool'" class="tcard">
-              <div class="th"><ProtoIcon name="tool" :size="14" /><span class="mono">{{ toolName(event) }}</span><span class="chip" :class="{ g: event.type === 'tool.result' }">{{ event.type === 'tool.result' ? '已完成' : '调用' }}</span><span class="sp"></span><span class="mono mut sm">#{{ event.seq }}</span></div>
-              <div class="tb2"><b>参数 / 结果</b><pre>{{ toolBody(event) }}</pre></div>
+              <div class="th"><ProtoIcon name="tool" :size="14" /><span class="mono">{{ toolName(event) }}</span><span class="chip" :class="{ g: toolResult(event) }">{{ toolResult(event) ? '已完成' : '调用' }}</span><span class="sp"></span><span class="mono mut sm">#{{ event.seq }}</span></div>
+              <div class="tb2"><b>参数</b><pre>{{ toolBody(event) }}</pre><template v-if="toolResult(event)"><b>结果</b><pre>{{ toolBody(toolResult(event)!) }}</pre></template></div>
             </div>
             <div v-else class="ev" :class="eventKind(event)"><div class="h"><b>{{ eventLabel(event) }}</b><span>{{ formatDate(event.created_at) }} · #{{ event.seq }}</span></div><div class="b"><p>{{ eventText(event) }}</p></div></div>
           </template>
