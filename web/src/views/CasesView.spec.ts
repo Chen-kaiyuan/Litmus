@@ -12,7 +12,7 @@ vi.mock('@/api/litmus', () => ({
   errorMessage: (err: unknown) => String(err),
 }))
 vi.mock('@/stores/caseModules', () => ({ useCaseModulesStore: () => ({ modules: [], fetchModules: vi.fn(), createModule: vi.fn(), updateModule: vi.fn(), deleteModule: vi.fn() }) }))
-vi.mock('@/stores/projects', () => ({ useProjectsStore: () => ({ current: { id: '1', code: 'LITMUS' }, canWriteCases: true, canDeleteCases: true }) }))
+vi.mock('@/stores/projects', () => ({ useProjectsStore: () => ({ current: { id: '1', code: 'LITMUS' }, currentLoading: false, fetchCurrent: vi.fn().mockResolvedValue(undefined), canWriteCases: true, canDeleteCases: true }) }))
 vi.mock('@/components/ModuleTreePanel.vue', () => ({ default: defineComponent({ template: '<div class="case-module-tree" />' }) }))
 vi.mock('@/components/CaseModuleDialog.vue', () => ({ default: defineComponent({ template: '<div />' }) }))
 vi.mock('@/components/CaseEditorDrawer.vue', () => ({ default: defineComponent({ template: '<div />' }) }))

@@ -50,7 +50,10 @@ describe('VaultView', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('GitLab Token')
     expect(wrapper.text()).not.toContain('vault-test-secret')
-    for (const name of ['Vault', 'Worker', '注入测试', '审计']) expect(wrapper.text()).toContain(name)
+    expect(wrapper.text()).toContain('凭据库')
+    await wrapper.findAll('button').find((item) => item.text() === '高级功能')!.trigger('click')
+    await flushPromises()
+    for (const name of ['Worker', '注入测试', '审计']) expect(wrapper.text()).toContain(name)
 
     await wrapper.find('[role="tab"][aria-controls="pane-workers"]').trigger('click')
     await flushPromises()
@@ -74,7 +77,7 @@ describe('VaultView', () => {
   it('rotates a worker token and shows the new value once', async () => {
     const wrapper = mount(VaultView, { global: { plugins: [ElementPlus, createPinia()] } })
     await flushPromises()
-    await wrapper.find('[role="tab"][aria-controls="pane-workers"]').trigger('click')
+    await wrapper.findAll('button').find((item) => item.text() === '高级功能')!.trigger('click')
     await flushPromises()
     const button = wrapper.findAll('button').find((item) => item.text() === '轮换 Token')
     expect(button).toBeDefined()

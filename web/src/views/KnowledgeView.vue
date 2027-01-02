@@ -1,18 +1,20 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import ProtoIcon from '@/components/ProtoIcon.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Search } from '@element-plus/icons-vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 
-import { errorMessage, searchKnowledge, deleteKnowledgeDoc } from '@/api/litmus'
-import type { KnowledgeDocSummary, KnowledgeSearchResult } from '@/api/types'
+import { errorMessage, searchKnowledge, deleteKnowledgeDoc, getKnowledgeDoc, listKnowledgeDocVersions } from '@/api/litmus'
+import type { KnowledgeDocInfo, KnowledgeDocSummary, KnowledgeSearchResult } from '@/api/types'
 import CaseEditorDrawer from '@/components/CaseEditorDrawer.vue'
 import KnowledgeDocEditDrawer from '@/components/KnowledgeDocEditDrawer.vue'
-import KnowledgeNodeTreePanel from '@/components/KnowledgeNodeTreePanel.vue'
+import KnowledgeDocVersionPanel from '@/components/KnowledgeDocVersionPanel.vue'
+import KnowledgeSkillDistillDialog from '@/components/KnowledgeSkillDistillDialog.vue'
 import { useKnowledgeStore } from '@/stores/knowledge'
 import { useProjectsStore } from '@/stores/projects'
 import { formatDateTime } from '@/utils/format'
+import { renderMarkdown } from '@/utils/markdown'
 
 // 知识库页：左目录树 + 右文档列表（标题/分类/更新时间）+ 三源搜索（doc/defect/case
 // 分组展示，doc 开编辑抽屉 / defect 跳详情页 / case 开用例编辑器）+ 文档编辑抽屉。
@@ -23,6 +25,11 @@ const projectsStore = useProjectsStore()
 const knowledgeStore = useKnowledgeStore()
 
 const projectId = computed(() => String(route.params.projectId ?? ''))
+const selectedDoc = ref<KnowledgeDocInfo | null>(null)
+const versionsVisible = ref(false)
+const selectedVersion = ref(1)
+const distillVisible = ref(false)
+const selectedHtml = computed(() => renderMarkdown(selectedDoc.value?.content_md || '请选择文档'))
 
 // ---- 文档编辑抽屉 ----
 const editorVisible = ref(false)
@@ -58,6 +65,7 @@ async function boot(): Promise<void> {
   }
   try {
     await knowledgeStore.init(projectId.value)
+    if (knowledgeStore.docs[0]) await selectDoc(knowledgeStore.docs[0])
   } catch (err) {
     ElMessage.error(errorMessage(err))
   }
@@ -86,6 +94,13 @@ function clearSearch(): void {
   searchResults.value = null
 }
 
+async function selectDoc(row: KnowledgeDocSummary): Promise<void> {
+  try { const [doc, versions] = await Promise.all([getKnowledgeDoc(row.id), listKnowledgeDocVersions(row.id)]); selectedDoc.value = doc; selectedVersion.value = versions[0]?.version || 1 } catch (err) { ElMessage.error(errorMessage(err)) }
+}
+function openDistill(): void {
+  if (!selectedDoc.value) { ElMessage.warning('请先选择知识文档'); return }
+  distillVisible.value = true
+}
 function openCreateDoc(): void {
   editorDocId.value = null
   // 选中具体目录时新建入该目录；「全部文档」态新建为未归类
@@ -142,241 +157,20 @@ function goCases(): void {
 
 <template>
   <div v-loading="projectsStore.currentLoading" class="knowledge-page">
-    <div class="project-head">
-      <div>
-        <h1>
-          <el-tag size="small" disable-transitions>{{ projectsStore.current?.code }}</el-tag>
-          {{ t('knowledge.title') }}
-        </h1>
-        <p v-if="projectsStore.current?.description" class="subtitle">{{ projectsStore.current.description }}</p>
+    <div class="page-h"><h1>知识库</h1><span class="sub">{{ projectsStore.current?.name }} · {{ knowledgeStore.docs.length }} 篇 · FTS5 三源搜索（文档 / 缺陷 / 用例）· 自动注入 Agent 会话</span><span class="sp"></span><button class="btn" :disabled="!projectsStore.canWriteKnowledge" @click="openDistill"><ProtoIcon name="spark" :size="15" />提炼为 Skill</button><button class="btn p" :disabled="!projectsStore.canWriteKnowledge" @click="openCreateDoc"><ProtoIcon name="plus" :size="15" />新建文档</button></div>
+    <div class="knowledge-layout">
+      <div class="card"><div class="ch">目录<span class="sp"></span><input v-model="searchKeyword" class="inp tree-search" placeholder="搜索文档 / 缺陷 / 用例…" @keyup.enter="onSearch" /></div><div class="cb"><div class="mi" :class="{on:!knowledgeStore.selectedNodeId}" @click="knowledgeStore.selectNode(null)"><ProtoIcon name="folder" :size="14" />全部文档<span class="cnt">{{ knowledgeStore.docs.length }}</span></div><div v-for="node in knowledgeStore.nodes" :key="node.id" class="mi" :class="{on:knowledgeStore.selectedNodeId===node.id}" :style="{paddingLeft:node.parent_id?'28px':'10px'}" @click="knowledgeStore.selectNode(node.id)"><ProtoIcon :name="node.name.toLowerCase().includes('skill')?'book':'file'" :size="14" />{{ node.name }}<span v-if="node.name.toLowerCase().includes('skill')" class="chip sk">Skill</span></div><button class="btn sm" style="margin-top:10px" @click="goCases">返回用例库</button></div></div>
+      <div class="card">
+        <div v-if="searchResults !== null" class="cb search-results"><div class="ch">三源搜索<span class="sp"></span><button class="btn sm" @click="clearSearch">返回文档</button></div><section v-for="group in [{name:'文档',items:docResults},{name:'缺陷',items:defectResults},{name:'用例',items:caseResults}]" :key="group.name" class="result-group"><div class="group-head"><span class="chip">{{ group.name }}</span><b>{{ group.items.length }}</b></div><div v-for="item in group.items" :key="item.id" class="result-row" @click="group.name==='文档'?openSearchDoc(item):group.name==='用例'?openSearchCase(item):undefined"><b>{{ item.title }}</b><div class="mut sm">{{ item.snippet }}</div></div></section><div v-if="!searchResults.length" class="empty">未找到匹配内容</div></div>
+        <template v-else><div class="ch"><b>{{ selectedDoc?.title || '选择文档' }}</b><span v-if="selectedDoc" class="chip">v{{ selectedVersion }}</span><span class="mut sm">{{ selectedDoc ? formatDateTime(selectedDoc.updated_at) : '' }}</span><span class="sp"></span><button class="btn sm" :disabled="!selectedDoc" @click="openDistill">提炼为 Skill</button><button class="btn sm" :disabled="!selectedDoc" @click="selectedDoc && openDoc(selectedDoc)">编辑</button><button class="btn sm" :disabled="!selectedDoc" @click="versionsVisible=true">版本</button><button v-if="selectedDoc && projectsStore.canWriteKnowledge" class="btn sm" @click="onDeleteDoc(selectedDoc)">删除</button></div><div class="cb"><div class="doc-select"><span v-for="doc in knowledgeStore.docs" :key="doc.id" class="chip" :class="{on:selectedDoc?.id===doc.id}" @click="selectDoc(doc)">{{ doc.title }}</span></div><article class="markdown-body doc-body" v-html="selectedHtml"></article></div></template>
       </div>
     </div>
-
-    <div class="knowledge-layout">
-      <aside class="knowledge-aside">
-        <KnowledgeNodeTreePanel />
-      </aside>
-      <section class="knowledge-main">
-        <div class="list-toolbar">
-          <el-input
-            v-model="searchKeyword"
-            :prefix-icon="Search"
-            :placeholder="t('knowledge.list.searchPlaceholder')"
-            clearable
-            class="keyword-input"
-            @keyup.enter="onSearch"
-            @clear="clearSearch"
-          />
-          <el-button v-if="searchResults !== null" plain @click="clearSearch">
-            {{ t('knowledge.list.backToDocs') }}
-          </el-button>
-          <span class="toolbar-spacer" />
-          <el-button plain @click="goCases">{{ t('knowledge.list.backToCases') }}</el-button>
-          <el-button
-            type="primary"
-            :disabled="!projectsStore.canWriteKnowledge"
-            @click="openCreateDoc"
-          >
-            {{ t('knowledge.list.create') }}
-          </el-button>
-        </div>
-
-        <!-- 三源搜索结果：doc / defect / case 分组，组内行可点击跳详情 -->
-        <div v-if="searchResults !== null" v-loading="searching" class="search-results">
-          <el-empty
-            v-if="!searching && searchResults.length === 0"
-            :description="t('knowledge.list.searchEmpty')"
-          />
-          <template v-else>
-            <section v-if="docResults.length > 0" class="result-group">
-              <div class="group-head">
-                <el-tag size="small" type="primary" disable-transitions>{{ t('knowledge.search.doc') }}</el-tag>
-                <span class="group-count">{{ docResults.length }}</span>
-              </div>
-              <div v-for="item in docResults" :key="item.id" class="result-row" @click="openSearchDoc(item)">
-                <div class="result-title">{{ item.title }}</div>
-                <div class="result-snippet">{{ item.snippet }}</div>
-              </div>
-            </section>
-            <section v-if="defectResults.length > 0" class="result-group">
-              <div class="group-head">
-                <el-tag size="small" type="danger" disable-transitions>{{ t('knowledge.search.defect') }}</el-tag>
-                <span class="group-count">{{ defectResults.length }}</span>
-              </div>
-              <div v-for="item in defectResults" :key="item.id" class="result-row">
-                <div class="result-title">{{ item.title }}</div>
-                <div class="result-snippet">{{ item.snippet }}</div>
-              </div>
-            </section>
-            <section v-if="caseResults.length > 0" class="result-group">
-              <div class="group-head">
-                <el-tag size="small" type="success" disable-transitions>{{ t('knowledge.search.case') }}</el-tag>
-                <span class="group-count">{{ caseResults.length }}</span>
-              </div>
-              <div v-for="item in caseResults" :key="item.id" class="result-row" @click="openSearchCase(item)">
-                <div class="result-title">{{ item.title }}</div>
-                <div class="result-snippet">{{ item.snippet }}</div>
-              </div>
-            </section>
-          </template>
-        </div>
-
-        <!-- 文档列表（标题 / 分类 / 更新时间） -->
-        <el-table
-          v-else
-          :data="knowledgeStore.docs"
-          v-loading="knowledgeStore.docsLoading"
-          :empty-text="t('knowledge.list.empty')"
-          class="docs-table"
-          @row-click="openDoc"
-        >
-          <el-table-column prop="title" :label="t('knowledge.fields.title')" min-width="240" show-overflow-tooltip />
-          <el-table-column :label="t('knowledge.fields.category')" width="160">
-            <template #default="{ row }">
-              <span v-if="row.node_id">{{ knowledgeStore.nodeName(row.node_id) }}</span>
-              <span v-else class="none-text">{{ t('knowledge.list.unclassified') }}</span>
-            </template>
-          </el-table-column>
-          <el-table-column :label="t('knowledge.fields.updatedAt')" width="170">
-            <template #default="{ row }">{{ formatDateTime(row.updated_at) }}</template>
-          </el-table-column>
-          <el-table-column v-if="projectsStore.canWriteKnowledge" :label="t('knowledge.list.actions')" width="90">
-            <template #default="{ row }">
-              <el-button text type="danger" @click.stop="onDeleteDoc(row as KnowledgeDocSummary)">
-                {{ t('common.delete') }}
-              </el-button>
-            </template>
-          </el-table-column>
-        </el-table>
-      </section>
-    </div>
-
-    <KnowledgeDocEditDrawer
-      v-model="editorVisible"
-      :doc-id="editorDocId"
-      :project-id="projectId"
-      :default-node-id="editorDefaultNodeId"
-      @saved="onDocSaved"
-    />
-
-    <CaseEditorDrawer
-      v-model="caseEditorVisible"
-      :case-id="caseEditorCaseId"
-      :project-id="projectId"
-      :default-module-id="null"
-    />
+    <KnowledgeDocEditDrawer v-model="editorVisible" :doc-id="editorDocId" :project-id="projectId" :default-node-id="editorDefaultNodeId" @saved="onDocSaved" />
+    <CaseEditorDrawer v-model="caseEditorVisible" :case-id="caseEditorCaseId" :project-id="projectId" :default-module-id="null" />
+    <KnowledgeDocVersionPanel v-model="versionsVisible" :doc-id="selectedDoc?.id || null" @restored="selectedDoc && selectDoc(selectedDoc)" />
+    <KnowledgeSkillDistillDialog v-model="distillVisible" :doc-id="selectedDoc?.id || null" />
   </div>
 </template>
-
 <style scoped>
-.knowledge-page {
-  min-height: 320px;
-}
-
-.project-head {
-  margin-bottom: 16px;
-}
-
-.project-head h1 {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  margin: 0;
-  font-size: 20px;
-}
-
-.subtitle {
-  margin: 4px 0 0;
-  font-size: 13px;
-  color: #86909c;
-}
-
-.knowledge-layout {
-  display: flex;
-  gap: 16px;
-  align-items: stretch;
-}
-
-.knowledge-aside {
-  flex-shrink: 0;
-  width: 260px;
-}
-
-.knowledge-main {
-  flex: 1;
-  min-width: 0;
-  padding: 12px;
-  background: #fff;
-  border: 1px solid #e5e6eb;
-  border-radius: 6px;
-}
-
-.list-toolbar {
-  display: flex;
-  gap: 12px;
-  margin-bottom: 12px;
-}
-
-.keyword-input {
-  width: 260px;
-}
-
-.toolbar-spacer {
-  flex: 1;
-}
-
-.docs-table {
-  cursor: pointer;
-}
-
-.none-text {
-  font-size: 13px;
-  color: #86909c;
-}
-
-.search-results {
-  min-height: 200px;
-}
-
-.result-group {
-  margin-bottom: 20px;
-}
-
-.group-head {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  margin-bottom: 8px;
-}
-
-.group-count {
-  font-size: 12px;
-  color: #86909c;
-}
-
-.result-row {
-  padding: 8px 12px;
-  margin-bottom: 6px;
-  cursor: pointer;
-  border: 1px solid #e5e6eb;
-  border-radius: 6px;
-}
-
-.result-row:hover {
-  background: #f2f3f5;
-}
-
-.result-title {
-  font-size: 14px;
-  color: #1f2329;
-}
-
-.result-snippet {
-  margin-top: 2px;
-  overflow: hidden;
-  font-size: 12px;
-  color: #86909c;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
+.knowledge-layout{display:grid;grid-template-columns:240px minmax(0,1fr);gap:14px}.tree-search{width:140px}.chip.on{border-color:var(--p);color:var(--p)}.doc-select{display:flex;gap:5px;overflow:auto;padding-bottom:12px;margin-bottom:12px;border-bottom:1px solid var(--line)}.doc-body{min-height:420px}.result-group{margin:12px 0}.group-head{display:flex;gap:8px;align-items:center}.result-row{padding:9px;border-bottom:1px solid var(--line);cursor:pointer}.empty{text-align:center;color:var(--mut);padding:30px}@media(max-width:900px){.knowledge-layout{grid-template-columns:1fr}}
 </style>

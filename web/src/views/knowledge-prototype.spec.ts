@@ -11,7 +11,7 @@ describe('Knowledge prototype workbench', () => {
     const editor = read('components/KnowledgeDocEditDrawer.vue')
     const versions = read('components/KnowledgeDocVersionPanel.vue')
     const distill = read('components/KnowledgeSkillDistillDialog.vue')
-    expect(view).toContain('KnowledgeNodeTreePanel')
+    expect(view).toContain('knowledgeStore.nodes')
     expect(view).toContain('searchKnowledge(projectId.value, q)')
     expect(view).toContain('docResults')
     expect(view).toContain('defectResults')
