@@ -234,13 +234,6 @@ function dimensionNames(result: { dimensions?: Array<{ name: string; score?: num
   return (result.dimensions ?? []).map((dimension) => `${dimension.name} ${dimension.score ?? '—'}`).join(' / ') || '—'
 }
 
-function anchorEvidence(runId: string, start: number, end: number): void {
-  const element = document.getElementById(`eval-output-${runId}`)
-  element?.scrollIntoView({ behavior: 'smooth', block: 'center' })
-  element?.setAttribute('data-evidence-range', `${start}:${end}`)
-  ElMessage.info(`证据字符 ${start}–${end}；原文见运行输出`)
-}
-
 watch(projectId, () => { selected.value = null; void loadSets() })
 onMounted(() => { void loadSets() })
 </script>
@@ -258,7 +251,7 @@ onMounted(() => { void loadSets() })
     </div>
     <div class="grid g2">
       <div class="card"><div class="ch">评分标准（Rubric · 版本化）</div><table class="tb rubric-table"><thead><tr><th>Rubric</th><th>维度</th><th>用于</th><th>judge</th><th>版本</th></tr></thead><tbody><tr v-for="set in sets" :key="set.id" class="row" @click="openSet(set, 'rules')"><td><b>{{ set.name }}</b></td><td class="sm">功能完成度 / 软件工程 / 测试设计 / 上下文理解</td><td><span class="chip">{{ setAgentName(String(set.id)) }}</span></td><td class="mono sm">独立 Judge</td><td><span class="chip b">v{{ set.current_version }}</span></td></tr></tbody></table><div class="cb mut sm"><ProtoIcon name="shield" :size="13" /> judge 与被测模型分离；规则校验先行；系统异常单列不计分；改规则即新版本。点击行查看维度规则。</div></div>
-      <div class="card"><div class="ch">评测任务<span class="sp"></span><span class="chip">每条用例 = 一个只读会话</span></div><table class="tb evaluation-tasks"><thead><tr><th>任务</th><th>Agent / 版本</th><th>评测集</th><th>得分</th><th>通过</th><th>状态</th></tr></thead><tbody><tr v-for="run in allRuns" :key="run.id" class="row" @click="showRun(run.id)"><td><b>{{ run.id }}</b><span v-if="run.status === 'running'" class="chip o">进行中</span></td><td class="sm">{{ agentName(run.agent_id) }} · v{{ run.agent_version }}</td><td class="sm">{{ setName(run.eval_set_id) }} · v{{ run.eval_set_version }}</td><td class="mono"><b>{{ run.score ?? '—' }}</b></td><td class="mono">{{ run.passed_count ?? 0 }}/{{ run.scored_count ?? 0 }}</td><td class="sm">{{ run.status }}</td></tr><tr v-if="!allRuns.length"><td colspan="6" class="empty">暂无评测任务</td></tr></tbody></table></div>
+      <div class="card"><div class="ch">评测任务<span class="sp"></span><span class="chip">每条用例 = 一个只读会话</span></div><table class="tb evaluation-tasks"><thead><tr><th>任务</th><th>Agent / 版本</th><th>评测集</th><th>得分</th><th>通过</th><th>状态</th></tr></thead><tbody><tr v-for="run in allRuns" :key="run.id" class="row" @click="showRun(run.id)"><td><b>{{ run.id }}</b><span v-if="run.status === 'running'" class="chip o">进行中</span></td><td class="sm">{{ agentName(run.agent_id) }} · v{{ run.agent_version_id }}</td><td class="sm">{{ setName(run.eval_set_id) }} · v{{ run.eval_set_version_id }}</td><td class="mono"><b>{{ run.score ?? '—' }}</b></td><td class="mono">{{ run.passed_count ?? 0 }}/{{ run.scored_count ?? 0 }}</td><td class="sm">{{ run.status }}</td></tr><tr v-if="!allRuns.length"><td colspan="6" class="empty">暂无评测任务</td></tr></tbody></table></div>
     </div>
 
     <el-dialog v-model="detailDialogVisible" :title="selected ? `评测集 · ${selected.set.name}` : '评测集'" width="1080px" top="4vh">

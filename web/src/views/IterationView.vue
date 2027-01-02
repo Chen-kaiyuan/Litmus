@@ -1,138 +1,57 @@
 <template>
-  <div class="page iteration-page">
-    <div class="page-header">
-      <div><h2>自迭代</h2><p class="subtitle">候选 Prompt / 配置只在沙盒中评测，人工应用后才发布生产 Agent 新版本</p></div>
-      <el-button type="primary" @click="createOpen = true">新建迭代任务</el-button>
-    </div>
-    <el-alert v-if="selectedTask?.drift_detected" type="warning" :closable="false" show-icon :title="selectedTask.drift_message || '输入产物已变化，请重新建立基线'" />
-    <el-tabs v-model="tab" class="iteration-tabs">
-      <el-tab-pane label="概览" name="overview">
-        <div class="overview-grid">
-          <el-card>
-            <template #header><div class="card-header"><span>迭代任务</span><el-select v-model="statusFilter" clearable placeholder="状态" style="width: 140px" @change="loadTasks"><el-option label="ready" value="ready" /><el-option label="applied" value="applied" /></el-select></div></template>
-            <el-table v-loading="loading" :data="tasks" highlight-current-row @current-change="selectTask">
-              <el-table-column prop="name" label="任务" min-width="180" />
-              <el-table-column prop="status" label="状态" width="100" />
-              <el-table-column label="最佳轮次" width="100"><template #default="{ row }">{{ row.best_round_id || '—' }}</template></el-table-column>
-              <el-table-column label="预算消耗" width="100"><template #default="{ row }">{{ row.tokens_used }}/{{ row.token_budget }}</template></el-table-column>
-            </el-table>
-          </el-card>
-          <el-card v-if="selectedTask">
-            <template #header><span>{{ selectedTask.name }}</span></template>
-            <el-descriptions :column="1" border>
-              <el-descriptions-item label="优化目标">{{ selectedTask.optimization_target }}</el-descriptions-item>
-              <el-descriptions-item label="Agent">{{ agentName(selectedTask.agent_id) }}</el-descriptions-item>
-              <el-descriptions-item label="预算">{{ selectedTask.token_budget }} token 单位 / {{ selectedTask.max_rounds }} 轮</el-descriptions-item>
-              <el-descriptions-item label="最佳轮次">{{ selectedTask.best_round_id || '—' }}</el-descriptions-item>
-              <el-descriptions-item label="生产发布">{{ selectedTask.applied_agent_version_id ? '已人工应用' : '未写回生产' }}</el-descriptions-item>
-            </el-descriptions>
-          </el-card>
-        </div>
-      </el-tab-pane>
-      <el-tab-pane label="运行" name="runs" :disabled="!selectedTask">
-        <div class="toolbar"><el-button type="primary" :disabled="!canRun" @click="roundOpen = true">运行沙盒轮次</el-button><span class="muted">失败输出与报告保留，不影响生产 Agent</span></div>
-        <el-table :data="rounds">
-          <el-table-column prop="round_no" label="轮次" width="80" />
-          <el-table-column prop="status" label="状态" width="110" />
-          <el-table-column label="基线" width="100"><template #default="{ row }">{{ displayScore(row.baseline_score) }}</template></el-table-column>
-          <el-table-column label="候选" width="100"><template #default="{ row }">{{ displayScore(row.candidate_score) }}</template></el-table-column>
-          <el-table-column prop="tokens_used" label="预算消耗" width="120" />
-          <el-table-column label="操作" width="100"><template #default="{ row }"><el-button link type="primary" @click="openRound(row)">查看</el-button></template></el-table-column>
-        </el-table>
-      </el-tab-pane>
-      <el-tab-pane label="优化" name="optimize" :disabled="!selectedRound">
-        <template v-if="selectedRound">
-          <div class="iteration-stepper"><div class="iteration-step"><span>基线</span><strong>{{ displayScore(selectedRound.round.baseline_score) }}</strong><el-tag size="small">Baseline</el-tag></div><button v-for="round in rounds" :key="round.id" class="iteration-step" :class="{ active: round.id === selectedRound.round.id }" @click="openRound(round)"><span>第 {{ round.round_no }} 轮</span><strong>{{ displayScore(round.candidate_score) }}</strong><el-tag size="small" :type="round.status === 'accepted' ? 'success' : 'danger'">{{ round.status === 'accepted' ? '接受' : '拒绝' }}</el-tag></button></div>
-          <div class="toolbar"><div class="run-session-links"><el-button v-for="binding in baselineRunView?.bindings.filter((item) => item.session_id) ?? []" :key="binding.session_id" size="small" tag="a" :href="`/projects/${projectId}/agent-sessions/${binding.session_id}`">会话回放 · 基线条目 {{ binding.eval_item_id }}</el-button></div></div>
-          <div class="toolbar"><el-tag :type="selectedRound.round.status === 'accepted' ? 'success' : 'warning'">{{ selectedRound.round.status }}</el-tag><el-button v-if="selectedRound.round.status === 'accepted' && !selectedTask?.applied_agent_version_id" type="primary" @click="applyRound">人工应用并发布新版本</el-button></div>
-          <div class="dimension-compare"><div v-for="dimension in selectedRound.dimension_comparison" :key="dimension.key" class="dimension-compare__row"><div><strong>{{ dimension.name }}</strong><span>基线 {{ displayScore(dimension.baseline) }} → 候选 {{ displayScore(dimension.candidate) }}</span></div><div class="compare-track"><i class="baseline" :style="{ width: `${dimension.baseline ?? 0}%` }"></i><i class="candidate" :style="{ width: `${dimension.candidate ?? 0}%` }"></i></div></div></div>
-          <el-table :data="selectedRound.dimension_comparison" border>
-            <el-table-column prop="name" label="维度" min-width="150" />
-            <el-table-column label="基线" width="100"><template #default="{ row }">{{ displayScore(row.baseline) }}</template></el-table-column>
-            <el-table-column label="候选" width="100"><template #default="{ row }">{{ displayScore(row.candidate) }}</template></el-table-column>
-            <el-table-column label="变化" width="100"><template #default="{ row }">{{ row.delta == null ? '—' : row.delta.toFixed(2) }}</template></el-table-column>
-            <el-table-column label="回退" width="90"><template #default="{ row }"><el-tag v-if="row.regressed" type="danger">回退</el-tag><span v-else>否</span></template></el-table-column>
-          </el-table>
-          <el-card class="candidate-card"><template #header>候选变更 diff</template><pre>{{ selectedRound.round.candidate_prompt }}</pre></el-card>
-          <el-collapse><el-collapse-item title="候选配置 JSON" name="config"><pre>{{ selectedRound.round.candidate_config_json }}</pre></el-collapse-item></el-collapse>
-        </template>
-      </el-tab-pane>
-      <el-tab-pane label="复盘" name="review" :disabled="!selectedRound">
-        <template v-if="selectedRound">
-          <el-card class="diagnosis-card"><template #header><strong>低分诊断（LLM）</strong></template><p v-if="!selectedRound.diagnosis.length" class="muted">本轮没有低分维度</p></el-card>
-          <el-table :data="selectedRound.diagnosis" border><el-table-column prop="dimension" label="失败维度" width="190" /><el-table-column prop="reason" label="进入修订的反馈" /></el-table>
-          <el-card v-for="result in selectedRound.results" :key="result.id" class="result-card">
-            <template #header><span>条目 {{ result.eval_item_id }} · {{ result.status }} · {{ displayScore(result.score) }}</span></template>
-            <p v-if="result.reason" class="error-text">{{ result.reason }}</p>
-            <div :id="`iteration-output-${result.id}`" class="sandbox-output"><template v-for="(segment, index) in outputSegments(result)" :key="index"><mark v-if="segment.anchor">{{ segment.text }}</mark><template v-else>{{ segment.text }}</template></template></div>
-            <el-collapse><el-collapse-item title="四维评分与证据锚点" name="evidence">
-              <div v-for="dimension in resultDimensions(result)" :key="dimension.key" class="dimension-result">
-                <strong>{{ dimension.name }} {{ dimension.score }}</strong><span class="muted"> · {{ dimension.reason }}</span>
-                <div><el-button v-for="(evidence, index) in dimension.evidence" :key="index" link type="primary" @click="focusEvidence(result, evidence)">定位证据 {{ index + 1 }}</el-button></div>
-              </div>
-            </el-collapse-item></el-collapse>
-          </el-card>
-          <el-card><template #header>轮次报告</template><pre>{{ prettyJSON(selectedRound.report) }}</pre></el-card>
-        </template>
-      </el-tab-pane>
-      <el-tab-pane label="设置" name="settings" :disabled="!selectedTask">
-        <template v-if="selectedTask">
-          <el-form label-width="140px" class="settings-form">
-            <el-form-item label="输入产物"><el-input v-model="driftArtifacts" type="textarea" :rows="6" /></el-form-item>
-            <el-form-item><el-button @click="checkDrift">检测产物漂移</el-button></el-form-item>
-            <el-form-item label="运行时段">{{ selectedTask.schedule_start || '立即' }} — {{ selectedTask.schedule_end || '不限' }}</el-form-item>
-            <el-form-item label="基线评测">{{ selectedTask.baseline_eval_run_id }}</el-form-item>
-            <el-form-item label="独立 Judge">{{ selectedTask.judge_model_id }}</el-form-item>
-          </el-form>
-        </template>
-      </el-tab-pane>
-    </el-tabs>
+  <div class="iteration-view">
+    <button class="back" @click="$router.push({ name: 'project-evaluations', params: { projectId } })"><ProtoIcon name="back" :size="15" />评测中心</button>
+    <div class="task-picker"><select v-model="selectedTaskId" class="tx" aria-label="迭代任务" @change="chooseTask"><option value="" disabled>选择迭代任务</option><option v-for="task in tasks" :key="task.id" :value="task.id">{{ task.name }}</option></select><button class="btn" @click="createOpen = true"><ProtoIcon name="plus" :size="14" />新建迭代任务</button></div>
+    <template v-if="selectedTask">
+      <div class="page-h iteration-header"><h1>{{ selectedTask.name }}</h1><span class="chip" :class="selectedTask.status === 'applied' ? 'g' : 'o'">{{ selectedTask.status === 'applied' ? '已应用 · 新版本已发布' : `进行中 · 第 ${rounds.length} 轮` }}</span><span class="sub">{{ agentName(selectedTask.agent_id) }} · 基线评测 <b>{{ selectedTask.baseline_eval_run_id }}</b> · 策略 {{ selectedTask.optimization_target }} · 评测集 {{ selectedTask.eval_set_id }}</span><span class="sp"></span><span class="chip o"><ProtoIcon name="clock" :size="13" /> 预算 {{ selectedTask.max_rounds }} 轮 / {{ selectedTask.token_budget }} · 已用 {{ selectedTask.tokens_used }}</span></div>
+      <el-alert v-if="selectedTask.drift_detected" type="warning" :closable="false" :title="selectedTask.drift_message || '输入产物已变化，请重新建立基线'" />
+      <div class="step iteration-stepper">
+        <button class="st" :class="{ on: baselineMode }" @click="selectBaseline"><div class="k">基线</div><div class="s">{{ displayScore(baselineScore) }}</div><div class="v">Baseline</div></button>
+        <button v-for="round in rounds" :key="round.id" class="st" :class="{ on: !baselineMode && selectedRound?.round.id === round.id }" @click="openRound(round)"><div class="k">第 {{ round.round_no }} 轮</div><div class="s">{{ displayScore(round.candidate_score) }}</div><div class="v">{{ round.status === 'accepted' ? '接受' : round.status === 'rejected' ? '拒绝' : '失败' }}</div></button>
+        <button v-if="rounds.length < selectedTask.max_rounds" class="st" @click="runPendingRound"><div class="k">第 {{ rounds.length + 1 }} 轮</div><div class="s">—</div><div class="v">待运行</div></button>
+      </div>
+      <div class="grid iteration-main">
+        <div class="card comparison-card"><div class="ch"><ProtoIcon name="target" :size="16" />{{ baselineMode ? '基线' : `第 ${selectedRound?.round.round_no ?? '—'} 轮` }} · {{ baselineMode ? displayScore(baselineScore) : displayScore(selectedRound?.round.candidate_score) }} 分<span class="sp"></span><span class="mut sm">真实评分 · 无关键维度退化才接受</span></div><div class="cb">
+          <div class="bar-legend"><span><i class="baseline-dot"></i>基线</span><span><i class="candidate-dot"></i>本轮候选</span></div>
+          <template v-if="selectedRound"><template v-for="dimension in selectedRound.dimension_comparison" :key="dimension.key"><div class="bar"><span>{{ dimension.name }}</span><div class="tr"><i :style="{ width: `${dimension.baseline ?? 0}%`, background: '#C9CDD4' }"></i></div><span class="n">{{ dimension.baseline ?? '—' }}</span></div><div class="bar candidate-bar"><span></span><div class="tr"><i :class="{ low: dimension.regressed }" :style="{ width: `${dimension.candidate ?? 0}%` }"></i></div><span class="n candidate-number">{{ dimension.candidate ?? '—' }}</span></div></template></template>
+          <div v-else class="empty">基线 {{ displayScore(baselineScore) }} 分；选择候选轮次查看逐维对比</div>
+          <div class="score-trend"><svg viewBox="0 0 520 90" width="520" height="90" role="img" aria-label="轮次评分趋势"><path d="M12 80H508" stroke="#E5E7EB" /><polyline :points="scoreTrendPoints" fill="none" stroke="#2F6FED" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" /></svg><div class="trend-labels"><span>基线 {{ displayScore(baselineScore) }}</span><span v-for="round in rounds" :key="round.id">第 {{ round.round_no }} 轮 {{ displayScore(round.candidate_score) }}</span></div></div>
+        </div></div>
+        <div class="card diagnosis-card"><div class="ch"><ProtoIcon name="spark" :size="16" />诊断 · 候选变更 · 决策<span class="sp"></span><span v-if="selectedRound" class="chip" :class="selectedRound.round.status === 'accepted' ? 'g' : 'r'">{{ selectedRound.round.status === 'accepted' ? '✓ 已接受为候选 · 无关键维度退化' : '拒绝 · 存在退化或失败' }}</span><span v-else class="chip">基线 · 不修改 Agent</span></div><div class="cb">
+          <div class="mut sm">低分诊断（LLM）</div><ol v-if="selectedRound?.diagnosis.length" class="diagnosis-list"><li v-for="item in selectedRound.diagnosis" :key="`${item.dimension}-${item.reason}`"><b>{{ item.dimension }}</b>：{{ item.reason }}</li></ol><div v-else class="mut sm diagnosis-empty">基线低分用例将在候选轮进入诊断；系统异常不计分。</div>
+          <div class="mut sm">候选变更（Prompt / Skill diff）</div><div v-if="selectedRound" class="diff candidate-diff"><div v-for="(line, index) in candidateDiff" :key="index" class="add">+ {{ line.replace(/^\+\s*/, '') }}</div><div v-if="selectedRound.round.candidate_config_json" class="ctx">配置：{{ selectedRound.round.candidate_config_json }}</div></div><div v-else class="mut sm diagnosis-empty">无变更。</div>
+          <div class="round-actions"><template v-if="selectedRound"><button v-if="selectedRound.round.status === 'accepted' && !selectedTask.applied_agent_version_id" class="btn p" @click="applyRound"><ProtoIcon name="check" :size="14" />应用为 v{{ nextVersion }} 并发布</button><button v-if="canRun" class="btn" @click="roundOpen = true">继续第 {{ rounds.length + 1 }} 轮</button><span v-if="selectedTask.applied_agent_version_id" class="chip g">✓ 已人工应用并发布</span></template><button v-else-if="canRun" class="btn p" @click="roundOpen = true">运行第 {{ rounds.length + 1 }} 轮</button><button class="btn" @click="checkDrift">检测产物漂移</button></div>
+        </div></div>
+      </div>
+      <div class="card iteration-results"><div class="ch">逐条结果（{{ baselineMode ? '基线' : `第 ${selectedRound?.round.round_no ?? '—'} 轮` }}）</div><table class="tb"><thead><tr><th>#</th><th>输入 / 条目</th><th>得分</th><th>通过</th><th>评分理由</th><th>维度</th></tr></thead><tbody><tr v-for="result in selectedRound?.results ?? []" :key="result.id" class="row"><td class="mono">{{ result.eval_item_id }}</td><td class="sm">评测条目 {{ result.eval_item_id }}</td><td class="mono"><b :class="{ 'low-score': (result.score ?? 100) < selectedTask.low_score_threshold }">{{ displayScore(result.score) }}</b></td><td><span class="chip" :class="result.passed ? 'g' : 'r'">{{ result.passed ? '通过' : '未通过' }}</span></td><td class="sm mut">{{ result.reason || result.revision_feedback || '—' }}</td><td class="mono sm">{{ resultDimensionSummary(result) }}</td></tr><tr v-if="baselineMode || !selectedRound?.results.length"><td colspan="6" class="empty">{{ baselineMode ? '选择候选轮次查看逐条结果' : '本轮暂无逐条结果' }}</td></tr></tbody></table><div class="cb mut sm"><ProtoIcon name="alert" :size="13" /> 系统异常单列、自动重试后剔除，不计入分母；AI 评分仅为辅助，关键用例需人工复核。</div></div>
+      <div class="run-session-links"><el-button v-for="binding in baselineRunView?.bindings.filter((item) => item.session_id) ?? []" :key="binding.session_id" size="small" tag="a" :href="`/projects/${projectId}/agent-sessions/${binding.session_id}`">会话回放 · 基线条目 {{ binding.eval_item_id }}</el-button></div>
+    </template>
+    <div v-else class="card empty">请选择或新建一个真实迭代任务</div>
 
-    <el-dialog v-model="createOpen" title="新建自迭代任务" width="720px">
-      <el-form label-width="140px">
-        <el-form-item label="任务名称" required><el-input v-model="createForm.name" /></el-form-item>
-        <el-form-item label="生产 Agent" required><el-select v-model="createForm.agent_id" filterable style="width:100%"><el-option v-for="agent in agents" :key="agent.id" :label="agent.name" :value="agent.id" /></el-select></el-form-item>
-        <el-form-item label="Agent 版本" required><el-input-number v-model="createForm.agent_version" :min="1" /></el-form-item>
-        <el-form-item label="评测集" required><el-select v-model="createForm.eval_set_id" filterable style="width:100%" @change="loadRuns"><el-option v-for="set in evalSets" :key="set.id" :label="set.name" :value="set.id" /></el-select></el-form-item>
-        <el-form-item label="评测集版本" required><el-input-number v-model="createForm.eval_set_version" :min="1" /></el-form-item>
-        <el-form-item label="真实基线运行" required><el-select v-model="createForm.baseline_eval_run_id" filterable style="width:100%"><el-option v-for="run in baselineRuns" :key="run.id" :label="`${run.id} · ${run.status} · ${displayScore(run.score)}`" :value="run.id" /></el-select></el-form-item>
-        <el-form-item label="优化目标" required><el-input v-model="createForm.optimization_target" type="textarea" :rows="3" /></el-form-item>
-        <el-form-item label="输入产物"><el-input v-model="createForm.input_artifacts" type="textarea" :rows="4" placeholder="需求、文件摘要或其他版本化输入" /></el-form-item>
-        <el-form-item label="最大轮次"><el-input-number v-model="createForm.max_rounds" :min="1" :max="10" /></el-form-item>
-        <el-form-item label="Token 预算"><el-input-number v-model="createForm.token_budget" :min="1" :step="1000" /></el-form-item>
-        <el-form-item label="低分阈值"><el-input-number v-model="createForm.low_score_threshold" :min="1" :max="100" /></el-form-item>
-      </el-form>
-      <template #footer><el-button @click="createOpen = false">取消</el-button><el-button type="primary" :loading="saving" @click="createTask">创建</el-button></template>
-    </el-dialog>
-
-    <el-dialog v-model="roundOpen" title="运行沙盒候选" width="700px">
-      <el-alert type="info" :closable="false" title="候选配置仅用于本轮独立输出；评分使用基线相同评测集和独立 Judge，不会回写生产 Agent。" />
-      <el-form label-width="130px" class="round-form">
-        <el-form-item label="候选 Prompt" required><el-input v-model="roundForm.candidate_prompt" type="textarea" :rows="9" /></el-form-item>
-        <el-form-item label="候选配置 JSON"><el-input v-model="roundForm.candidate_config" type="textarea" :rows="4" placeholder='例如 {"max_steps":12}；留空继承基线模型与配置' /></el-form-item>
-      </el-form>
-      <template #footer><el-button @click="roundOpen = false">取消</el-button><el-button type="primary" :loading="saving" @click="runRound">开始真实评测</el-button></template>
-    </el-dialog>
+    <el-dialog v-model="createOpen" title="新建自迭代任务" width="720px"><el-form label-width="140px"><el-form-item label="任务名称" required><el-input v-model="createForm.name" /></el-form-item><el-form-item label="生产 Agent" required><el-select v-model="createForm.agent_id" filterable style="width:100%"><el-option v-for="agent in agents" :key="agent.id" :label="agent.name" :value="agent.id" /></el-select></el-form-item><el-form-item label="Agent 版本" required><el-input-number v-model="createForm.agent_version" :min="1" /></el-form-item><el-form-item label="评测集" required><el-select v-model="createForm.eval_set_id" filterable style="width:100%" @change="loadRuns"><el-option v-for="set in evalSets" :key="set.id" :label="set.name" :value="set.id" /></el-select></el-form-item><el-form-item label="评测集版本" required><el-input-number v-model="createForm.eval_set_version" :min="1" /></el-form-item><el-form-item label="真实基线运行" required><el-select v-model="createForm.baseline_eval_run_id" filterable style="width:100%"><el-option v-for="run in baselineRuns" :key="run.id" :label="`${run.id} · ${run.status} · ${displayScore(run.score)}`" :value="run.id" /></el-select></el-form-item><el-form-item label="优化目标" required><el-input v-model="createForm.optimization_target" type="textarea" :rows="3" /></el-form-item><el-form-item label="输入产物"><el-input v-model="createForm.input_artifacts" type="textarea" :rows="4" /></el-form-item><el-form-item label="最大轮次"><el-input-number v-model="createForm.max_rounds" :min="1" :max="10" /></el-form-item><el-form-item label="Token 预算"><el-input-number v-model="createForm.token_budget" :min="1" :step="1000" /></el-form-item><el-form-item label="低分阈值"><el-input-number v-model="createForm.low_score_threshold" :min="1" :max="100" /></el-form-item></el-form><template #footer><el-button @click="createOpen = false">取消</el-button><el-button type="primary" :loading="saving" @click="createTask">创建</el-button></template></el-dialog>
+    <el-dialog v-model="roundOpen" title="运行沙盒候选" width="700px"><el-alert type="info" :closable="false" title="候选配置仅用于本轮独立输出；评分使用基线相同评测集和独立 Judge，不会回写生产 Agent。" /><el-form label-width="130px" class="round-form"><el-form-item label="候选 Prompt" required><el-input v-model="roundForm.candidate_prompt" type="textarea" :rows="9" /></el-form-item><el-form-item label="候选配置 JSON"><el-input v-model="roundForm.candidate_config" type="textarea" :rows="4" placeholder='例如 {"max_steps":12}' /></el-form-item></el-form><template #footer><el-button @click="roundOpen = false">取消</el-button><el-button type="primary" :loading="saving" @click="runRound">开始真实评测</el-button></template></el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useRoute } from 'vue-router'
 import { useProjectsStore } from '@/stores/projects'
 import { listAgentCatalog, type AgentCatalogItem } from '../api/agents'
+import ProtoIcon from '@/components/ProtoIcon.vue'
 import { getEvaluationRun, listEvaluationRuns, listEvaluationSets, type EvalRun, type EvalRunView, type EvalSet } from '../api/evaluations'
 import { applyIterationRound, checkIterationDrift, createIterationTask, getIterationRound, getIterationTask, listIterationTasks, runIterationRound, type CreateIterationTaskInput, type IterationResult, type IterationRound, type IterationRoundView, type IterationTask } from '../api/iterations'
 import type { components } from '../api/schema'
 
-type Evidence = components['schemas']['EvalEvidence']
 type Dimension = components['schemas']['EvalDimensionResult']
 const route = useRoute(), projects = useProjectsStore()
 const projectId = computed(() => String(route.params.projectId ?? projects.current?.id ?? ''))
 const tab = ref('overview')
 const tasks = ref<IterationTask[]>([])
 const selectedTask = ref<IterationTask | null>(null)
+const selectedTaskId = ref('')
+const baselineMode = ref(false)
 const rounds = ref<IterationRound[]>([])
 const selectedRound = ref<IterationRoundView | null>(null)
 const agents = ref<AgentCatalogItem[]>([])
@@ -145,29 +64,23 @@ const createOpen = ref(false)
 const roundOpen = ref(false)
 const statusFilter = ref('')
 const driftArtifacts = ref('')
-const activeEvidence = ref<{ resultId: string; start: number; end: number } | null>(null)
 const createForm = ref({ name: '', agent_id: '', agent_version: 1, eval_set_id: '', eval_set_version: 1, baseline_eval_run_id: '', optimization_target: '', input_artifacts: '{}', strategy: 'prompt', low_score_threshold: 70, max_rounds: 3, token_budget: 100000 })
 const roundForm = ref({ candidate_prompt: '', candidate_config: '' })
 const baselineRuns = computed(() => evalRuns.value.filter(run => run.agent_id === createForm.value.agent_id))
 const canRun = computed(() => !!selectedTask.value && !selectedTask.value.drift_detected && !selectedTask.value.applied_agent_version_id && rounds.value.length < selectedTask.value.max_rounds && selectedTask.value.tokens_used < selectedTask.value.token_budget)
+const baselineScore = computed(() => baselineRunView.value?.run.score ?? rounds.value[0]?.baseline_score)
+const nextVersion = computed(() => (agents.value.find((agent) => agent.id === selectedTask.value?.agent_id)?.current_version ?? 0) + 1)
+const scoreTrendPoints = computed(() => {
+  const scores = [baselineScore.value, ...rounds.value.map((round) => round.candidate_score)].filter((score): score is number => score != null)
+  if (!scores.length) return ''
+  const min = Math.min(...scores), max = Math.max(...scores), span = max - min || 1
+  return scores.map((score, index) => `${scores.length === 1 ? 260 : 12 + index * 496 / (scores.length - 1)},${80 - (score - min) / span * 64}`).join(' ')
+})
+const candidateDiff = computed(() => selectedRound.value?.round.candidate_prompt.split(/\r?\n/) ?? [])
 function errorMessage(err: unknown): string { return err instanceof Error ? err.message : '操作失败' }
 function displayScore(score: number | null | undefined): string { return score == null ? '—' : score.toFixed(2) }
 function agentName(id: string): string { return agents.value.find(agent => agent.id === id)?.name || id }
-function prettyJSON(value: unknown): string { return JSON.stringify(value ?? {}, null, 2) }
 function resultDimensions(result: IterationResult): Dimension[] { try { return JSON.parse(result.dimensions_json || '[]') as Dimension[] } catch { return [] } }
-function outputSegments(result: IterationResult): Array<{ text: string; anchor: boolean }> {
-  const output = result.output_text || ''
-  const active = activeEvidence.value
-  if (!active || active.resultId !== result.id) return [{ text: output, anchor: false }]
-  return [{ text: output.slice(0, active.start), anchor: false }, { text: output.slice(active.start, active.end), anchor: true }, { text: output.slice(active.end), anchor: false }]
-}
-function focusEvidence(result: IterationResult, evidence: Evidence): void {
-  // 后端证据 offset 是 UTF-8 字节位置；用已校验的原文 quote 转成 JS UTF-16 下标，中文也能准确锚定。
-  const start = (result.output_text || '').indexOf(evidence.quote)
-  if (start < 0) { ElMessage.warning('证据原文已变化，无法定位'); return }
-  activeEvidence.value = { resultId: result.id, start, end: start + evidence.quote.length }
-  void nextTick(() => document.getElementById(`iteration-output-${result.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }))
-}
 async function loadTasks(): Promise<void> {
   if (!projectId.value) return
   loading.value = true
@@ -176,6 +89,7 @@ async function loadTasks(): Promise<void> {
 async function selectTask(task: IterationTask | null): Promise<void> {
   if (!task) return
   try {
+    selectedTaskId.value = task.id
     const detail = await getIterationTask(task.id)
     selectedTask.value = detail.task
     baselineRunView.value = await Promise.resolve(getEvaluationRun(detail.task.baseline_eval_run_id)).catch(() => null)
@@ -183,12 +97,17 @@ async function selectTask(task: IterationTask | null): Promise<void> {
     driftArtifacts.value = detail.task.input_artifacts
     selectedRound.value = null
     if (rounds.value.length) await openRound(rounds.value[rounds.value.length - 1])
+    else baselineMode.value = true
   } catch (err) { ElMessage.error(errorMessage(err)) }
 }
 async function openRound(round: IterationRound | Record<string, unknown>): Promise<void> {
   if (!selectedTask.value) return
-  try { selectedRound.value = await getIterationRound(selectedTask.value.id, String(round.id)); activeEvidence.value = null } catch (err) { ElMessage.error(errorMessage(err)) }
+  try { selectedRound.value = await getIterationRound(selectedTask.value.id, String(round.id)); baselineMode.value = false } catch (err) { ElMessage.error(errorMessage(err)) }
 }
+function selectBaseline(): void { baselineMode.value = true; selectedRound.value = null }
+function chooseTask(): void { const task = tasks.value.find((row) => row.id === selectedTaskId.value); if (task) void selectTask(task) }
+function runPendingRound(): void { if (canRun.value) roundOpen.value = true }
+function resultDimensionSummary(result: IterationResult): string { return resultDimensions(result).map((dimension) => `${dimension.name} ${dimension.score ?? '—'}`).join(' / ') || '—' }
 async function loadRuns(): Promise<void> {
   createForm.value.baseline_eval_run_id = ''
   if (!createForm.value.eval_set_id) { evalRuns.value = []; return }
@@ -237,36 +156,16 @@ async function applyRound(): Promise<void> {
   } catch (err) { if (err !== 'cancel') ElMessage.error(errorMessage(err)) }
 }
 onMounted(async () => {
-  await loadTasks()
   if (!projectId.value) return
-  try { [agents.value, evalSets.value] = await Promise.all([listAgentCatalog(projectId.value), listEvaluationSets(projectId.value)]) } catch (err) { ElMessage.error(errorMessage(err)) }
+  try {
+    [agents.value, evalSets.value] = await Promise.all([listAgentCatalog(projectId.value), listEvaluationSets(projectId.value)])
+    await loadTasks()
+    if (route.query.create === '1') createOpen.value = true
+    else if (tasks.value.length) await selectTask(tasks.value[0])
+  } catch (err) { ElMessage.error(errorMessage(err)) }
 })
 </script>
 
 <style scoped>
-.iteration-tabs { margin-top: 16px; }
-.overview-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(300px, 1fr); gap: 16px; }
-.card-header,.toolbar { display:flex; align-items:center; justify-content:space-between; gap:12px; }
-.muted { color: var(--el-text-color-secondary); }
-.candidate-card,.result-card { margin-top:16px; }
-pre,.sandbox-output { white-space:pre-wrap; word-break:break-word; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; }
-.sandbox-output { padding:12px; border-radius:6px; background:var(--el-fill-color-light); max-height:320px; overflow:auto; }
-.dimension-result { padding:8px 0; border-bottom:1px solid var(--el-border-color-lighter); }
-.error-text { color:var(--el-color-danger); }
-.round-form { margin-top:16px; }
-.settings-form { max-width:850px; }
-.iteration-stepper { display:flex; gap:10px; overflow-x:auto; margin-bottom:16px; }
-.iteration-step { min-width:140px; display:grid; gap:6px; padding:12px; border:1px solid #e1e5ef; border-radius:10px; background:#fff; color:#343a50; text-align:left; }
-.iteration-step.active { border-color:#5566e5; box-shadow:0 0 0 2px #5566e51a; }
-.iteration-step strong { font-size:22px; }
-.dimension-compare { display:grid; gap:14px; margin:16px 0; }
-.dimension-compare__row>div:first-child { display:flex; justify-content:space-between; gap:12px; margin-bottom:6px; }
-.dimension-compare__row span { color:#7a8199; font-size:12px; }
-.compare-track { position:relative; height:12px; border-radius:8px; background:#edf0f6; }
-.compare-track i { position:absolute; left:0; height:5px; border-radius:6px; }
-.compare-track .baseline { top:0; background:#a9b0c4; }
-.compare-track .candidate { bottom:0; background:#5566e5; }
-.diagnosis-card { margin-bottom:12px; }
-.run-session-links { display:flex; flex-wrap:wrap; gap:8px; }
-@media (max-width:1000px) { .overview-grid { grid-template-columns:1fr; } }
+.iteration-view{display:grid;gap:14px}.task-picker{display:flex;justify-content:flex-end;gap:8px}.task-picker .tx{max-width:360px}.iteration-header{margin-top:0}.iteration-stepper{margin-bottom:0}.iteration-main{grid-template-columns:1fr 1fr}.bar-legend{display:flex;gap:14px;font-size:11.5px;color:var(--mut);margin-bottom:8px}.bar-legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px}.baseline-dot{background:#C9CDD4}.candidate-dot{background:#2F6FED}.candidate-bar{margin-top:-6px}.candidate-number{color:var(--p)!important}.score-trend{margin-top:12px}.score-trend svg{width:100%;height:90px}.trend-labels{display:flex;justify-content:space-between;font-size:11px;color:var(--mut2)}.diagnosis-list{padding-left:18px;margin:6px 0 12px;font-size:12.5px;line-height:1.8}.diagnosis-empty{margin:6px 0 12px}.candidate-diff{margin:6px 0 12px}.round-actions{display:flex;gap:8px;flex-wrap:wrap}.iteration-results .low-score{color:var(--danger)}.run-session-links{display:flex;gap:8px;flex-wrap:wrap}.round-form{margin-top:16px}.empty{text-align:center;color:var(--mut);padding:20px}@media(max-width:1000px){.iteration-main{grid-template-columns:1fr}}
 </style>
