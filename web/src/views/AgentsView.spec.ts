@@ -1,125 +1,90 @@
-import { defineComponent, h } from 'vue'
-import { flushPromises, shallowMount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import AgentsView from './AgentsView.vue'
-import { cloneAgent, rollbackAgentVersion, trialAgent } from '@/api/agents'
+import { createAgent, setAgentEnabled } from '@/api/agents'
 
 const push = vi.fn()
 vi.mock('vue-router', () => ({ useRoute: () => ({ params: { projectId: 'project-1' } }), useRouter: () => ({ push }) }))
-vi.mock('@/stores/projects', () => ({
-  useProjectsStore: () => ({ current: { id: 'project-1', case_designer_enabled: true }, canWriteCases: true }),
-}))
+vi.mock('@/stores/projects', () => ({ useProjectsStore: () => ({ current: { id: 'project-1' }, canWriteCases: true }) }))
 vi.mock('@/api/agents', () => ({
-  listAgentCatalog: vi.fn().mockResolvedValue([{ id: 'agent-stable-1', name: 'Code Reviewer', kind: 'code_reviewer', description: 'Review', enabled: true, current_version: 2, created_at: '', updated_at: '', score: 92.5, runs_total: 128, runs_7d: 12, tool_count: 4, skill_count: 2, model_name: 'GLM-5.4', trend: [{ date: '2026-12-29', runs: 5 }, { date: '2026-12-30', runs: 7 }] }]),
-  getAgentCatalog: vi.fn().mockResolvedValue({
-    agent: { id: 'agent-stable-1', name: 'Code Reviewer', kind: 'code_reviewer', enabled: true, current_version: 2 },
-    version: { id: 'version-2', agent_id: 'agent-stable-1', version: 2, system_prompt: 'prompt v2', model_id: 'model-1', context_tokens: 32000, max_steps: 10, max_input_tokens: 10000, max_output_tokens: 2000, tool_policies: { get_case: 'allow' }, skill_ids: ['skill-1'], rag: { top_k: 4, document_ids: ['doc-1'] }, mcp: [{ name: 'tools', endpoint: 'https://mcp.example.test' }] },
-  }),
-  listAgentCatalogVersions: vi.fn().mockResolvedValue([
-    { id: 'version-2', version: 2, system_prompt: 'prompt v2' },
-    { id: 'version-1', version: 1, system_prompt: 'prompt v1' },
+  listAgentCatalog: vi.fn().mockResolvedValue([
+    { id: 'agent-stable-1', name: 'Code Reviewer', kind: 'code_reviewer', description: 'Review pull requests', enabled: true, current_version: 2, created_at: '', updated_at: '', score: 92.5, runs_total: 128, runs_7d: 12, tool_count: 4, skill_count: 2, model_name: 'GLM-5.4', trend: [] },
+    { id: 'agent-stable-2', name: 'Case Designer', kind: 'test_designer', description: 'Design cases', enabled: false, current_version: 3, created_at: '', updated_at: '', score: null, runs_total: 20, runs_7d: 3, tool_count: 2, skill_count: 1, model_name: 'GPT-4.1', trend: [] },
   ]),
-  createAgent: vi.fn(), publishAgentVersion: vi.fn(), rollbackAgentVersion: vi.fn().mockResolvedValue({ version: 3 }),
-  diffAgentVersions: vi.fn().mockResolvedValue({ from_version: 1, to_version: 2, changed_fields: ['max_steps', 'tool_policies', 'skills'], unified_diff: '-  "max_steps": 12\n+  "max_steps": 13' }),
-  setAgentEnabled: vi.fn(), cloneAgent: vi.fn().mockResolvedValue({ id: 'agent-clone' }),
-  trialAgent: vi.fn().mockResolvedValue({
-    agent: {}, version: {}, dry_run: true, budget: 'insufficient', warnings: ['dry-run warning'],
-    estimated_input_tokens: 999, estimated_output_tokens: 500,
-    usage: { estimated_input_tokens: 999, estimated_output_tokens: 500 },
-  }), testAgentMCP: vi.fn(),
+  createAgent: vi.fn(), setAgentEnabled: vi.fn().mockResolvedValue({}),
 }))
-vi.mock('@/api/caseDesigner', () => ({ listAgentSessions: vi.fn().mockResolvedValue({ items: [{ id: 'session-1', name: '最近会话', agent_id: 'agent-stable-1', status: 'completed', message_count: 3 }], total: 1 }) }))
-vi.mock('@/api/evaluations', () => ({ listEvaluationSets: vi.fn().mockResolvedValue([{ id: 'eval-1', name: '核心评测集' }]), listEvaluationRuns: vi.fn().mockResolvedValue([{ id: 'run-1', status: 'succeeded', score: 92.5, eval_set_id: 'eval-1', agent_id: 'agent-stable-1' }]) }))
-
-const slot = defineComponent({ setup: (_, { slots }) => () => h('div', slots.default?.()) })
-const button = defineComponent({
-  props: { dataTest: { type: String, default: '' } },
-  emits: ['click'],
-  setup: (props, { slots, emit }) => () => h('button', { 'data-test': props.dataTest, onClick: (event: Event) => emit('click', event) }, slots.default?.()),
-})
-const table = defineComponent({
-  props: { data: { type: Array, default: () => [] } },
-  setup: (props, { slots }) => () => h('div', [slots.default?.(), ...props.data.map((row) => h('div', JSON.stringify(row)))]),
-})
 
 function mountView() {
-  return shallowMount(AgentsView, {
+  return mount(AgentsView, {
     global: {
-      stubs: {
-        'el-card': slot, 'el-button': button, 'el-tag': slot, 'el-tabs': slot,
-        'el-tab-pane': defineComponent({ props: { label: { type: String, default: '' } }, setup: (props, { slots }) => () => h('div', [props.label, slots.default?.()]) }),
-        'el-dialog': defineComponent({ setup: (_, { slots }) => () => h('div', [slots.default?.(), slots.footer?.()]) }),
-        'el-form': slot, 'el-form-item': slot, 'el-table': table,
-        'el-table-column': defineComponent({ props: { label: { type: String, default: '' } }, setup: (props, { slots }) => () => h('div', [props.label, slots.default?.({ row: { version: 2 } })]) }),
-        'el-input': true, 'el-input-number': true, 'el-select': true, 'el-option': true, 'el-switch': true,
-        'el-empty': true, 'el-alert': true, 'el-descriptions': slot,
-        'el-descriptions-item': defineComponent({ props: { label: { type: String, default: '' } }, setup: (props, { slots }) => () => h('div', [props.label, slots.default?.()]) }),
-      },
       directives: { loading: () => undefined },
+      stubs: {
+        'el-dialog': { template: '<div><slot /><slot name="footer" /></div>' },
+        'el-form': { template: '<form><slot /></form>' },
+        'el-form-item': { template: '<label><slot /></label>' },
+        'el-input': true, 'el-input-number': true, 'el-select': true, 'el-option': true, 'el-button': { template: '<button><slot /></button>' },
+      },
     },
   })
 }
 
-describe('AgentsView', () => {
+describe('AgentsView prototype catalog', () => {
   beforeEach(() => vi.clearAllMocks())
 
-  it('renders stable IDs, immutable versions and structured config', async () => {
+  it('ports the prototype card DOM and all five real metrics', async () => {
     const wrapper = mountView()
     await flushPromises()
-    expect(wrapper.text()).toContain('Code Reviewer')
-    expect(wrapper.text()).toContain('agent-stable-1')
-    expect(wrapper.text()).toContain('prompt v2')
-    expect(wrapper.text()).toContain('prompt v1')
-    expect(wrapper.text()).toContain('tool_policies')
-    expect(wrapper.text()).toContain('RAG')
-    expect(wrapper.text()).toContain('MCP')
-    expect(wrapper.text()).toContain('max_steps、tool_policies、skills')
-    expect(wrapper.text()).toContain('"max_steps": 13')
-    expect(wrapper.text()).toContain('试运行（不写库）')
+    expect(wrapper.find('.page-h h1').text()).toContain('测试 Agents')
+    expect(wrapper.find('.grid.g3').exists()).toBe(true)
+    const card = wrapper.find('.acard')
+    expect(card.find('.hd .av').text()).toBe('CO')
+    expect(card.find('.hd .nm b').text()).toBe('Code Reviewer')
+    expect(card.find('.hd .nm span').text()).toBe('代码审查 · GLM-5.4')
+    expect(card.findAll('.hd .chip').map((chip) => chip.text())).toEqual(['v2', '代码审查'])
+    expect(card.find('.desc').text()).toBe('Review pull requests')
+    const stats = card.findAll('.stats > div')
+    expect(stats).toHaveLength(5)
+    expect(stats.map((item) => item.text())).toEqual(['评测分92.5', '累计运行128', '近 7 天12', '工具4', 'Skills2'])
+    expect(card.find('.acts .chip.g').text()).toBe('启用')
+    expect(card.find('[data-test="start-agent-session"]').text()).toBe('发起会话')
+    expect(card.find('[data-test="start-agent-session"]').classes()).toEqual(expect.arrayContaining(['btn', 'sm', 'p']))
+    expect(card.find('[data-test="open-agent"]').text()).toBe('详情 · 配置 · 版本')
+    expect(card.find('[data-test="open-agent"]').classes()).toEqual(expect.arrayContaining(['btn', 'sm']))
+    expect(card.find('.ic-btn').exists()).toBe(false)
+    expect(wrapper.find('[data-test="agent-migration-note"]').text()).toContain('把 V1 的 AI 能力升级为 Agent：')
+    expect(wrapper.find('[data-test="agent-migration-note"]').text()).toContain('历史记录迁移为只读会话')
+    expect(wrapper.find('.agent-card-grid').exists()).toBe(false)
+    expect(wrapper.findAll('.acard')).toHaveLength(2)
   })
 
-  it('renders the real dry-run usage, budget and warnings contract', async () => {
+  it('filters by kind and opens the full-page detail route', async () => {
     const wrapper = mountView()
     await flushPromises()
-    await wrapper.find('[data-test="run-trial"]').trigger('click')
-    await flushPromises()
-    expect(trialAgent).toHaveBeenCalled()
-    const description = wrapper.find('el-alert-stub').attributes('description')
-    expect(description).toContain('预计输入 999 / 输出上限 500 tokens')
-    expect(description).toContain('预算 insufficient')
-    expect(description).toContain('dry-run warning')
+    const filters = wrapper.findAll('[data-test="agent-kind-filter"]')
+    expect(filters.slice(0, 3).map((item) => item.text())).toEqual(['全部 2', '代码审查 1', '测试设计 1'])
+    await filters[2].trigger('click')
+    expect(wrapper.findAll('.acard')).toHaveLength(1)
+    expect(wrapper.find('.acard .hd .av').text()).toBe('CA')
+    await wrapper.find('[data-test="open-agent"]').trigger('click')
+    expect(push).toHaveBeenCalledWith({ name: 'project-agent-detail', params: { projectId: 'project-1', agentId: 'agent-stable-2' } })
   })
 
-  it('clones by stable ID and rollbacks by inserting a new version', async () => {
-    const wrapper = mountView()
-    await flushPromises()
-    await wrapper.find('[data-test="clone-agent"]').trigger('click')
-    expect(cloneAgent).toHaveBeenCalledWith('agent-stable-1', { name: 'Code Reviewer 副本' })
-    await wrapper.find('[data-test="rollback-agent"]').trigger('click')
-    expect(rollbackAgentVersion).toHaveBeenCalledWith('agent-stable-1', { version: 1 })
-  })
-
-  it('renders the prototype card grid, four detail tabs and real catalog metrics', async () => {
-    const wrapper = mountView()
-    await flushPromises()
-    expect(wrapper.find('.agent-card-grid').exists()).toBe(true)
-    expect(wrapper.find('.agent-card').text()).toContain('v2')
-    expect(wrapper.find('.agent-card').text()).toContain('92.5')
-    expect(wrapper.find('.agent-card').text()).toContain('128')
-    expect(wrapper.find('.agent-card').text()).toContain('12')
-    expect(wrapper.find('.agent-card').text()).toContain('4 工具')
-    expect(wrapper.find('.agent-card').text()).toContain('2 Skills')
-    for (const label of ['概览', '配置', '版本', '评测']) expect(wrapper.text()).toContain(label)
-    expect(wrapper.text()).toContain('最近会话')
-    expect(wrapper.text()).toContain('核心评测集')
-    expect(wrapper.find('.agent-trend').exists()).toBe(true)
-  })
-
-  it('reuses the universal session creation route from cards and detail', async () => {
+  it('starts sessions and toggles agents by stable ID', async () => {
     const wrapper = mountView()
     await flushPromises()
     await wrapper.find('[data-test="start-agent-session"]').trigger('click')
     expect(push).toHaveBeenCalledWith({ name: 'agent-session-new', params: { projectId: 'project-1' }, query: { agent_id: 'agent-stable-1', create: '1' } })
+    await wrapper.find('[data-test="toggle-agent"]').trigger('click')
+    expect(setAgentEnabled).toHaveBeenCalledWith('agent-stable-1', { enabled: false })
+  })
+
+  it('imports the prototype template as a real local agent', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    const importButton = wrapper.findAll('button').find((button) => button.text() === '导入模板')!
+    await importButton.trigger('click')
+    await wrapper.find('[data-test="create-agent"]').trigger('click')
+    expect(createAgent).toHaveBeenCalledWith('project-1', expect.objectContaining({ name: 'Case Designer', kind: 'test_designer', system_prompt: expect.stringContaining('test cases') }))
   })
 })

@@ -2,7 +2,7 @@ import type { components } from './schema'
 import { request } from './http'
 import { unwrapItems, type ListEnvelope } from './list'
 
-export type AgentKind = 'requirement_analyst' | 'test_designer' | 'data_builder' | 'code_reviewer' | 'custom'
+export type AgentKind = 'requirement_analyst' | 'test_designer' | 'data_builder' | 'code_reviewer' | 'security' | 'general' | 'custom'
 export type ToolPolicy = 'allow' | 'deny' | 'ask'
 
 export interface AgentCatalogItem {

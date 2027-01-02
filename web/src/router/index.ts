@@ -22,6 +22,12 @@ const router = createRouter({
       meta: { requiresAuth: true },
     },
     {
+      path: '/projects/:projectId/agents/:agentId',
+      name: 'project-agent-detail',
+      component: () => import('@/views/AgentDetailView.vue'),
+      meta: { requiresAuth: true },
+    },
+    {
       path: '/projects/:projectId/evaluations',
       name: 'project-evaluations',
       component: () => import('@/views/EvaluationsView.vue'),
