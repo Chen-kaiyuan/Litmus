@@ -1,16 +1,15 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import ProtoIcon from '@/components/ProtoIcon.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Search } from '@element-plus/icons-vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 
 import { deleteCase, errorMessage } from '@/api/litmus'
-import type { CaseInfo, CasePriority } from '@/api/types'
+import type { CaseInfo } from '@/api/types'
 import CaseEditorDrawer from '@/components/CaseEditorDrawer.vue'
 import GenerationListDrawer from '@/components/GenerationListDrawer.vue'
 import GenerationWizardDialog from '@/components/GenerationWizardDialog.vue'
-import ModuleTreePanel from '@/components/ModuleTreePanel.vue'
 import { PAGE_SIZE, PRIORITIES, useCasesStore } from '@/stores/cases'
 import { useProjectsStore } from '@/stores/projects'
 import { formatDateTime } from '@/utils/format'
@@ -22,6 +21,7 @@ const router = useRouter()
 const projectsStore = useProjectsStore()
 const casesStore = useCasesStore()
 const selectedGroup = ref('')
+const sourceFilter = ref('')
 const caseGroups = [
   { label: '自动化接口', children: ['REST', 'GraphQL', 'RPC'] },
   { label: 'Web UI', children: ['Chrome', 'Safari', '移动端 Web'] },
@@ -29,9 +29,12 @@ const caseGroups = [
   { label: '性能', children: ['负载', '压力', '稳定性'] },
 ]
 const visibleCases = computed(() => {
-  if (!selectedGroup.value) return casesStore.cases
   const keyword = selectedGroup.value.toLowerCase()
-  return casesStore.cases.filter((item) => `${item.title} ${item.tags.join(' ')} ${item.requirement}`.toLowerCase().includes(keyword))
+  return casesStore.cases.filter((item) => {
+    const inGroup = !keyword || `${item.title} ${item.tags.join(' ')} ${item.requirement}`.toLowerCase().includes(keyword)
+    const isAgent = item.source === 'agent' || item.source === 'case_designer' || Boolean(item.source_agent_id)
+    return inGroup && (!sourceFilter.value || (sourceFilter.value === 'agent' ? isAgent : !isAgent))
+  })
 })
 
 const projectId = computed(() => String(route.params.projectId ?? ''))
@@ -64,13 +67,6 @@ async function boot(): Promise<void> {
   } catch (err) {
     ElMessage.error(errorMessage(err))
   }
-}
-
-function priorityTagType(priority: CasePriority): 'danger' | 'warning' | 'primary' | 'info' {
-  if (priority === 'P0') return 'danger'
-  if (priority === 'P1') return 'warning'
-  if (priority === 'P2') return 'primary'
-  return 'info'
 }
 
 function onKeywordSearch(): void {
@@ -134,196 +130,24 @@ function goKnowledge(): void {
 
 <template>
   <div v-loading="projectsStore.currentLoading" class="cases-page">
-    <div class="project-head">
-      <div>
-        <h1>
-          <el-tag size="small" disable-transitions>{{ projectsStore.current?.code }}</el-tag>
-          {{ projectsStore.current?.name }}
-        </h1>
-        <p v-if="projectsStore.current?.description" class="subtitle">{{ projectsStore.current.description }}</p>
+    <div class="page-h"><h1>用例库</h1><span class="sub">{{ projectsStore.current?.name }} · 审批采纳后的正式用例；草稿不进入用例库</span></div>
+    <div v-if="visibleCases.some(row => row.source === 'agent' || row.source === 'case_designer' || row.source_agent_id)" class="card source-banner"><ProtoIcon name="bot" :size="18" /><b>来源 Agent · 已采纳</b><span class="mut">正式用例保留生成会话，可回放原始证据。</span></div>
+    <div class="cases-layout">
+      <div class="card case-module-tree"><div class="ch">测试模块<span class="sp"></span><span class="mut sm">{{ casesStore.cases.length }}</span></div><div class="cb">
+        <div class="mi" :class="{on:!selectedGroup}" @click="selectedGroup=''"><ProtoIcon name="grid" :size="14" />全部用例<span class="cnt">{{ casesStore.cases.length }}</span></div>
+        <div v-for="group in caseGroups" :key="group.label"><div class="mi" :class="{on:selectedGroup===group.label}" @click="selectedGroup=group.label"><ProtoIcon name="folder" :size="14" />{{ group.label }}<span class="cnt">{{ visibleCases.length && selectedGroup===group.label ? visibleCases.length : '' }}</span></div><div v-for="child in group.children" :key="child" class="mi sub-mi" :class="{on:selectedGroup===child}" @click="selectedGroup=child"><span class="mut">{{ child }}</span></div></div>
+        <button class="btn sm mt10" @click="goKnowledge">知识库</button>
+      </div></div>
+      <div class="card"><div class="ch case-toolbar"><input v-model="casesStore.keyword" class="inp" placeholder="搜索编号 / 标题" @keyup.enter="onKeywordSearch" /><el-select v-model="casesStore.priority" clearable placeholder="优先级" style="width:100px" @change="onPriorityChange"><el-option v-for="p in PRIORITIES" :key="p" :label="p" :value="p" /></el-select><span class="chip" :class="{on:sourceFilter==='agent'}" @click="sourceFilter=sourceFilter==='agent'?'':'agent'">来源 Agent</span><span class="chip" :class="{on:sourceFilter==='human'}" @click="sourceFilter=sourceFilter==='human'?'':'human'">人工</span><span class="sp"></span><button class="btn sm" :disabled="!projectsStore.canWriteGenerations" @click="wizardVisible=true">AI 生成</button><button class="btn sm" @click="historyVisible=true">历史</button><button class="btn sm p" :disabled="!projectsStore.canWriteCases || noModule" @click="openCreate">新建用例</button></div>
+        <table class="tb"><thead><tr><th>编号</th><th>标题</th><th>模块</th><th>优先级</th><th>来源</th><th>版本</th><th>更新</th><th></th></tr></thead><tbody><tr v-for="row in visibleCases" :key="row.id" class="row" @click="openCase(row)"><td class="mono sm">{{ row.case_no }}</td><td><b>{{ row.title }}</b></td><td class="sm">{{ casesStore.modules.find(module => module.id === row.module_id)?.name || '—' }}</td><td><span class="chip" :class="row.priority==='P0'?'r':row.priority==='P1'?'o':row.priority==='P2'?'y':''">{{ row.priority }}</span></td><td><span v-if="row.source === 'agent' || row.source === 'case_designer' || row.source_agent_id" class="case-source"><span class="chip p">Agent</span><a v-if="row.agent_session_id" :href="`/projects/${projectId}/agent-sessions/${row.agent_session_id}`" @click.stop>来源会话</a></span><span v-else class="chip">人工</span></td><td class="mono sm">v{{ row.version }}</td><td class="mono sm">{{ formatDateTime(row.updated_at) }}</td><td><button class="btn sm" :disabled="!projectsStore.canWriteCases" @click.stop="onDeleteCase(row)">删除</button></td></tr><tr v-if="!visibleCases.length"><td colspan="8" class="empty">暂无正式用例</td></tr></tbody></table>
+        <el-pagination v-model:current-page="casesStore.page" class="cases-pagination" layout="total, prev, pager, next" :page-size="PAGE_SIZE" :total="casesStore.casesTotal" @current-change="onPageChange" />
       </div>
     </div>
-
-    <div class="cases-layout">
-      <aside class="cases-aside">
-        <el-card class="case-module-tree"><template #header><strong>测试模块</strong></template><el-tree :data="caseGroups" node-key="label" :props="{ label: 'label', children: 'children' }" default-expand-all highlight-current @node-click="(node: { label: string }) => { selectedGroup = selectedGroup === node.label ? '' : node.label }" /></el-card>
-        <ModuleTreePanel />
-      </aside>
-      <section class="cases-main">
-        <div class="list-toolbar">
-          <el-input
-            v-model="casesStore.keyword"
-            :prefix-icon="Search"
-            :placeholder="t('cases.list.searchPlaceholder')"
-            clearable
-            class="keyword-input"
-            @keyup.enter="onKeywordSearch"
-            @clear="onKeywordSearch"
-          />
-          <el-select
-            v-model="casesStore.priority"
-            :placeholder="t('cases.list.priorityPlaceholder')"
-            clearable
-            class="priority-select"
-            @change="onPriorityChange"
-          >
-            <el-option v-for="p in PRIORITIES" :key="p" :label="p" :value="p" />
-          </el-select>
-          <span class="toolbar-spacer" />
-          <el-button plain @click="goKnowledge">{{ t('knowledge.entry') }}</el-button>
-          <el-button plain @click="historyVisible = true">{{ t('generations.entry.history') }}</el-button>
-          <el-button
-            type="primary"
-            plain
-            :disabled="!projectsStore.canWriteGenerations"
-            @click="wizardVisible = true"
-          >
-            {{ t('generations.entry.create') }}
-          </el-button>
-          <el-tooltip :disabled="!noModule" :content="t('cases.editor.noModule')" placement="top">
-            <span class="create-case-wrap">
-              <el-button type="primary" :disabled="!projectsStore.canWriteCases || noModule" @click="openCreate">
-                {{ t('cases.list.create') }}
-              </el-button>
-            </span>
-          </el-tooltip>
-        </div>
-
-        <el-table
-          :data="visibleCases"
-          v-loading="casesStore.casesLoading"
-          :empty-text="t('cases.list.empty')"
-          class="cases-table"
-          @row-click="openCase"
-        >
-          <el-table-column prop="case_no" :label="t('cases.fields.case_no')" width="140" />
-          <el-table-column prop="title" :label="t('cases.fields.title')" show-overflow-tooltip />
-          <el-table-column :label="t('cases.fields.priority')" width="90">
-            <template #default="{ row }">
-              <el-tag size="small" :type="priorityTagType(row.priority)" disable-transitions>{{ row.priority }}</el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="来源 Agent · 人工" min-width="180">
-            <template #default="{ row }"><div v-if="row.source === 'agent' || row.source === 'case_designer' || row.source_agent_id" class="case-source"><span>Agent</span><a v-if="row.agent_session_id" :href="`/projects/${projectId}/agent-sessions/${row.agent_session_id}`" @click.stop>来源会话</a><span v-else>已采纳</span></div><span v-else>人工</span></template>
-          </el-table-column>
-          <el-table-column :label="t('cases.editor.updatedAt')" width="170">
-            <template #default="{ row }">{{ formatDateTime(row.updated_at) }}</template>
-          </el-table-column>
-          <el-table-column :label="t('cases.list.actions')" width="90">
-            <template #default="{ row }">
-              <el-button
-                size="small"
-                text
-                type="danger"
-                :disabled="!projectsStore.canWriteCases"
-                @click.stop="onDeleteCase(row as CaseInfo)"
-              >
-                {{ t('common.delete') }}
-              </el-button>
-            </template>
-          </el-table-column>
-        </el-table>
-
-        <el-pagination
-          v-model:current-page="casesStore.page"
-          class="cases-pagination"
-          layout="total, prev, pager, next"
-          :page-size="PAGE_SIZE"
-          :total="casesStore.casesTotal"
-          @current-change="onPageChange"
-        />
-      </section>
-    </div>
-
-    <CaseEditorDrawer
-      v-model="editorVisible"
-      :case-id="editorCaseId"
-      :project-id="projectId"
-      :default-module-id="editorDefaultModuleId"
-      @saved="onSaved"
-    />
-
+    <CaseEditorDrawer v-model="editorVisible" :case-id="editorCaseId" :project-id="projectId" :default-module-id="editorDefaultModuleId" @saved="onSaved" />
     <GenerationWizardDialog v-model="wizardVisible" :project-id="projectId" />
-
     <GenerationListDrawer v-model="historyVisible" :project-id="projectId" />
   </div>
 </template>
-
 <style scoped>
-.cases-page {
-  min-height: 320px;
-}
-
-.project-head {
-  margin-bottom: 16px;
-}
-
-.project-head h1 {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  margin: 0;
-  font-size: 20px;
-}
-
-.subtitle {
-  margin: 4px 0 0;
-  font-size: 13px;
-  color: #86909c;
-}
-
-.cases-layout {
-  display: flex;
-  gap: 16px;
-  align-items: stretch;
-}
-
-.cases-aside {
-  flex-shrink: 0;
-  width: 260px;
-}
-
-.case-module-tree { margin-bottom: 12px; }
-.case-module-tree :deep(.el-card__body) { padding: 8px; }
-.case-source { display: flex; align-items: center; gap: 8px; }
-.case-source a { color: var(--primary, #5566e5); text-decoration: none; }
-.cases-main {
-  flex: 1;
-  min-width: 0;
-  padding: 12px;
-  background: #fff;
-  border: 1px solid #e5e6eb;
-  border-radius: 6px;
-}
-
-.list-toolbar {
-  display: flex;
-  gap: 12px;
-  margin-bottom: 12px;
-}
-
-.keyword-input {
-  width: 240px;
-}
-
-.priority-select {
-  width: 120px;
-}
-
-.toolbar-spacer {
-  flex: 1;
-}
-
-.create-case-wrap {
-  display: inline-flex;
-}
-
-.cases-table {
-  cursor: pointer;
-}
-
-.cases-pagination {
-  justify-content: flex-end;
-  margin-top: 12px;
-}
+.cases-layout{display:grid;grid-template-columns:220px minmax(0,1fr);gap:14px}.source-banner{display:flex;align-items:center;gap:8px;padding:10px 14px;margin-bottom:14px;color:var(--p)}.case-toolbar{gap:8px;flex-wrap:wrap}.case-toolbar .inp{width:190px}.chip.on{border-color:var(--p);color:var(--p)}.sub-mi{padding-left:30px}.case-source{display:flex;align-items:center;gap:5px}.case-source a{color:var(--p)}.cases-pagination{margin:14px}.empty{text-align:center;color:var(--mut);padding:24px}.mt10{margin-top:10px}@media(max-width:900px){.cases-layout{grid-template-columns:1fr}}
 </style>

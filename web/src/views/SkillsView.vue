@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
+import ProtoIcon from '@/components/ProtoIcon.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useRoute, useRouter } from 'vue-router'
 
@@ -375,120 +376,11 @@ async function installMarket(entry: SkillMarketEntry, version?: number): Promise
 
 <template>
   <div class="skills-page">
-    <div class="page-head">
-      <div>
-        <h1><el-tag size="small">{{ projectsStore.current?.code }}</el-tag> Skills 技能包</h1>
-        <p>从知识库提炼的领域检查清单 · 版本化 · 挂载到 Agent（单版本 ≤ 20 MB / 200 文件）</p>
-      </div>
-      <div class="page-actions"><el-button v-if="canWrite" type="primary" @click="router.push(`/projects/${projectId}/knowledge`)">从知识库提炼</el-button><el-button v-if="canWrite" @click="openEditor()">新建技能包</el-button></div>
-    </div>
-
-    <div class="toolbar">
-      <el-input
-        v-model="keyword"
-        clearable
-        placeholder="搜索名称、简述或来源"
-        class="search-input"
-        @keyup.enter="search"
-        @clear="search"
-      />
-      <el-button @click="search">搜索</el-button>
-    </div>
-
-    <el-tabs v-model="activeTab" class="skills-tabs">
-      <el-tab-pane label="我的技能包" name="mine">
-        <div v-loading="loading" class="card-grid skill-card-grid">
-          <el-empty v-if="!loading && skills.length === 0" description="暂无技能包" />
-          <el-card v-for="skill in skills" :key="skill.id" shadow="hover" class="skill-card">
-            <div class="card-title">
-              <h3>{{ skill.name }}</h3>
-              <el-tag size="small">{{ originText(skill.origin) }}</el-tag>
-            </div>
-            <code class="stable-id">{{ skill.id }}</code>
-            <p class="description">{{ skill.description || '暂无简述' }}</p>
-            <p class="meta">当前 v{{ skill.current_version }} · 挂载 {{ mountCount(skill.id) }} · 更新于 {{ formatDateTime(skill.updated_at) }}</p>
-            <p v-if="skill.from" class="from">来源：{{ skill.from }}</p>
-            <div class="card-actions">
-              <el-button size="small" @click="openDetail(skill)">详情</el-button>
-              <el-button v-if="canWrite" size="small" type="primary" plain @click="openEditor(skill)">编辑新版本</el-button>
-              <el-button size="small" @click="onDownload(skill)">下载</el-button>
-              <el-button v-if="canWrite" size="small" type="primary" @click="openMount(skill)">挂载</el-button>
-            </div>
-          </el-card>
-        </div>
-      </el-tab-pane>
-
-      <el-tab-pane label="Skills 市场" name="market">
-        <div class="card-grid">
-          <el-empty v-if="marketEntries.length === 0" description="暂无市场条目" />
-          <el-card v-for="entry in marketEntries" :key="entry.id" shadow="hover" class="skill-card">
-            <div class="card-title">
-              <h3>{{ entry.name }}</h3>
-              <el-tag size="small" type="success">v{{ entry.latest_version }}</el-tag>
-            </div>
-            <p class="publisher">发布者：{{ entry.publisher }}</p>
-            <p class="description">{{ entry.description }}</p>
-            <div class="permissions">
-              <el-tag v-for="permission in entry.permissions" :key="permission" size="small" type="warning">
-                {{ permission }}
-              </el-tag>
-            </div>
-            <p v-if="installedVersion(entry)" class="meta">本地市场版本：v{{ installedVersion(entry) }}</p>
-            <div class="card-actions">
-              <el-button size="small" @click="openMarket(entry)">说明与版本</el-button>
-              <el-button
-                v-if="canWrite"
-                size="small"
-                type="primary"
-                :loading="installingId === entry.id"
-                @click="installMarket(entry)"
-              >
-                {{ installedVersion(entry) ? '安装 / 升级' : '安装' }}
-              </el-button>
-            </div>
-          </el-card>
-        </div>
-      </el-tab-pane>
-
-      <el-tab-pane label="挂载映射" name="mounts">
-        <el-alert
-          title="挂载或卸下立即影响新会话；在跑会话继续使用启动时的不可变版本快照。"
-          type="info"
-          :closable="false"
-          class="mount-alert"
-        />
-        <div v-if="canWrite" class="mount-form">
-          <el-select v-model="mountForm.agentId" placeholder="选择 Agent" filterable>
-            <el-option v-for="agent in agents" :key="agent.id" :label="agent.name" :value="agent.id" />
-          </el-select>
-          <el-select v-model="mountForm.skillId" placeholder="选择技能包" filterable>
-            <el-option
-              v-for="skill in skills"
-              :key="skill.id"
-              :label="`${skill.name} · v${skill.current_version}`"
-              :value="skill.id"
-            />
-          </el-select>
-          <el-button type="primary" :loading="mounting" @click="onMount">挂载</el-button>
-        </div>
-        <el-table :data="mounts" empty-text="暂无挂载映射">
-          <el-table-column prop="agent_name" label="Agent" min-width="180" />
-          <el-table-column prop="skill_name" label="技能包" min-width="180" />
-          <el-table-column label="技能包稳定 ID" min-width="210">
-            <template #default="{ row }"><code>{{ row.skill_id }}</code></template>
-          </el-table-column>
-          <el-table-column prop="skill_version" label="挂载时版本" width="110" />
-          <el-table-column label="挂载时间" width="170">
-            <template #default="{ row }">{{ formatDateTime(row.created_at) }}</template>
-          </el-table-column>
-          <el-table-column v-if="canWrite" label="操作" width="90">
-            <template #default="{ row }">
-              <el-button text type="danger" @click="onUnmount(rowMount(row))">卸下</el-button>
-            </template>
-          </el-table-column>
-        </el-table>
-      </el-tab-pane>
-    </el-tabs>
+    <div class="page-h"><h1>Skills 技能包</h1><span class="sub">从知识库提炼的领域检查清单 · 版本化 · 挂载到 Agent（单版本 ≤ 20 MB / 200 文件）</span><span class="sp"></span><button v-if="canWrite" class="btn p" @click="router.push(`/projects/${projectId}/knowledge`)"><ProtoIcon name="spark" :size="15" />从知识库提炼</button><button v-if="canWrite" class="btn" @click="openEditor()">新建技能包</button></div>
+    <div class="skill-tools"><input v-model="keyword" class="inp" placeholder="搜索名称、简述或来源" @keyup.enter="search" /><button class="btn sm" @click="search">搜索</button><span class="chip" :class="{on:activeTab==='mine'}" @click="activeTab='mine'">我的技能包</span><span class="chip" :class="{on:activeTab==='market'}" @click="activeTab='market'">Skills 市场</span><span class="chip" :class="{on:activeTab==='mounts'}" @click="activeTab='mounts'">挂载映射</span></div>
+    <div v-if="activeTab==='mine'" v-loading="loading" class="grid g3"><div v-for="skill in skills" :key="skill.id" class="card"><div class="cb"><div class="skill-title"><ProtoIcon name="book" :size="17" /><b>{{ skill.name }}</b><span class="chip">v{{ skill.current_version }}</span></div><code class="mut sm stable-id">{{ skill.id }}</code><div class="mut sm skill-desc">{{ skill.description || '暂无简述' }}</div><div class="skill-meta"><span class="chip">挂载 {{ mountCount(skill.id) }}</span><span class="chip" :class="skill.origin==='knowledge'?'p':skill.origin==='backtest'?'o':''">{{ originText(skill.origin) }}</span></div><div v-if="skill.from" class="mut sm">来源：{{ skill.from }}</div><div class="skill-actions"><button class="btn sm" @click="openDetail(skill)">查看 / 版本</button><button v-if="canWrite" class="btn sm" @click="openEditor(skill)">编辑新版本</button><button class="btn sm" @click="onDownload(skill)">下载</button><button v-if="canWrite" class="btn sm p" @click="openMount(skill)">挂载到 Agent</button></div></div></div><div v-if="!loading && !skills.length" class="empty">暂无技能包</div></div>
+    <div v-if="activeTab==='market'" class="grid g3"><div v-for="entry in marketEntries" :key="entry.id" class="card"><div class="cb"><div class="skill-title"><ProtoIcon name="book" :size="17" /><b>{{ entry.name }}</b><span class="chip g">v{{ entry.latest_version }}</span></div><div class="mut sm">发布者：{{ entry.publisher }}</div><p class="sm">{{ entry.description }}</p><div class="skill-meta"><span v-for="permission in entry.permissions" :key="permission" class="chip o">{{ permission }}</span></div><div class="skill-actions"><button class="btn sm" @click="openMarket(entry)">说明与版本</button><button v-if="canWrite" class="btn sm p" :disabled="installingId===entry.id" @click="installMarket(entry)">{{ installedVersion(entry) ? '安装 / 升级' : '安装' }}</button></div></div></div></div>
+    <div v-if="activeTab==='mounts'" class="card"><div class="ch">挂载映射<span class="sp"></span><span class="mut sm">新会话立即生效；在跑会话沿用启动快照</span></div><div class="cb mount-form"><el-select v-model="mountForm.agentId" placeholder="选择 Agent" filterable><el-option v-for="agent in agents" :key="agent.id" :label="agent.name" :value="agent.id" /></el-select><el-select v-model="mountForm.skillId" placeholder="选择技能包" filterable><el-option v-for="skill in skills" :key="skill.id" :label="`${skill.name} · v${skill.current_version}`" :value="skill.id" /></el-select><button class="btn p" :disabled="mounting" @click="onMount">挂载</button></div><table class="tb"><thead><tr><th>Agent</th><th>技能包</th><th>稳定 ID</th><th>挂载时版本</th><th>时间</th><th></th></tr></thead><tbody><tr v-for="mount in mounts" :key="mount.id"><td>{{ mount.agent_name }}</td><td>{{ mount.skill_name }}</td><td class="mono sm">{{ mount.skill_id }}</td><td>v{{ mount.skill_version }}</td><td class="mono sm">{{ formatDateTime(mount.created_at) }}</td><td><button v-if="canWrite" class="btn sm" @click="onUnmount(rowMount(mount))">卸下</button></td></tr></tbody></table></div>
 
     <el-dialog v-model="detailVisible" :title="detail?.name ?? '技能包详情'" width="860px" destroy-on-close>
       <div v-loading="detailLoading" class="detail-body">
@@ -680,4 +572,5 @@ async function installMarket(entry: SkillMarketEntry, version?: number): Promise
 .file-editor .el-button { grid-column: 2; grid-row: 1 / span 2; }
 .files-head { justify-content: space-between; }
 .files-head h4 { margin: 8px 0; }
+.skill-tools{display:flex;gap:8px;align-items:center;margin-bottom:14px}.skill-tools .inp{width:260px}.chip.on{border-color:var(--p);color:var(--p)}.skill-title{display:flex;align-items:center;gap:7px}.skill-title b{font-size:13px}.skill-desc{margin:10px 0;min-height:36px}.skill-meta,.skill-actions{display:flex;gap:5px;flex-wrap:wrap;margin:8px 0}.mount-form{display:flex;gap:8px}.empty{color:var(--mut);padding:24px}
 </style>

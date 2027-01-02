@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
+import ProtoIcon from '@/components/ProtoIcon.vue'
 import { ElMessage } from 'element-plus'
 import { useRoute } from 'vue-router'
 
@@ -81,19 +82,10 @@ onMounted(() => void loadEnvs())
 
 <template>
   <div class="env-page">
-    <el-card>
-      <div class="head"><div><h2>执行环境</h2><p>Environment 是蓝图，创建会话时固化为快照；密钥不进 Agent 定义</p></div><el-button v-if="canWrite" type="primary" @click="openCreate">新建执行环境</el-button></div>
-      <div class="env-grid" v-loading="loading"><el-card v-for="row in envs" :key="row.id" class="execution-env-card" :class="{ selected: selected?.id === row.id }" @click="selected = row; usage = null"><div class="head"><div><h3>{{ row.name }}</h3><code>{{ row.id }}</code></div><el-tag :type="row.archived ? 'info' : row.status === 'ready' ? 'success' : 'warning'">{{ row.archived ? '已归档' : row.status }}</el-tag></div><p>{{ types.find((item) => item.value === row.type)?.label ?? row.type }} · {{ row.executor_type }}</p><p class="muted">{{ row.host }}:{{ row.port }}</p><div><span class="muted">网络白名单</span><el-tag v-for="host in row.network ?? []" :key="host" size="small">{{ host }}</el-tag><span v-if="!(row.network ?? []).length" class="muted">未配置</span></div></el-card></div>
-      <el-empty v-if="!envs.length && !loading" description="暂无执行环境" />
-      <section v-if="selected" class="env-detail">
-        <div class="head"><div><h3>{{ selected.name }}</h3><code>{{ selected.id }}</code><p>{{ selected.type.toUpperCase() }} · {{ selected.host }}:{{ selected.port }} · {{ selected.username }}</p></div><div v-if="canWrite"><el-button @click="openEdit">编辑</el-button><el-button data-test="archive-env" @click="archiveSelected">{{ selected.archived ? '恢复' : '归档' }}</el-button><el-button data-test="env-usage" @click="loadUsage">查看引用</el-button></div></div>
-        <el-descriptions :column="3" border><el-descriptions-item label="执行器">{{ selected.executor_type }}</el-descriptions-item><el-descriptions-item label="状态">{{ selected.status }}</el-descriptions-item><el-descriptions-item label="Vault 引用">{{ selected.vault_ref || '无' }}</el-descriptions-item></el-descriptions>
-        <el-alert v-if="usage" :closable="false" type="info" title="真实引用关系">
-          <p>Agent IDs：{{ usage.agent_ids.join('、') || '无' }}</p><p>测试计划 IDs：{{ usage.plan_ids.join('、') || '无' }}</p><p>{{ usage.can_archive ? '当前可归档' : '仍有启用中的 Agent 或执行中计划，暂不可归档' }}</p>
-        </el-alert>
-      </section>
-    </el-card>
-
+    <div class="page-h"><h1>环境与凭据库</h1><span class="sub">Environment 是蓝图，创建会话时固化为快照；密钥不进 Agent 定义</span><span class="sp"></span><a class="btn" :href="`/projects/${projectId}/vault`"><ProtoIcon name="lock" :size="15" />凭据库</a><button v-if="canWrite" class="btn p" @click="openCreate"><ProtoIcon name="plus" :size="15" />新建环境</button></div>
+    <div class="grid g3" v-loading="loading"><div v-for="row in envs" :key="row.id" class="card execution-env-card" :class="{selected:selected?.id===row.id}" @click="selected=row;usage=null"><div class="cb"><div class="env-title"><ProtoIcon name="server" :size="18" /><b>{{ row.name }}</b><code class="mut sm">{{ row.id }}</code><span class="sp"></span><span class="chip" :class="row.archived?'':row.status==='ready'?'g':'o'">{{ row.archived?'已归档':row.status }}</span></div><div class="mut sm env-type">{{ types.find(item=>item.value===row.type)?.label ?? row.type }} · {{ row.executor_type }}</div><div class="kv"><span>凭据</span><b class="mono">{{ row.vault_ref || '无' }}</b><span>用途</span><b>{{ row.host }}:{{ row.port }}</b><span>网络</span><b>{{ (row.network || []).join(', ') || '未配置白名单' }}</b></div><div class="env-actions"><button class="btn sm" @click.stop="selected=row;openEdit()">编辑</button><button class="btn sm" data-test="archive-env" @click.stop="selected=row;archiveSelected()">{{ row.archived?'恢复':'归档' }}</button><button class="btn sm" data-test="env-usage" @click.stop="selected=row;loadUsage()">查看引用</button></div></div></div></div><div v-if="!envs.length&&!loading" class="empty">暂无执行环境</div>
+    <div class="card snapshot-note"><div class="cb"><ProtoIcon name="shield" :size="17" /> <b>env_snapshot 不可变：</b><span class="mut sm">会话启动时固化执行器、地址、网络白名单与 vault_ref；密钥仅在执行前从 Vault 注入。修改环境不影响在跑会话。</span></div></div>
+    <div v-if="usage" class="card"><div class="ch">真实引用关系</div><div class="cb sm"><p>Agent IDs：{{ usage.agent_ids.join('、') || '无' }}</p><p>测试计划 IDs：{{ usage.plan_ids.join('、') || '无' }}</p><p>{{ usage.can_archive?'当前可归档':'仍有启用中的 Agent 或执行中计划，暂不可归档' }}</p></div></div>
     <el-dialog v-model="editorVisible" :title="editing ? '编辑执行环境' : '新建执行环境'" width="620px">
       <el-form label-position="top">
         <el-form-item label="名称"><el-input v-model="form.name" /></el-form-item>
@@ -111,4 +103,5 @@ onMounted(() => void loadEnvs())
 
 <style scoped>
 .env-page{padding:20px}.env-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:16px}.execution-env-card{cursor:pointer}.execution-env-card.selected{border-color:var(--primary,#5566e5)}.execution-env-card .el-tag{margin:2px}.muted{color:var(--text-2,#8a94ad)}.head{display:flex;justify-content:space-between;align-items:center;gap:12px}.head h2,.head h3{margin:0 0 6px}.head p{margin:0;color:var(--el-text-color-secondary)}.env-detail{margin-top:22px;border-top:1px solid var(--el-border-color);padding-top:18px}.env-detail .el-alert{margin-top:16px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}code{word-break:break-all}
+.execution-env-card{cursor:pointer}.execution-env-card.selected{border-color:var(--p)}.env-title{display:flex;align-items:center;gap:7px}.env-type{margin:8px 0 12px}.env-actions{display:flex;gap:5px;margin-top:12px}.snapshot-note{margin-top:14px}.snapshot-note .cb{display:flex;align-items:center;gap:6px}.empty{padding:24px;color:var(--mut)}
 </style>
