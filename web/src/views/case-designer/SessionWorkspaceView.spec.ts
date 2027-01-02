@@ -41,6 +41,8 @@ const events = [
   { id: '2', session_id: '900', run_id: '800', seq: 2, type: 'assistant.message', payload: { content: [{ type: 'text', text: '我会先读取需求' }] }, created_at: '' },
   { id: '3', session_id: '900', run_id: '800', seq: 3, type: 'tool.call', payload: { tool_name: 'create_case', args: { title: '登录成功' } }, created_at: '' },
   { id: '4', session_id: '900', run_id: '800', seq: 4, type: 'action.pending', payload: { action_id: '700', tool_name: 'create_case', args: { title: '登录成功' } }, created_at: '' },
+  { id: '5', session_id: '900', run_id: '800', seq: 5, type: 'tool.result', payload: { tool_name: 'create_case', call_id: 'call-1', result: { content: '已生成草稿' } }, created_at: '' },
+  { id: '6', session_id: '900', run_id: '800', seq: 6, type: 'usage', payload: { input_tokens: 1200, output_tokens: 240, cost: 0.03 }, created_at: '' },
 ].map((event) => ({ ...event, kind: 'agent_event' })) as AgentEvent[]
 const files = [{ id: 'f1', session_id: '900', run_id: '800', kind: 'artifact', file_name: 'cases.md', size: 128, content_type: 'text/markdown', sha256: 'abc', created_by: '1', created_at: '' }] as SessionFile[]
 
@@ -61,7 +63,7 @@ describe('SessionWorkspaceView 通用会话工作台', () => {
     vi.stubGlobal('EventSource', EventSourceStub)
     vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: vi.fn(() => 'blob:file'), revokeObjectURL: vi.fn() }))
     api.getAgentSession.mockResolvedValue(session)
-    api.listAgentEvents.mockResolvedValue({ items: events, next_after_seq: 4, has_more: false })
+    api.listAgentEvents.mockResolvedValue({ items: events, next_after_seq: 6, has_more: false })
     api.listPendingActions.mockResolvedValue([pending])
     api.listSessionFiles.mockResolvedValue(files)
     api.listSessionInstructions.mockResolvedValue({ items: [], total: 0, limit: 50, offset: 0 })
@@ -84,8 +86,19 @@ describe('SessionWorkspaceView 通用会话工作台', () => {
     expect(wrapper.find('.sess-h').text()).toContain('通用 Agent')
     expect(wrapper.find('.sess-h').text()).toContain('GLM-5.4')
     expect(wrapper.find('.stream').text()).toContain('我会先读取需求')
-    expect(wrapper.find('.tool-card').text()).toContain('create_case')
+    expect(wrapper.find('.tcard').text()).toContain('create_case')
+    expect(wrapper.findAll('.tcard')).toHaveLength(2)
+    expect(wrapper.find('.tcard .tb2').text()).toContain('参数 / 结果')
+    expect(wrapper.find('.usage').text()).toContain('1,200')
+    expect(wrapper.find('.usage').text()).toContain('240')
+    expect(wrapper.find('.ev.user').text()).toContain('生成登录用例')
+    expect(wrapper.find('.ev.agent').text()).toContain('我会先读取需求')
+    expect(wrapper.find('.sess-h .av').text()).toBe('通用')
     expect(wrapper.find('.waitcard').text()).toContain('登录成功')
+    expect(wrapper.find('.waitcard .acts').text()).toContain('批准并执行')
+    expect(wrapper.find('.side .chips').text()).toContain('任务信息')
+    expect(wrapper.find('.side .chips').text()).toContain('产物 1')
+    expect(wrapper.find('.side .chips').text()).toContain('线程')
     expect(wrapper.find('.session-files').text()).toContain('cases.md')
     expect(EventSourceStub.instances[0]?.url).toContain('/agent-sessions/900/events/stream')
     await wrapper.get('[data-testid="approve-tool"]').trigger('click')

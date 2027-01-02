@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 
 import {
   agentEventStreamUrl,
@@ -24,8 +24,11 @@ import type {
   SessionInstruction,
 } from '@/api/caseDesigner'
 import { errorMessage } from '@/api/http'
+import ProtoIcon from '@/components/ProtoIcon.vue'
 
 const route = useRoute()
+const router = useRouter()
+const projectId = computed(() => String(route.params.projectId ?? ''))
 const sessionId = computed(() => String(route.params.sessionId ?? ''))
 const session = ref<AgentSession | null>(null)
 const events = ref<AgentEvent[]>([])
@@ -39,12 +42,13 @@ const message = ref('')
 const revisionActionId = ref('')
 const sideTab = ref('task')
 const lastSeq = ref(0)
+const streamConnected = ref(false)
 let source: EventSource | null = null
 let epoch = 0
 
 const activeRunId = computed(() => session.value?.active_run_id ?? '')
 const canInterrupt = computed(() => Boolean(activeRunId.value) && ['queued', 'running', 'requires_action', 'waiting_approval'].includes(session.value?.status ?? ''))
-const orderedEvents = computed(() => [...events.value].sort((a, b) => a.seq - b.seq))
+const orderedEvents = computed(() => events.value.filter((event) => event.type !== 'action.pending').sort((a, b) => a.seq - b.seq))
 const eventStreamTypes = ['agent_event', 'user.input', 'message.user', 'assistant.message', 'tool.call', 'tool.result', 'action.pending', 'run.completed', 'usage']
 
 function statusLabel(status?: string): string {
@@ -57,11 +61,11 @@ function eventKind(event: AgentEvent): string {
   if (event.type.startsWith('tool.')) return 'tool'
   if (event.type.includes('pending') || event.type.includes('wait')) return 'wait'
   if (event.type.includes('usage') || event.type.includes('token')) return 'usage'
-  return 'status'
+  return 'sys'
 }
 
 function eventLabel(event: AgentEvent): string {
-  return ({ user: '用户', agent: 'Agent', tool: '工具调用', wait: '等待审批', usage: '用量', status: '状态' } as Record<string, string>)[eventKind(event)]
+  return ({ user: '用户', agent: 'Agent', tool: '工具调用', wait: '等待审批', usage: '用量', sys: '系统' } as Record<string, string>)[eventKind(event)]
 }
 
 function eventText(event: AgentEvent): string {
@@ -88,12 +92,53 @@ function toolName(event: AgentEvent): string {
 
 function objectLabel(action: PendingAction): string {
   const record = action as unknown as Record<string, unknown>
-  return String(record.object ?? record.target ?? action.tool_name)
+  return String(record.object ?? record.target ?? action.args.title ?? action.args.path ?? action.tool_name)
+}
+
+function eventPayload(event: AgentEvent): Record<string, unknown> {
+  return event.payload && typeof event.payload === 'object' ? event.payload as Record<string, unknown> : {}
+}
+
+function toolBody(event: AgentEvent): string {
+  const payload = eventPayload(event)
+  const value = event.type === 'tool.result' ? (payload.result ?? payload.content ?? payload) : (payload.args ?? payload)
+  return typeof value === 'string' ? value : JSON.stringify(value, null, 2)
+}
+
+function usageValue(event: AgentEvent, key: string): string {
+  const value = eventPayload(event)[key]
+  return typeof value === 'number' ? value.toLocaleString() : String(value ?? '—')
+}
+
+function pendingDiff(action: PendingAction): string {
+  const diff = action.args.diff ?? action.args.diff_summary ?? action.args.summary
+  return typeof diff === 'string' ? `${diff}\n${JSON.stringify(action.args, null, 2)}` : JSON.stringify(action.args, null, 2)
+}
+
+function statusClass(status?: string): string {
+  if (['queued', 'running'].includes(status ?? '')) return 'run'
+  if (['requires_action', 'waiting_approval'].includes(status ?? '')) return 'wait'
+  if (status === 'completed') return 'ok'
+  if (['failed', 'cancelled', 'interrupted'].includes(status ?? '')) return 'stop'
+  return 'idle'
+}
+
+function formatDate(value?: string): string {
+  if (!value) return '—'
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString('zh-CN', { hour12: false })
+}
+
+function sessionDuration(): string {
+  if (!session.value) return '—'
+  const seconds = Math.max(0, Math.round((new Date(session.value.updated_at).getTime() - new Date(session.value.created_at).getTime()) / 1000))
+  return Number.isFinite(seconds) ? (seconds >= 60 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : `${seconds}s`) : '—'
 }
 
 function closeStream(): void {
   source?.close()
   source = null
+  streamConnected.value = false
 }
 
 function receiveStream(data: string): void {
@@ -108,6 +153,7 @@ function openStream(): void {
   if (!sessionId.value) return
   const current = new EventSource(agentEventStreamUrl(sessionId.value, lastSeq.value || undefined))
   source = current
+  current.onopen = () => { if (source === current) streamConnected.value = true }
   const receive = (event: Event): void => {
     if (source === current) receiveStream((event as MessageEvent<string>).data)
   }
@@ -216,142 +262,68 @@ onUnmounted(() => { epoch += 1; closeStream() })
 </script>
 
 <template>
-  <section class="session-workspace" v-loading="loading">
-    <header class="sess-h">
-      <div class="agent-avatar" aria-hidden="true">{{ session?.agent_name?.slice(0, 1) ?? 'A' }}</div>
-      <div class="session-heading">
-        <div class="session-title-row">
-          <h1>{{ session?.title ?? 'Agent 会话' }}</h1>
-          <span class="status-chip" :class="`status-${session?.status}`">{{ statusLabel(session?.status) }}</span>
-        </div>
-        <p>{{ session?.agent_name }} · {{ session?.model }} · 钉版 v{{ session?.agent_version }}</p>
-      </div>
-      <el-button v-if="canInterrupt" type="danger" plain data-testid="interrupt-session" @click="interrupt">打断</el-button>
-    </header>
-
+  <section v-loading="loading">
+    <div class="sess-h">
+      <button type="button" class="btn sm" @click="router.push(`/projects/${projectId}/agent-sessions`)"><ProtoIcon name="back" :size="14" />返回</button>
+      <span class="av a" style="width:44px;height:44px;font-size:16px;border-radius:11px">{{ session?.agent_name?.slice(0, 2).toUpperCase() }}</span>
+      <div class="info"><h2>{{ session?.title ?? '加载会话' }}</h2><div class="mut sm">{{ session?.agent_name }} · v{{ session?.agent_version }} · <span class="mono">{{ session?.model }}</span></div></div>
+      <span class="pill" :class="statusClass(session?.status)"><i></i>{{ statusLabel(session?.status) }}</span>
+      <button v-if="canInterrupt" type="button" class="btn danger" data-testid="interrupt-session" @click="interrupt"><ProtoIcon name="stop" :size="14" />打断</button>
+    </div>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
-    <div class="session-grid">
-      <main class="session-main">
-        <section class="stream" aria-label="持久事件流">
-          <article
-            v-for="event in orderedEvents"
-            :key="event.seq"
-            class="event-bubble"
-            :class="`event-${eventKind(event)}`"
-          >
-            <header><strong>{{ eventLabel(event) }}</strong><span>#{{ event.seq }} · {{ event.type }}</span></header>
-            <div v-if="eventKind(event) === 'tool'" class="tool-card">
-              <strong>{{ toolName(event) }}</strong>
-              <pre>{{ eventText(event) }}</pre>
+    <div class="sess-b" style="margin-top:12px">
+      <div class="stream-card">
+        <div class="stream-tools"><span class="sse" :class="{ live: streamConnected }"><i></i>{{ streamConnected ? 'SSE 已连接' : 'SSE 连接中' }}</span><span class="mono mut sm">seq {{ lastSeq }}</span><span class="sp"></span><span class="chip">钉版 v{{ session?.agent_version }}</span><span v-if="session?.env_snapshot_sha256" class="chip g">环境已固定</span></div>
+        <div class="stream" aria-live="polite">
+          <template v-for="event in orderedEvents" :key="event.id || event.seq">
+            <div v-if="eventKind(event) === 'usage'" class="usage">
+              <div><div class="n">{{ usageValue(event, 'input_tokens') }}</div><div class="l">输入 tokens</div></div>
+              <div><div class="n">{{ usageValue(event, 'output_tokens') }}</div><div class="l">输出 tokens</div></div>
+              <div><div class="n">{{ usageValue(event, 'cost') }}</div><div class="l">费用</div></div>
+              <div><div class="n">{{ lastSeq }}</div><div class="l">事件</div></div>
             </div>
-            <pre v-else>{{ eventText(event) }}</pre>
-          </article>
-          <el-empty v-if="orderedEvents.length === 0" description="发送第一条消息，开始真实 Agent 会话" />
-        </section>
-
-        <section v-for="action in pendingActions" :key="action.id" class="waitcard" :class="`waitcard-${action.status}`">
-          <header><strong>{{ action.tool_name }}</strong><el-tag>{{ statusLabel(action.status) === '未知' ? action.status : action.status }}</el-tag></header>
-          <p>动作：{{ action.status === 'pending' ? '等待人工决议' : action.status }} · 对象：{{ objectLabel(action) }}</p>
-          <pre aria-label="审批差异摘要">{{ JSON.stringify(action.args, null, 2) }}</pre>
-          <div v-if="action.status === 'pending'" class="approval-actions">
-            <el-button type="primary" data-testid="approve-tool" @click="decide(action, 'approved')">批准</el-button>
-            <el-button type="danger" plain data-testid="reject-tool" @click="decide(action, 'rejected')">拒绝</el-button>
-            <el-button data-testid="adjust-tool" @click="adjust(action)">调整</el-button>
+            <div v-else-if="eventKind(event) === 'tool'" class="tcard">
+              <div class="th"><ProtoIcon name="tool" :size="14" /><span class="mono">{{ toolName(event) }}</span><span class="chip" :class="{ g: event.type === 'tool.result' }">{{ event.type === 'tool.result' ? '已完成' : '调用' }}</span><span class="sp"></span><span class="mono mut sm">#{{ event.seq }}</span></div>
+              <div class="tb2"><b>参数 / 结果</b><pre>{{ toolBody(event) }}</pre></div>
+            </div>
+            <div v-else class="ev" :class="eventKind(event)"><div class="h"><b>{{ eventLabel(event) }}</b><span>{{ formatDate(event.created_at) }} · #{{ event.seq }}</span></div><div class="b"><p>{{ eventText(event) }}</p></div></div>
+          </template>
+          <div v-for="action in pendingActions.filter((item) => item.status === 'pending')" :key="action.id" class="waitcard">
+            <div class="h"><ProtoIcon name="shield" :size="16" /><b>需要审批</b><span class="chip r">HITL</span></div>
+            <p>{{ action.tool_name }} 将执行写操作，请确认参数与差异。</p>
+            <div class="kv" style="border:0;padding:4px 0"><span class="k">工具</span><span class="mono">{{ action.tool_name }}</span></div>
+            <div class="kv" style="border:0;padding:4px 0"><span class="k">动作</span><span>执行</span></div>
+            <div class="kv" style="border:0;padding:4px 0"><span class="k">对象</span><span>{{ objectLabel(action) }}</span></div>
+            <div class="kv" style="border:0;padding:4px 0"><span class="k">差异摘要</span><span class="mono sm">{{ pendingDiff(action) }}</span></div>
+            <div class="acts"><button type="button" class="btn" data-testid="reject-tool" @click="decide(action, 'rejected')">拒绝</button><button type="button" class="btn" data-testid="adjust-tool" @click="adjust(action)">调整参数</button><button type="button" class="btn p" data-testid="approve-tool" @click="decide(action, 'approved')">批准并执行</button></div>
           </div>
-        </section>
-
-        <section class="composer" aria-label="会话输入">
-          <p v-if="revisionActionId">正在调整 Action {{ revisionActionId }}，将创建带 revision 的新 Run。</p>
-          <p v-else-if="activeRunId">当前有运行中的工作线程；消息会排队，并在工具返回后注入上下文。</p>
-          <el-input
-            v-model="message"
-            type="textarea"
-            :rows="3"
-            data-testid="session-composer"
-            placeholder="发送消息；运行中发送将追加补充指令"
-            @keydown.meta.enter="send"
-            @keydown.ctrl.enter="send"
-          />
-          <div class="composer-actions">
-            <span>⌘/Ctrl + Enter 发送</span>
-            <el-button type="primary" :loading="sending" :disabled="!message.trim()" data-testid="send-session-message" @click="send">发送</el-button>
-          </div>
-        </section>
-      </main>
-
-      <aside class="session-sidebar">
-        <el-tabs v-model="sideTab">
-          <el-tab-pane label="任务信息" name="task">
-            <dl class="task-info">
-              <dt>会话 ID</dt><dd>{{ session?.id }}</dd>
-              <dt>Agent</dt><dd>{{ session?.agent_name }}</dd>
-              <dt>模型</dt><dd>{{ session?.model }}</dd>
-              <dt>消息数</dt><dd>{{ session?.message_count ?? 0 }}</dd>
-              <dt>当前工作线程</dt><dd>{{ activeRunId || '无' }}</dd>
-            </dl>
-          </el-tab-pane>
-          <el-tab-pane label="产物" name="outputs">
-            <div class="session-files">
-              <article v-for="file in files" :key="file.id" class="file-row">
-                <div><strong>{{ file.file_name }}</strong><span>{{ file.size }} bytes</span></div>
-                <el-button text type="primary" :data-testid="`download-file-${file.id}`" @click="download(file)">下载</el-button>
-              </article>
-              <el-empty v-if="files.length === 0" description="暂无产物" :image-size="64" />
-            </div>
-          </el-tab-pane>
-          <el-tab-pane label="线程" name="threads">
-            <div class="thread-list">
-              <p><strong>最近 Run</strong><span>{{ session?.last_run_id ?? '无' }}</span></p>
-              <p><strong>补充指令</strong><span>{{ instructions.length }}</span></p>
-              <article v-for="item in instructions" :key="item.id">
-                <span>{{ item.status }}</span><p>{{ item.input }}</p>
-              </article>
-            </div>
-          </el-tab-pane>
-        </el-tabs>
-      </aside>
+          <div v-if="!loading && orderedEvents.length === 0" class="ev sys"><div class="b"><p>尚无事件，发送第一条指令开始任务。</p></div></div>
+        </div>
+        <div class="composer"><p v-if="revisionActionId" class="mut sm">正在调整 Action {{ revisionActionId }}，将创建带 revision 的新 Run。</p><p v-else-if="activeRunId" class="mut sm">消息会排队，并在工具返回后注入上下文。</p><textarea v-model="message" class="tx" data-testid="session-composer" placeholder="补充指令或开始新任务…" @keydown.meta.enter="send" @keydown.ctrl.enter="send"></textarea><button type="button" class="btn p" data-testid="send-session-message" :disabled="!message.trim() || sending" @click="send"><ProtoIcon name="send" :size="16" />发送</button></div>
+      </div>
+      <div class="side">
+        <div class="chips" style="padding:0 0 8px"><button type="button" class="chip" :class="{ b: sideTab === 'task' }" @click="sideTab = 'task'">任务信息</button><button type="button" class="chip" :class="{ b: sideTab === 'outputs' }" @click="sideTab = 'outputs'">产物 {{ files.length }}</button><button type="button" class="chip" :class="{ b: sideTab === 'threads' }" @click="sideTab = 'threads'">线程</button></div>
+        <div v-show="sideTab === 'task'" class="card"><div class="ch"><b>任务信息</b></div><div class="bd" style="padding:0 10px 10px">
+          <div class="kv"><span class="k">会话 ID</span><span class="mono sm">{{ session?.id }}</span></div>
+          <div class="kv"><span class="k">项目</span><span class="mono">{{ projectId }}</span></div>
+          <div class="kv"><span class="k">Agent</span><span>{{ session?.agent_name }} · v{{ session?.agent_version }}</span></div>
+          <div class="kv"><span class="k">模型</span><span class="mono sm">{{ session?.model }}</span></div>
+          <div class="kv"><span class="k">消息数</span><span class="mono">{{ session?.message_count ?? 0 }}</span></div>
+          <div class="kv"><span class="k">当前 Run</span><span class="mono sm">{{ activeRunId || '—' }}</span></div>
+          <div class="kv"><span class="k">事件数</span><span class="mono">{{ orderedEvents.length }}</span></div>
+          <div class="kv"><span class="k">用时</span><span class="mono">{{ sessionDuration() }}</span></div>
+          <div class="kv"><span class="k">环境 SHA</span><span class="mono sm">{{ session?.env_snapshot_sha256 || '无' }}</span></div>
+        </div></div>
+        <div v-show="sideTab === 'outputs'" class="card session-files"><div class="ch"><b>产物</b><span class="sm mut">{{ files.length }} 个文件</span></div>
+          <div v-for="file in files" :key="file.id" class="file"><ProtoIcon name="file" :size="17" /><div style="flex:1"><b>{{ file.file_name }}</b><div class="sm mut">{{ file.kind }} · {{ file.size }} B</div></div><button type="button" class="btn sm" :data-testid="`download-file-${file.id}`" @click="download(file)"><ProtoIcon name="download" :size="12" /></button></div>
+          <div v-if="files.length === 0" class="bd mut sm">暂无会话产物</div>
+        </div>
+        <div v-show="sideTab === 'threads'" class="card"><div class="ch"><b>补充指令线程</b></div>
+          <div class="thread"><span class="chip">最近 Run</span><p class="mono">{{ session?.last_run_id ?? '无' }}</p></div>
+          <div v-for="item in instructions" :key="item.id" class="thread"><div style="display:flex;gap:6px;align-items:center"><span class="chip">{{ item.status }}</span><span class="mono mut sm">{{ formatDate(item.created_at) }}</span></div><p>{{ item.input }}</p></div>
+          <div v-if="instructions.length === 0" class="bd mut sm">暂无补充指令</div>
+        </div>
+      </div>
     </div>
   </section>
 </template>
-
-<style scoped>
-.session-workspace { display: grid; gap: 16px; min-height: calc(100vh - 120px); }
-.sess-h { display: flex; align-items: center; gap: 14px; padding: 18px 20px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); }
-.agent-avatar { display: grid; place-items: center; width: 44px; height: 44px; flex: 0 0 44px; border-radius: 12px; color: #fff; background: var(--primary); font-size: 20px; font-weight: 700; }
-.session-heading { flex: 1; min-width: 0; }
-.session-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
-.session-title-row h1 { margin: 0; font-size: 20px; }
-.session-heading p { margin: 4px 0 0; color: var(--text-muted); }
-.status-chip { padding: 3px 9px; border-radius: 999px; color: var(--primary); background: var(--primary-soft); font-size: 12px; }
-.status-running, .status-requires_action { color: #9a6700; background: #fff4ce; }
-.session-grid { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 16px; align-items: start; }
-.session-main, .stream, .composer { display: grid; gap: 12px; }
-.stream { max-height: calc(100vh - 330px); min-height: 360px; padding: 18px; overflow: auto; border: 1px solid var(--border); border-radius: 12px; background: var(--bg); }
-.event-bubble { max-width: 88%; padding: 12px 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); }
-.event-bubble header, .waitcard header, .composer-actions, .file-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.event-bubble header span { color: var(--text-muted); font-size: 11px; }
-.event-bubble pre, .tool-card pre, .waitcard pre { margin: 8px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-family: inherit; }
-.event-user { margin-left: auto; background: var(--primary-soft); border-color: transparent; }
-.event-agent { border-left: 3px solid var(--primary); }
-.event-tool { max-width: 100%; }
-.tool-card { padding: 10px; border-radius: 8px; background: var(--bg); }
-.event-wait { border-color: #e6a23c; }
-.event-usage, .event-status { color: var(--text-muted); font-size: 12px; }
-.waitcard { display: grid; gap: 8px; padding: 16px; border: 1px solid #e6a23c; border-radius: 12px; background: #fffaf0; }
-.waitcard p { margin: 0; }
-.waitcard pre { max-height: 260px; padding: 10px; overflow: auto; border-radius: 8px; background: rgb(255 255 255 / 70%); }
-.approval-actions { display: flex; gap: 8px; }
-.composer { padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); }
-.composer p { margin: 0; color: var(--text-muted); font-size: 12px; }
-.composer-actions span { color: var(--text-muted); font-size: 12px; }
-.session-sidebar { padding: 8px 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); }
-.task-info { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 10px; font-size: 13px; }
-.task-info dt { color: var(--text-muted); }
-.task-info dd { margin: 0; overflow-wrap: anywhere; }
-.file-row { padding: 10px 0; border-bottom: 1px solid var(--border); }
-.file-row div { display: grid; gap: 3px; }
-.file-row span { color: var(--text-muted); font-size: 12px; }
-.thread-list article { padding: 10px 0; border-top: 1px solid var(--border); }
-.thread-list article p { margin: 4px 0 0; }
-@media (max-width: 1000px) { .session-grid { grid-template-columns: 1fr; } .stream { max-height: none; } }
-</style>

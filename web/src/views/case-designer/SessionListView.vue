@@ -63,9 +63,10 @@ const error = ref('')
 const createVisible = ref(false)
 const creating = ref(false)
 const createError = ref('')
-const statusFilter = ref<AgentSessionStatus | ''>('')
+type SessionStatusFilter = AgentSessionStatus | 'requires_action' | ''
+const statusFilter = ref<SessionStatusFilter>('')
 const search = ref('')
-const statusOptions: Array<{ value: AgentSessionStatus | ''; label: string }> = [
+const statusOptions: Array<{ value: SessionStatusFilter; label: string }> = [
   { value: '', label: '全部' }, { value: 'running', label: '运行中' },
   { value: 'requires_action', label: '待审批' }, { value: 'completed', label: '已完成' },
   { value: 'failed', label: '失败' }, { value: 'cancelled', label: '已打断' },
@@ -91,7 +92,7 @@ async function boot(): Promise<void> {
 
   try {
     const [sessionResponse, agentList] = await Promise.all([
-      listAgentSessions(requestedProjectId, { include_legacy: true, status: statusFilter.value || undefined, limit: 100 }),
+      listAgentSessions(requestedProjectId, { include_legacy: true, status: statusFilter.value === 'requires_action' ? 'waiting_approval' : statusFilter.value || undefined, limit: 100 }),
       listAgents(requestedProjectId),
       envsStore.fetchEnvs(),
     ])
@@ -209,7 +210,7 @@ function statusClass(status: string): string {
   return 'idle'
 }
 
-function statusCount(value: AgentSessionStatus | ''): number {
+function statusCount(value: SessionStatusFilter): number {
   if (!value) return total.value
   if (value === 'requires_action') return items.value.filter((item) => ['requires_action', 'waiting_approval'].includes(item.status)).length
   if (value === 'cancelled') return items.value.filter((item) => ['cancelled', 'interrupted'].includes(item.status)).length
