@@ -11,6 +11,7 @@ import { i18n } from './i18n'
 import router from './router'
 import { useTheme } from './theme/useTheme'
 import './style.css'
+import './styles/prototype.css'
 
 useTheme()
 
