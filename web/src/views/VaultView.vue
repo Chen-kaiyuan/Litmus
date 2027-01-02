@@ -1,10 +1,8 @@
 <template>
   <div class="page">
-    <div class="page-h"><h1>凭据库</h1><span class="sub">只写不回显 · AES-256-GCM · 按 URL 模式匹配注入</span><span class="sp"></span><button class="btn" @click="refreshAll">刷新</button><button v-if="tab === 'vault'" class="btn p" @click="openSecretEditor()">新建凭据</button><button v-if="tab === 'workers'" class="btn p" @click="workerDialog = true">新建 Worker</button></div>
-    <el-alert type="info" :closable="false" show-icon title="凭据仅在受控请求目标中解密注入；列表、日志与审计永不返回明文。" class="security-note" />
-    <el-tabs v-model="tab" class="vault-tabs">
-      <el-tab-pane label="Vault" name="vault"><input v-model="secretSearch" class="inp vault-search" placeholder="搜索名称、用途或作用域" /><div class="card"><table class="tb"><thead><tr><th>名称</th><th>URL 模式</th><th>类型</th><th>密文</th><th>使用</th><th>最近轮换</th><th></th></tr></thead><tbody><tr v-for="row in filteredSecrets" :key="row.id"><td><b>{{ row.name }}</b><div class="mut sm">{{ row.scope === 'shared' ? '共享' : '私有' }} · v{{ row.version }}</div></td><td class="mono sm">{{ row.target_url_patterns.join(', ') }}</td><td><span class="chip">{{ row.type }}</span></td><td class="mono sm mut">••••••••（已加密）</td><td class="sm">{{ row.description || '按 URL 白名单注入' }}</td><td class="mono sm">{{ formatTime(row.updated_at) }}<span v-if="row.rotation_due" class="chip r">已到期</span></td><td class="vault-actions"><button class="btn sm" @click="openSecretEditor(row)">编辑</button><button class="btn sm" @click="openRotate(row)">轮换</button><button class="btn sm" @click="openGrant(row)">授权</button><button class="btn sm" @click="removeSecret(row)">删除</button></td></tr><tr v-if="!filteredSecrets.length"><td colspan="7" class="empty">暂无凭据</td></tr></tbody></table></div><div class="mut sm vault-note"><ProtoIcon name="lock" :size="13" /> 从 V1「环境与变量」自动迁移；接口读取只返回掩码，编辑时留空表示保留原值。轮换后旧值立即失效，在跑会话下次注入时生效。</div></el-tab-pane>
-      <el-tab-pane label="Worker" name="workers">
+    <div class="page-h"><h1>凭据库</h1><span class="sub">只写不回显 · AES-256-GCM · 按 URL 模式匹配注入</span><span class="sp"></span><button class="btn" @click="refreshAll">刷新</button><button class="btn" @click="openAdvanced">高级功能</button><button class="btn p" @click="openSecretEditor()">新建凭据</button></div>
+<input v-model="secretSearch" class="inp vault-search" placeholder="搜索名称、用途或作用域" /><div class="card"><table class="tb"><thead><tr><th>名称</th><th>URL 模式</th><th>类型</th><th>密文</th><th>使用</th><th>最近轮换</th><th></th></tr></thead><tbody><tr v-for="row in filteredSecrets" :key="row.id"><td><b>{{ row.name }}</b><div class="mut sm">{{ row.scope === 'shared' ? '共享' : '私有' }} · v{{ row.version }}</div></td><td class="mono sm">{{ row.target_url_patterns.join(', ') }}</td><td><span class="chip">{{ row.type }}</span></td><td class="mono sm mut">••••••••（已加密）</td><td class="sm">{{ row.description || '按 URL 白名单注入' }}</td><td class="mono sm">{{ formatTime(row.updated_at) }}<span v-if="row.rotation_due" class="chip r">已到期</span></td><td class="vault-actions"><button class="btn sm" @click="openSecretEditor(row)">编辑</button><button class="btn sm" @click="openRotate(row)">轮换</button><button class="btn sm" @click="openGrant(row)">授权</button><button class="btn sm" @click="removeSecret(row)">删除</button></td></tr><tr v-if="!filteredSecrets.length"><td colspan="7" class="empty">暂无凭据</td></tr></tbody></table></div><div class="mut sm vault-note"><ProtoIcon name="lock" :size="13" /> 从 V1「环境与变量」自动迁移；接口读取只返回掩码，编辑时留空表示保留原值。轮换后旧值立即失效，在跑会话下次注入时生效。</div>
+    <div v-show="advancedOpen" class="card advanced-panel"><div class="ch">高级安全与 Worker</div><el-tabs v-model="tab" class="vault-tabs">      <el-tab-pane label="Worker" name="workers"><button class="btn sm p" @click="workerDialog = true">新建 Worker</button>
         <el-input v-model="workerSearch" placeholder="搜索 Worker、主机、标签" clearable class="search" />
         <el-table v-loading="loading" :data="filteredWorkers" row-key="id" empty-text="暂无 Worker">
           <el-table-column type="expand"><template #default="{ row }"><div class="worker-detail"><div><strong>能力：</strong>{{ row.capabilities.join('、') || '未上报' }}</div><div><strong>环境：</strong><code>{{ JSON.stringify(row.environment_info) }}</code></div><div><strong>可执行 Agent：</strong>{{ row.agent_ids.length ? row.agent_ids.join('、') : '全部项目 Agent' }}</div><div><strong>回调：</strong>{{ row.callback_url || '未配置' }}</div></div></template></el-table-column>
@@ -15,9 +13,7 @@
           <el-table-column label="任务" width="90"><template #default="{ row }">{{ row.running_tasks }} / {{ row.waiting_tasks }}</template></el-table-column>
           <el-table-column label="心跳" min-width="145"><template #default="{ row }">{{ formatTime(row.last_heartbeat_at) }}</template></el-table-column>
           <el-table-column label="操作" width="270" fixed="right"><template #default="{ row }"><el-button link type="primary" @click="openUpgrade(row)">滚动升级</el-button><el-button link type="primary" @click="rotateToken(row)">轮换 Token</el-button><el-button link :type="row.enabled ? 'danger' : 'success'" @click="toggleWorker(row)">{{ row.enabled ? '停止' : '启用' }}</el-button></template></el-table-column>
-        </el-table>
-      </el-tab-pane>
-      <el-tab-pane label="注入测试" name="injection">
+        </el-table></el-tab-pane>      <el-tab-pane label="注入测试" name="injection">
         <el-form label-width="110px" class="inject-form" @submit.prevent>
           <el-form-item label="Vault 凭据"><el-select v-model="injectForm.secret_id" placeholder="选择凭据" style="width:100%"><el-option v-for="secret in secrets" :key="secret.id" :label="`${secret.name} · v${secret.version}`" :value="secret.id" /></el-select></el-form-item>
           <el-form-item label="目标 URL"><el-input v-model="injectForm.target_url" placeholder="https://api.example.com/v1/models" /></el-form-item>
@@ -38,7 +34,7 @@
           <el-table-column type="expand"><template #default="{ row }"><pre class="audit-json">{{ JSON.stringify(row.details, null, 2) }}</pre></template></el-table-column>
         </el-table>
       </el-tab-pane>
-    </el-tabs>
+</el-tabs></div>
 
     <el-dialog v-model="secretDialog" :title="editingSecret ? '编辑凭据元数据' : '新建凭据'" width="600px" destroy-on-close>
       <el-form label-width="110px" @submit.prevent>
@@ -72,7 +68,7 @@ import { createVaultSecret, createWorker, deleteVaultSecret, injectVaultSecret, 
 
 const route = useRoute(), projects = useProjectsStore()
 const projectId = computed(() => String(route.params.projectId ?? projects.current?.id ?? ''))
-const tab = ref('vault')
+const tab = ref('vault'), advancedOpen = ref(false)
 const loading = ref(false)
 const saving = ref(false)
 const injecting = ref(false)
@@ -105,6 +101,7 @@ const injectForm = ref({ secret_id: '', target_url: '', method: 'GET', body: '' 
 const filteredSecrets = computed(() => { const q = secretSearch.value.toLowerCase(); return secrets.value.filter((item) => !q || `${item.name} ${item.description} ${item.scope}`.toLowerCase().includes(q)) })
 const filteredWorkers = computed(() => { const q = workerSearch.value.toLowerCase(); return workers.value.filter((item) => !q || `${item.name} ${item.hostname} ${item.labels.join(' ')}`.toLowerCase().includes(q)) })
 
+function openAdvanced(): void { if (tab.value === 'vault') tab.value = 'workers'; advancedOpen.value = true }
 function errorMessage(err: unknown): string { return err instanceof Error ? err.message : '操作失败' }
 function formatTime(value?: string): string { return value ? new Date(value).toLocaleString() : '—' }
 function lines(value: string): string[] { return value.split('\n').map((item) => item.trim()).filter(Boolean) }
