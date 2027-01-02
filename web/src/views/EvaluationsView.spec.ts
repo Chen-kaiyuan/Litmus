@@ -1,76 +1,78 @@
-import { defineComponent, h } from 'vue'
-import { flushPromises, shallowMount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
+import ElementPlus from 'element-plus'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import EvaluationsView from './EvaluationsView.vue'
-import { getEvaluationSet, listEvaluationSetVersions } from '@/api/evaluations'
+import { getEvaluationRun, getEvaluationSet, listEvaluationRuns } from '@/api/evaluations'
 
-vi.mock('vue-router', () => ({ useRoute: () => ({ params: { projectId: '1' } }) }))
-vi.mock('@/stores/projects', () => ({ useProjectsStore: () => ({ current: { id: '1' }, canWriteCases: true }) }))
-vi.mock('@/api/agents', () => ({ listAgentCatalog: vi.fn().mockResolvedValue([{ id: '2', name: 'Reviewer', latest_version: 1 }]) }))
-
-const rubric = {
-  pass_threshold: 60,
-  dimensions: [
-    { key: 'functional_completion', name: '功能完成度', weight: 35, description: '', prompt: '' },
-    { key: 'software_engineering', name: '软件工程', weight: 25, description: '', prompt: '' },
-    { key: 'test_design', name: '测试设计', weight: 25, description: '', prompt: '' },
-    { key: 'context_understanding', name: '上下文理解', weight: 15, description: '', prompt: '' },
-  ],
-  assertions: [],
-}
-const setView = {
-  set: { id: '9', project_id: '1', name: 'Release Evaluation', source: 'run_records' as const, current_version: 1, rubric_json: '{}', created_by: '1' },
-  rubric,
-  items: [{ id: '10', eval_set_id: '9', version: 0, ordinal: 0, fingerprint: 'fp', query: 'login', expected: 'token', source_type: 'run_records', source_run_id: '20' }],
-}
-vi.mock('@/api/evaluations', () => ({
-  listEvaluationSets: vi.fn().mockResolvedValue([]),
-  createEvaluationSet: vi.fn(), updateEvaluationSet: vi.fn(),
-  getEvaluationSet: vi.fn(),
-  listEvaluationSetVersions: vi.fn().mockResolvedValue([{ version: 1, item_count: 1 }]),
-  publishEvaluationSet: vi.fn(), previewEvaluation: vi.fn(), importEvaluationRuns: vi.fn(),
-  runEvaluation: vi.fn(), listEvaluationRuns: vi.fn().mockResolvedValue([]), getEvaluationRun: vi.fn(),
+const api = vi.hoisted(() => ({
+  listEvaluationSets: vi.fn(), createEvaluationSet: vi.fn(), updateEvaluationSet: vi.fn(),
+  getEvaluationSet: vi.fn(), listEvaluationSetVersions: vi.fn(), publishEvaluationSet: vi.fn(),
+  previewEvaluation: vi.fn(), importEvaluationRuns: vi.fn(), runEvaluation: vi.fn(),
+  listEvaluationRuns: vi.fn(), getEvaluationRun: vi.fn(),
 }))
+vi.mock('@/api/evaluations', () => api)
+vi.mock('@/api/agents', () => ({ listAgentCatalog: vi.fn().mockResolvedValue([{ id: '2', name: 'Case Designer', current_version: 3 }]) }))
+vi.mock('vue-router', () => ({ useRoute: () => ({ params: { projectId: '1' } }), useRouter: () => ({ push: vi.fn() }) }))
+vi.mock('@/stores/projects', () => ({ useProjectsStore: () => ({ current: { id: '1' }, canWriteCases: true }) }))
+vi.mock('@/api/http', () => ({ errorMessage: (error: unknown) => error instanceof Error ? error.message : '请求失败' }))
 
-const slotComponent = defineComponent({ setup: (_, { slots }) => () => h('div', [slots.header?.(), slots.default?.()]) })
-const tabPane = defineComponent({
-  props: { label: { type: String, required: true } },
-  setup: (props, { slots }) => () => h('section', [h('h2', props.label), slots.default?.()]),
-})
-const table = defineComponent({
-  props: { data: { type: Array, default: () => [] } },
-  emits: ['row-click'],
-  setup: (props, { slots, emit }) => () => h('div', [slots.default?.(), ...props.data.map((row, index) => h('button', {
-    class: index === 0 ? 'eval-set-row' : '', onClick: () => emit('row-click', row),
-  }, 'open'))]),
-})
+const rubric = { pass_threshold: 60, dimensions: [
+  { key: 'functional_completion', name: '功能完成度', weight: 35, description: '完成需求', prompt: '检查完成度' },
+  { key: 'software_engineering', name: '软件工程', weight: 25, description: '', prompt: '' },
+  { key: 'test_design', name: '测试设计', weight: 25, description: '', prompt: '' },
+  { key: 'context_understanding', name: '上下文理解', weight: 15, description: '', prompt: '' },
+], assertions: [] }
+const set = { id: '9', project_id: '1', name: '用例设计评测集', source: 'run_records' as const, current_version: 2, item_count: 1, updated_at: '2026-12-18', description: '历史会话 1 · 人工标注', rubric_json: '{}', created_by: '1' }
+const setView = { set, rubric, items: [{ id: '10', eval_set_id: '9', version: 0, ordinal: 0, fingerprint: 'fp', query: 'login', expected: 'token', source_type: 'run_records', source_run_id: '20' }] }
+const run = { id: 'run-1', eval_set_id: '9', agent_id: '2', agent_version: 3, eval_set_version: 2, status: 'succeeded', score: 91, passed_count: 1, scored_count: 1, system_error_count: 0 }
+const runView = { run, bindings: [], results: [{ result: { id: 'r1', eval_run_id: 'run-1', eval_item_id: '10', score: 91, passed: true, reason: '覆盖完整', status: 'scored' }, dimensions: [{ key: 'functional_completion', name: '功能完成度', weight: 35, score: 91, reason: '覆盖完整', evidence: [] }] }] }
 
-describe('EvaluationsView', () => {
-  beforeEach(async () => {
+describe('EvaluationsView prototype parity', () => {
+  beforeEach(() => {
     vi.clearAllMocks()
-    const api = await import('@/api/evaluations')
-    vi.mocked(api.listEvaluationSets).mockResolvedValue([setView.set])
-    vi.mocked(api.getEvaluationSet).mockResolvedValue(setView)
-    vi.mocked(api.listEvaluationRuns).mockResolvedValue([])
+    api.listEvaluationSets.mockResolvedValue([set])
+    api.getEvaluationSet.mockResolvedValue(setView)
+    api.listEvaluationSetVersions.mockResolvedValue([{ version: 2, item_count: 1 }])
+    api.listEvaluationRuns.mockResolvedValue([run])
+    api.getEvaluationRun.mockResolvedValue(runView)
+  })
+  async function mountView() {
+    const wrapper = mount(EvaluationsView, { global: { plugins: [ElementPlus] }, attachTo: document.body })
+    await flushPromises()
+    return wrapper
+  }
+
+  it('renders native dataset cards, Rubric and real task tables', async () => {
+    const wrapper = await mountView()
+    expect(wrapper.get('.page-h h1').text()).toBe('评测中心')
+    expect(wrapper.findAll('.grid.g3 > .card.dataset-card')).toHaveLength(1)
+    expect(wrapper.get('.dataset-card b').text()).toBe('用例设计评测集')
+    expect(wrapper.get('.dataset-card').text()).toContain('输入：历史会话 1')
+    expect(wrapper.get('.dataset-card').text()).toContain('期望：人工标注')
+    expect(wrapper.get('.rubric-table').text()).toContain('功能完成度 / 软件工程 / 测试设计 / 上下文理解')
+    expect(wrapper.get('.rubric-table').text()).toContain('Case Designer')
+    expect(wrapper.get('.evaluation-tasks').text()).toContain('run-1')
+    expect(wrapper.get('.evaluation-tasks').text()).toContain('91')
+    expect(wrapper.get('.evaluation-tasks').text()).toContain('1/1')
+    expect(listEvaluationRuns).toHaveBeenCalledWith('9')
+    wrapper.unmount()
   })
 
-  it('opens a real set and exposes all six functional tabs and four rubric dimensions', async () => {
-    const wrapper = shallowMount(EvaluationsView, { global: { stubs: {
-      'el-tabs': slotComponent, 'el-tab-pane': tabPane, 'el-card': slotComponent,
-      'el-table': table, 'el-table-column': defineComponent({ setup: () => () => h('div') }),
-      'el-row': slotComponent, 'el-col': slotComponent, 'el-form': slotComponent, 'el-form-item': slotComponent,
-      'el-button': defineComponent({ setup: (_, { slots }) => () => h('button', slots.default?.()) }),
-      'el-input': true, 'el-select': true, 'el-option': true, 'el-tag': true, 'el-empty': true,
-      'el-alert': true, 'el-divider': true, 'el-upload': true, 'el-input-number': true,
-      'el-radio-group': slotComponent, 'el-radio-button': true, 'el-date-picker': true,
-    }, directives: { loading: () => undefined } } })
+  it('opens four real source choices, dataset items and per-item results', async () => {
+    const wrapper = await mountView()
+    await wrapper.get('[data-test="new-dataset"]').trigger('click')
     await flushPromises()
-    await wrapper.find('.eval-set-row').trigger('click')
+    for (const text of ['上传文件', '粘贴 JSON', 'AI 生成', '从 Session 导入']) expect(document.body.textContent).toContain(text)
+    await wrapper.get('.dataset-card').trigger('click')
     await flushPromises()
     expect(getEvaluationSet).toHaveBeenCalledWith('9')
-    expect(listEvaluationSetVersions).toHaveBeenCalledWith('9')
-    for (const label of ['数据', '版本', '编辑', '规则', '合成', '运行']) expect(wrapper.text()).toContain(label)
-    for (const label of ['功能完成度', '软件工程', '测试设计', '上下文理解']) expect(wrapper.text()).toContain(label)
-    expect(wrapper.text()).toContain('Release Evaluation')
+    expect(document.body.textContent).toContain('login')
+    expect(document.body.textContent).toContain('token')
+    await wrapper.get('.evaluation-tasks tbody tr').trigger('click')
+    await flushPromises()
+    expect(getEvaluationRun).toHaveBeenCalledWith('run-1')
+    expect(document.body.textContent).toContain('覆盖完整')
+    expect(document.body.textContent).toContain('功能完成度')
+    wrapper.unmount()
   })
 })

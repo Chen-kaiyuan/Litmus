@@ -74,11 +74,11 @@ describe('iteration API 与页面', () => {
     await wrapper.findAll('button').find(button => button.text() === '新建迭代任务')?.trigger('click')
     await flushPromises()
     const selects = wrapper.findAllComponents({ name: 'ElSelect' })
-    selects[1].vm.$emit('update:modelValue', '7')
-    selects[2].vm.$emit('update:modelValue', '3')
-    selects[2].vm.$emit('change', '3')
+    selects[0].vm.$emit('update:modelValue', '7')
+    selects[1].vm.$emit('update:modelValue', '3')
+    selects[1].vm.$emit('change', '3')
     await flushPromises()
-    const baselineSelect = wrapper.findAllComponents({ name: 'ElSelect' })[3]
+    const baselineSelect = wrapper.findAllComponents({ name: 'ElSelect' })[2]
     baselineSelect.vm.$emit('update:modelValue', '9')
     const inputs = wrapper.findAllComponents({ name: 'ElInput' })
     await inputs[0].setValue('默认策略契约')
@@ -89,7 +89,7 @@ describe('iteration API 与页面', () => {
     expect(mocks.createTask.mock.calls[0][1].strategy).toBe('prompt')
   })
 
-  it('渲染五 tab、真实分数与失败报告，未评分显示空值', async () => {
+  it('渲染原型轮次、真实分数、失败报告与证据定位，未评分显示空值', async () => {
     const task = { id: '5', project_id: '1', agent_id: '7', name: '改进登录', status: 'ready', optimization_target: '提升测试', input_artifacts: '{}', max_rounds: 3, token_budget: 1000, rounds_used: 1, best_round_no: 1, best_score: 88.5, judge_model_id: '11', baseline_eval_run_id: '9' }
     const round = { id: '13', iteration_task_id: '5', round_no: 1, status: 'accepted', candidate_prompt: 'sandbox', candidate_config_json: '{}', baseline_score: 80, candidate_score: 88.5, tokens_used: 100, dimension_comparison_json: '[]', diagnosis_json: '[]', report_json: '{}' }
     const result = { id: '21', iteration_round_id: '13', eval_item_id: '31', status: 'system_error', score: null, passed: null, reason: 'provider failed', output_text: '', evaluation_prompt: '', assertion_results_json: '[]', dimensions_json: '[]', evidence_json: '[]', judge_model_id: '11', judge_model_name: 'Opus' }
@@ -102,8 +102,8 @@ describe('iteration API 与页面', () => {
     await router.isReady()
     const wrapper = mount(IterationView, { global: { plugins: [router, ElementPlus, createPinia()] } })
     await flushPromises()
-    expect(wrapper.text()).toContain('自迭代')
-    for (const label of ['概览', '运行', '优化', '复盘', '设置']) expect(wrapper.text()).toContain(label)
+    expect(wrapper.text()).toContain('新建迭代任务')
+    for (const label of ['基线', '第 1 轮', '低分诊断', '候选变更 diff']) expect(wrapper.text()).toContain(label)
     expect(wrapper.text()).toContain('改进登录')
     expect(wrapper.text()).not.toContain('undefined')
     await wrapper.find('tbody tr').trigger('click')
@@ -111,9 +111,6 @@ describe('iteration API 与页面', () => {
     expect(mocks.getTask).toHaveBeenCalledWith('5')
     expect(mocks.getRound).toHaveBeenCalledWith('5', '13')
     expect(wrapper.text()).toContain('88.50')
-    const tabs = wrapper.findAll('.el-tabs__item')
-    await tabs.find(node => node.text() === '复盘')?.trigger('click')
-    await flushPromises()
     expect(wrapper.text()).toContain('provider failed')
     expect(wrapper.text()).toContain('real comparison')
     const evidenceButton = wrapper.findAll('button').find(button => button.text().includes('定位证据 1'))
