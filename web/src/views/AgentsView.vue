@@ -3,7 +3,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 
-import { createAgent, listAgentCatalog, setAgentEnabled, type AgentCreateInput, type AgentOverview } from '@/api/agents'
+import { createAgent, listAgentCatalog, setAgentEnabled, type AgentCatalogItem, type AgentConfigInput } from '@/api/agents'
 import ProtoIcon from '@/components/ProtoIcon.vue'
 import { useProjectsStore } from '@/stores/projects'
 
@@ -12,14 +12,15 @@ const router = useRouter()
 const projects = useProjectsStore()
 const projectId = computed(() => String(route.params.projectId))
 const canWrite = computed(() => projects.canWriteCases)
-const agents = ref<AgentOverview[]>([])
+const agents = ref<AgentCatalogItem[]>([])
 const loading = ref(false)
 const activeKind = ref('')
 const dialogVisible = ref(false)
 const saving = ref(false)
-const createForm = reactive<AgentCreateInput>({
-  name: '', kind: 'code_reviewer', description: '', system_prompt: '', model_id: 1,
-  temperature: 0.7, context_strategy: 'window', max_iterations: 10, rag_doc_ids: [],
+const createForm = reactive<AgentConfigInput>({
+  name: '', kind: 'code_reviewer', description: '', system_prompt: '', model_id: '1',
+  temperature: 0.7, context_tokens: 16000, max_steps: 10, max_input_tokens: 12000,
+  max_output_tokens: 4000, tool_policies: {}, skill_ids: [], rag: { top_k: 5, document_ids: [] }, mcp: [],
 })
 const kindOptions = [
   { value: '', label: '全部' }, { value: 'code_reviewer', label: '代码审查' },
@@ -36,15 +37,15 @@ function avatarClass(agentId: string): string {
   const index = agents.value.findIndex((agent) => agent.id === agentId)
   return avatarClasses[(index >= 0 ? index : 0) % avatarClasses.length]
 }
-function score(agent: AgentOverview): string { return agent.score == null ? '—' : agent.score.toFixed(1) }
+function score(agent: AgentCatalogItem): string { return agent.score == null ? '—' : agent.score.toFixed(1) }
 function openAgent(agentId: string): void {
   void router.push({ name: 'project-agent-detail', params: { projectId: projectId.value, agentId } })
 }
-function startSession(agent: AgentOverview): void {
+function startSession(agent: AgentCatalogItem): void {
   if (!agent.enabled) { ElMessage.warning('Agent 已停用，请先启用'); return }
   void router.push({ name: 'agent-session-new', params: { projectId: projectId.value }, query: { agent_id: agent.id, create: '1' } })
 }
-async function toggleAgent(agent: AgentOverview): Promise<void> {
+async function toggleAgent(agent: AgentCatalogItem): Promise<void> {
   await setAgentEnabled(agent.id, { enabled: !agent.enabled })
   agent.enabled = !agent.enabled
   ElMessage.success(agent.enabled ? '已启用' : '已停用')
@@ -53,7 +54,8 @@ function openCreate(template = false): void {
   Object.assign(createForm, {
     name: template ? 'Case Designer' : '', kind: template ? 'test_designer' : 'code_reviewer',
     description: template ? '从需求生成评审就绪的测试用例' : '', system_prompt: '', model_id: 1,
-    temperature: 0.7, context_strategy: 'window', max_iterations: 10, rag_doc_ids: [],
+    temperature: 0.7, context_tokens: 16000, max_steps: 10, max_input_tokens: 12000,
+    max_output_tokens: 4000, tool_policies: {}, skill_ids: [], rag: { top_k: 5, document_ids: [] }, mcp: [],
   })
   dialogVisible.value = true
 }
@@ -114,7 +116,7 @@ onMounted(load)
           <button class="ic-btn p" type="button" title="发起会话" data-test="start-agent-session" @click="startSession(agent)"><ProtoIcon name="send" :size="13" /></button>
           <button class="ic-btn" type="button" title="详情" data-test="open-agent" @click="openAgent(agent.id)"><ProtoIcon name="eye" :size="13" /></button>
           <button class="chip" :class="agent.enabled ? 'g' : ''" type="button" data-test="toggle-agent" :disabled="!canWrite" @click="toggleAgent(agent)">{{ agent.enabled ? '启用' : '停用' }}</button>
-          <span class="sp" /><span class="dim" style="font-size:11px">by {{ agent.created_by || 'platform' }}</span>
+          <span class="sp" /><span class="dim" style="font-size:11px">by platform</span>
         </div>
       </div>
     </div>
@@ -127,7 +129,7 @@ onMounted(load)
         </el-form-item>
         <el-form-item label="描述"><el-input v-model="createForm.description" type="textarea" /></el-form-item>
         <el-form-item label="System Prompt" required><el-input v-model="createForm.system_prompt" type="textarea" :rows="8" /></el-form-item>
-        <el-form-item label="模型 ID" required><el-input-number v-model="createForm.model_id" :min="1" /></el-form-item>
+        <el-form-item label="模型 ID" required><input v-model="createForm.model_id" class="tx" type="number" min="1"></el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="dialogVisible = false">取消</el-button>
