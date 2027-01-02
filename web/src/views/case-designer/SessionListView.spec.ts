@@ -417,7 +417,7 @@ describe('Agent Session 合并列表与钉版创建', () => {
     ])
     const container = await mountView()
 
-    expect(button(container, '新建 Session')).toBeDefined()
+    expect(button(container, '新建会话')).toBeDefined()
     const generationLink = container.querySelector<HTMLAnchorElement>('a[href="/projects/p1/generations/7"]')
     expect(generationLink?.textContent).toContain('旧生成 7')
     expect(container.querySelector('a[href="/projects/p1/code/reports/99"]')).not.toBeNull()
@@ -443,7 +443,7 @@ describe('Agent Session 合并列表与钉版创建', () => {
 
   it('创建 Session 时选择 Agent 与环境、确认当前 v2，client_request_id 防双击且旧 Session 仍钉 v1', async () => {
     const container = await mountView()
-    await clickButton(container, '新建 Session')
+    await clickButton(container, '新建会话')
     const dialog = container.querySelector('[role="dialog"][aria-label="新建 Session"]')
     expect(dialog).not.toBeNull()
 
@@ -502,7 +502,7 @@ describe('Agent Session 合并列表与钉版创建', () => {
       skill_snapshot: [],
     }))
     const container = await mountView()
-    await clickButton(container, '新建 Session')
+    await clickButton(container, '新建会话')
     const dialog = container.querySelector('[role="dialog"][aria-label="新建 Session"]')!
 
     await select(dialog, 'Agent', 'agent-text')
@@ -596,7 +596,7 @@ describe('Agent Session 合并列表与钉版创建', () => {
       return detail
     })
     const container = await mountView()
-    await clickButton(container, '新建 Session')
+    await clickButton(container, '新建会话')
     const dialog = container.querySelector('[role="dialog"][aria-label="新建 Session"]')!
 
     const values = Array.from(field(dialog, '环境').querySelectorAll('option')).map((option) => option.value)
@@ -634,7 +634,7 @@ describe('Agent Session 合并列表与钉版创建', () => {
     route.path = '/projects/p2/agent-sessions'
     await flush()
     expect(container.querySelector('.session-list')?.textContent).toContain('session-b')
-    await clickButton(container, '新建 Session')
+    await clickButton(container, '新建会话')
     const dialog = container.querySelector('[role="dialog"][aria-label="新建 Session"]')!
     expect(Array.from(field(dialog, '环境').querySelectorAll('option')).map((option) => option.value))
       .toEqual(['', 'env-b'])
@@ -652,7 +652,7 @@ describe('Agent Session 合并列表与钉版创建', () => {
   it('通用会话不受 Case Designer 项目开关限制，并随路由项目重新加载', async () => {
     const container = await mountView(false)
     const hasCreateButton = () => Array.from(container.querySelectorAll('button')).some((item) =>
-      item.textContent === '新建 Session',
+      item.textContent === '新建会话',
     )
     expect(hasCreateButton()).toBe(true)
 
@@ -670,7 +670,7 @@ describe('Agent Session 合并列表与钉版创建', () => {
     vi.mocked(listAgentSessions).mockResolvedValue({ items: [legacyGeneration()], total: 1 })
     const container = await mountView(false)
 
-    expect(Array.from(container.querySelectorAll('button')).some((item) => item.textContent === '新建 Session')).toBe(true)
+    expect(Array.from(container.querySelectorAll('button')).some((item) => item.textContent === '新建会话')).toBe(true)
     expect(container.querySelector<HTMLAnchorElement>('a[href="/projects/p1/generations/7"]')?.textContent).toContain('旧生成 7')
     expect(createAgentSession).not.toHaveBeenCalled()
   })
@@ -681,9 +681,17 @@ describe('Agent Session 合并列表与钉版创建', () => {
       total: 2,
     })
     const container = await mountView(true)
-    expect(container.querySelector('.session-table')?.textContent).toContain('GLM-5.4')
-    expect(container.querySelector('.session-table')?.textContent).toContain('通用 Agent')
-    expect(container.querySelector('.session-table')?.textContent).toContain('8')
+    expect(container.querySelector('#sess-tb')?.textContent).toContain('GLM-5.4')
+    expect(container.querySelector('#sess-tb')?.textContent).toContain('通用 Agent')
+    expect(container.querySelector('#sess-tb')?.textContent).toContain('8')
+    expect(container.querySelector('.page-h h1')?.textContent).toBe('测试会话')
+    expect(container.querySelector('.page-h .sub')?.textContent).toBe('一次测试任务 = 一个会话；事件流是唯一真相源')
+    expect(container.querySelectorAll('.card > .ch > button.chip')).toHaveLength(6)
+    expect(container.querySelectorAll('#sess-tb thead th')).toHaveLength(10)
+    expect(container.querySelector('.session-row--agent .av')?.textContent).toBe('CA')
+    expect(container.querySelector('.session-row--agent .pill')).not.toBeNull()
+    expect(container.querySelector('#sess-q')?.getAttribute('placeholder')).toBe('搜索会话 / Agent / 发起人')
+    expect(container.querySelector('.page-h .btn.p')?.textContent).toContain('新建会话')
 
     container.querySelector<HTMLButtonElement>('[data-testid="status-running"]')!.click()
     await flush()
