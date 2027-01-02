@@ -2,7 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import AgentsView from './AgentsView.vue'
-import { setAgentEnabled } from '@/api/agents'
+import { createAgent, setAgentEnabled } from '@/api/agents'
 
 const push = vi.fn()
 vi.mock('vue-router', () => ({ useRoute: () => ({ params: { projectId: 'project-1' } }), useRouter: () => ({ push }) }))
@@ -69,5 +69,14 @@ describe('AgentsView prototype catalog', () => {
     expect(push).toHaveBeenCalledWith({ name: 'agent-session-new', params: { projectId: 'project-1' }, query: { agent_id: 'agent-stable-1', create: '1' } })
     await wrapper.find('[data-test="toggle-agent"]').trigger('click')
     expect(setAgentEnabled).toHaveBeenCalledWith('agent-stable-1', { enabled: false })
+  })
+
+  it('imports the prototype template as a real local agent', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    const importButton = wrapper.findAll('button').find((button) => button.text() === '导入模板')!
+    await importButton.trigger('click')
+    await wrapper.find('[data-test="create-agent"]').trigger('click')
+    expect(createAgent).toHaveBeenCalledWith('project-1', expect.objectContaining({ name: 'Case Designer', kind: 'test_designer', system_prompt: expect.stringContaining('test cases') }))
   })
 })

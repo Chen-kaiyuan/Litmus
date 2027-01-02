@@ -53,7 +53,8 @@ async function toggleAgent(agent: AgentCatalogItem): Promise<void> {
 function openCreate(template = false): void {
   Object.assign(createForm, {
     name: template ? 'Case Designer' : '', kind: template ? 'test_designer' : 'code_reviewer',
-    description: template ? '从需求生成评审就绪的测试用例' : '', system_prompt: '', model_id: 1,
+    description: template ? '从需求生成评审就绪的测试用例' : '',
+    system_prompt: template ? 'Analyze requirements and design review-ready test cases with preconditions, steps, data and expected results.' : '', model_id: '1',
     context_tokens: 16000, max_steps: 10, max_input_tokens: 12000,
     max_output_tokens: 4000, tool_policies: {}, skill_ids: [], rag: { top_k: 5, document_ids: [] }, mcp: [],
   })
@@ -133,7 +134,7 @@ onMounted(load)
       </el-form>
       <template #footer>
         <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="saving" :disabled="!createForm.name || !createForm.system_prompt" @click="submitCreate">创建 v1</el-button>
+        <el-button type="primary" data-test="create-agent" :loading="saving" :disabled="!createForm.name || !createForm.system_prompt" @click="submitCreate">创建 v1</el-button>
       </template>
     </el-dialog>
   </section>
