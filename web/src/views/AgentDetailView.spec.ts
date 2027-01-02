@@ -51,6 +51,8 @@ describe('AgentDetailView prototype detail', () => {
     expect(wrapper.findAll('.tabs .tab')).toHaveLength(4)
     expect(wrapper.findAll('[data-test="agent-kpi"] .l').map((item) => item.text())).toEqual(['评测分', '累计运行', '近 7 天运行'])
     expect(wrapper.find('[data-test="score-trend"] polyline').exists()).toBe(true)
+    expect(wrapper.find('[data-test="score-trend"] svg').attributes('viewBox')).toBe('0 0 520 140')
+    expect(wrapper.find('[data-test="score-trend"] svg').attributes('style')).toContain('height: 140px')
     expect(wrapper.find('[data-test="agent-permissions"]').text()).toContain('fs:read')
     expect(wrapper.find('[data-test="agent-knowledge"]').text()).toContain('Review Standard')
     expect(wrapper.find('[data-test="recent-session"]').text()).toContain('Review PR #42')

@@ -99,11 +99,12 @@ onMounted(load)
     <div class="grid g3">
       <div v-for="agent in filteredAgents" :key="agent.id" class="acard" :class="{ off: !agent.enabled }" data-test="agent-card">
         <div class="hd">
-          <div class="av" :class="avatarClass(agent.id)">{{ avatarText(agent.name) }}</div>
+          <span class="av" :class="avatarClass(agent.id)" style="width:40px;height:40px;font-size:14px">{{ avatarText(agent.name) }}</span>
           <div style="flex:1;min-width:0">
-            <div class="nm" @click="openAgent(agent.id)"><b>{{ kindLabels[agent.kind] ?? agent.kind }} · {{ agent.model_name }}</b><span>{{ agent.name }}</span></div>
+            <div class="nm" @click="openAgent(agent.id)"><b>{{ agent.name }}</b><span>{{ kindLabels[agent.kind] ?? agent.kind }} · {{ agent.model_name }}</span></div>
           </div>
           <span class="chip b">v{{ agent.current_version }}</span>
+          <span class="chip">{{ kindLabels[agent.kind] ?? agent.kind }}</span>
         </div>
         <div class="desc">{{ agent.description || '暂无描述' }}</div>
         <div class="stats">
@@ -114,12 +115,15 @@ onMounted(load)
           <div><span>Skills</span><b>{{ agent.skill_count }}</b></div>
         </div>
         <div class="acts">
-          <button class="ic-btn p" type="button" title="发起会话" data-test="start-agent-session" @click="startSession(agent)"><ProtoIcon name="send" :size="13" /></button>
-          <button class="ic-btn" type="button" title="详情" data-test="open-agent" @click="openAgent(agent.id)"><ProtoIcon name="eye" :size="13" /></button>
+          <button class="btn sm p" type="button" data-test="start-agent-session" :disabled="!agent.enabled" @click="startSession(agent)">发起会话</button>
+          <button class="btn sm" type="button" data-test="open-agent" @click="openAgent(agent.id)">详情 · 配置 · 版本</button>
+          <span class="sp" style="flex:1" />
           <button class="chip" :class="agent.enabled ? 'g' : ''" type="button" data-test="toggle-agent" :disabled="!canWrite" @click="toggleAgent(agent)">{{ agent.enabled ? '启用' : '停用' }}</button>
-          <span class="sp" /><span class="dim" style="font-size:11px">by platform</span>
         </div>
       </div>
+    </div>
+    <div class="card" data-test="agent-migration-note" style="grid-column:1/-1;padding:14px 16px;display:flex;gap:10px;align-items:center;color:var(--mut)">
+      <ProtoIcon name="spark" :size="18" /><div><b style="color:var(--ink)">把 V1 的 AI 能力升级为 Agent：</b>生成向导 → Case Designer，代码分析 → Code Reviewer，缺陷分析 → Triage。V2.0 起并行一个版本，历史记录迁移为只读会话。</div>
     </div>
 
     <el-dialog v-model="dialogVisible" title="新建 Agent" width="640px">

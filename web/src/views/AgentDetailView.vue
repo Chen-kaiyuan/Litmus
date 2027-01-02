@@ -69,7 +69,7 @@ const scorePoints = computed(() => {
   const range = (Math.max(...values) - min) || 1
   return values.map((value, index) => {
     const x = values.length === 1 ? 520 : (index / (values.length - 1)) * 520
-    const y = 114 - ((value - min) / range) * 100
+    const y = 134 - ((value - min) / range) * 120
     return `${x.toFixed(1)},${y.toFixed(1)}`
   }).join(' ')
 })
@@ -214,7 +214,7 @@ onMounted(load)
       </div>
       <div class="grid g2" style="margin-bottom:16px">
         <div class="card"><div class="ch">评分趋势<span class="sp" /><span class="mut sm">{{ evaluationRuns.length }} 个评分点</span></div><div class="cb" data-test="score-trend">
-          <svg v-if="scorePoints" viewBox="0 0 520 120" style="width:100%;height:170px" preserveAspectRatio="none"><polyline :points="scorePoints" fill="none" stroke="var(--p)" stroke-width="2" /></svg>
+          <svg v-if="scorePoints" viewBox="0 0 520 140" style="width:100%;height:140px" preserveAspectRatio="none"><polyline :points="scorePoints" fill="none" stroke="var(--p)" stroke-width="2" /></svg>
           <div v-else class="empty">完成评测后展示真实评分趋势</div>
         </div></div>
         <div class="card"><div class="ch">权限与知识</div><div class="cb">
